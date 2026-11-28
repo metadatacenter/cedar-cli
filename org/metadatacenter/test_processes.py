@@ -1,5 +1,6 @@
 import os
 import signal
+import subprocess
 import time
 from pathlib import Path
 from typing import Optional
@@ -13,6 +14,55 @@ from org.metadatacenter.util.BuildSafety import embedded_mongo_processes
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
+
+
+@app.command("ui-review-coordinate")
+def ui_review_coordinate(
+        capture: Path = typer.Option(..., help="Existing application capture directory: Designer, Field Designer, Workspace, Metadata Editor or OpenView."),
+        output: Path = typer.Option(..., help="Separate review directory; never overwrites the capture."),
+        plan: bool = typer.Option(False, help="Verify evidence and list every assigned state without calling AI."),
+        resume: bool = typer.Option(False, help="Resume the same immutable packet and coordinator configuration."),
+        batch_size: int = typer.Option(8, min=1, max=12, help="States supplied to each independent reviewer."),
+        workers: int = typer.Option(2, min=1, max=4, help="Concurrent review jobs."),
+        reviewer: str = typer.Option("codex", help="Reviewer CLI: codex, or claude for Claude Code."),
+        model: Optional[str] = typer.Option(None, help="Reviewer model; omitted uses the reviewer's default."),
+        state: Optional[list[str]] = typer.Option(None, help="Review only this captured state and its linked sequence; repeat for more. Produces an explicitly targeted review."),
+        timeout: int = typer.Option(900, min=30, help="Maximum seconds per AI turn.")):
+    """Review every captured state of an application with AI and report actionable findings and decisions."""
+    from org.metadatacenter.ui_review_coordinator import coordinate
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+    from org.metadatacenter.util.Util import Util
+    caller = Path(invocation_environment().get('CEDAR_CLI_CALLER_DIR', Path.cwd()))
+    try:
+        code = coordinate(caller / capture, caller / output, Util.cedar_home, batch_size=batch_size,
+                          workers=workers, model=model, timeout=timeout, resume=resume,
+                          plan_only=plan, reviewer=reviewer, selected_states=state, printer=lambda message: console.print(
+                              message, markup=False, soft_wrap=True, highlight=False))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        console.print(str(error), markup=False)
+        raise typer.Exit(2) from error
+    raise typer.Exit(code)
+
+
+@app.command("ui-review-board")
+def ui_review_board(
+        port: int = typer.Option(47831, min=0, max=65535, help="Local port; 0 lets the system choose one."),
+        reports: Optional[Path] = typer.Option(None, help="Report root; defaults to $CEDAR_HOME/.cedar/reports."),
+        plan: bool = typer.Option(False, help="List the retained reviews and decisions without serving.")):
+    """Serve a local board for triaging retained UI reviews and recording your answers."""
+    from org.metadatacenter.ui_review_board import plan as board_plan, serve
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+    from org.metadatacenter.util.Util import Util
+    if reports is None:
+        root = Path(Util.cedar_home) / '.cedar/reports'
+    else:
+        root = Path(invocation_environment().get('CEDAR_CLI_CALLER_DIR', Path.cwd())) / reports
+    say = lambda message: console.print(message, markup=False, soft_wrap=True, highlight=False)
+    try:
+        raise typer.Exit(board_plan(root, printer=say) if plan else serve(root, port=port, printer=say))
+    except OSError as error:
+        console.print(str(error), markup=False)
+        raise typer.Exit(2) from error
 
 
 @app.command("ui-review")
@@ -29,6 +79,19 @@ def ui_review(
     try:
         raise typer.Exit(run_review(plan=plan, output=output, review=review, seal_review=seal_review, diagnostic=diagnostic, app=app, profile=profile))
     except (ValueError, OSError, KeyError) as error:
+        console.print(str(error), markup=False)
+        raise typer.Exit(2) from error
+
+
+@app.command("ui-review-coverage")
+def ui_review_coverage(
+        capture: list[Path] = typer.Option(..., "--capture", help="A capture directory; repeat it for each application and profile."),
+        output: Optional[Path] = typer.Option(None, help="Where to write the report as JSON.")):
+    """Report which declared components the captures render and show, and how much served script they run."""
+    from org.metadatacenter.ui_review import run_coverage
+    try:
+        raise typer.Exit(run_coverage(captures=capture, output=output))
+    except (ValueError, OSError) as error:
         console.print(str(error), markup=False)
         raise typer.Exit(2) from error
 
@@ -124,10 +187,18 @@ def e2e(rest_workers: int = typer.Option(None, min=1, max=4,
              "1 runs the tier sequentially (default: 5)."),
         split_timeout_cap: int = typer.Option(None, min=60, max=7200,
         help="Seconds no split-tier unit may run past, whatever its measured duration; "
-             "also the deadline of a unit no report has measured (default: 1200).")):
+             "also the deadline of a unit no report has measured (default: 1200)."),
+        train: Optional[str] = typer.Option(None,
+        help="Speak for this completed Docker train rather than the working trees; needs --train-state."),
+        train_state: Optional[Path] = typer.Option(None,
+        help="Checkout of the build-trains state branch holding the train's verified completion.")):
     """Run every whole-stack smoke tier and record the evidence the train and release gates require."""
+    if (train is None) != (train_state is None):
+        console.print("--train and --train-state go together")
+        raise typer.Exit(2)
     raise typer.Exit(run_smoke(rest_workers=rest_workers, split_lanes=split_lanes,
-                               split_timeout_cap=split_timeout_cap))
+                               split_timeout_cap=split_timeout_cap, train=train,
+                               train_state=train_state.resolve() if train_state else None))
 
 
 @app.command("search")

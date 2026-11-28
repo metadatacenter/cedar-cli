@@ -1,3 +1,4 @@
+import fcntl
 import json
 import tempfile
 import unittest
@@ -17,6 +18,49 @@ class UIReviewTest(unittest.TestCase):
         known = patch.object(ui_review, 'catalog', return_value={'applications': APPS, 'profiles': PROFILES})
         self.catalog = known.start()
         self.addCleanup(known.stop)
+
+    @patch.object(ui_review, 'invocation_environment', return_value={})
+    def test_capture_locks_before_provenance_and_through_collector_then_releases_on_failure(self, environment):
+        for outcome in (0, 2, RuntimeError('collector failed')):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as parent:
+                home = Path(parent)
+                lock = home / '.cedar/locks/local-stack.lock'
+
+                def assert_held():
+                    with lock.open('r+') as probe:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def evidence(_home):
+                    assert_held()
+                    return {'current': True, 'stale': []}
+
+                def collect(*args, **kwargs):
+                    assert_held()
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                with patch.object(ui_review.Util, 'cedar_home', parent), \
+                        patch.object(ui_review, 'runtime_evidence', side_effect=evidence), \
+                        patch.object(ui_review, 'served_findings', return_value=[]), \
+                        patch.object(ui_review, '_invoke', side_effect=collect):
+                    if isinstance(outcome, Exception):
+                        with self.assertRaisesRegex(RuntimeError, 'collector failed'):
+                            ui_review.run_review(output=home / 'capture')
+                    else:
+                        self.assertEqual(ui_review.run_review(output=home / 'capture'), outcome)
+                with lock.open('r+') as probe:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @patch.object(ui_review, '_invoke', return_value=0)
+    @patch.object(ui_review, 'invocation_environment', return_value={})
+    @patch.object(ui_review, 'local_stack', side_effect=AssertionError('offline operation took stack lock'))
+    def test_offline_plan_seal_and_review_do_not_wait_for_the_stack(self, lock, environment, run):
+        with patch.object(ui_review.Util, 'cedar_home', '/tmp/cedar'):
+            for options in ({'plan': True}, {'seal_review': True}, {'review': '/tmp/review.json'}):
+                self.assertEqual(ui_review.run_review(output='/tmp/review', **options), 0)
+        lock.assert_not_called()
 
     @patch.object(ui_review, '_invoke', return_value=0)
     @patch.object(ui_review, 'runtime_evidence')
@@ -56,6 +100,31 @@ class UIReviewTest(unittest.TestCase):
                 ui_review.run_review(diagnostic=True, output=directory)
         self.assertEqual(run.call_count, 1)
 
+    @patch.object(ui_review, '_invoke', return_value=0)
+    @patch.object(ui_review, 'invocation_environment', return_value={})
+    def test_coverage_reads_each_capture_census_and_refuses_one_without(self, environment, run):
+        with tempfile.TemporaryDirectory() as parent, patch.object(ui_review.Util, 'cedar_home', parent):
+            first, second = Path(parent) / 'workspace', Path(parent) / 'designer'
+            for directory in (first, second):
+                directory.mkdir()
+            (first / 'component-census.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'no component census'):
+                ui_review.run_coverage(captures=[first, second])
+            run.assert_not_called()
+            (second / 'component-census.json').write_text('{}')
+            self.assertEqual(ui_review.run_coverage(captures=[first, second], output=Path(parent) / 'report.json'), 0)
+        command = run.call_args.args[0]
+        self.assertTrue(command[1].endswith('ui-review/ui-coverage.mjs'))
+        self.assertEqual(command[2:4], [str(first.resolve()), str(second.resolve())])
+        self.assertTrue(command[4].startswith('--out='))
+        self.assertEqual(run.call_args.kwargs['env']['CEDAR_HOME'], str(Path(parent).resolve()))
+
+    @patch.object(ui_review, 'run_coverage', return_value=0)
+    def test_cli_forwards_every_coverage_capture(self, run):
+        result = CliRunner().invoke(test_processes.app, ['ui-review-coverage', '--capture', 'a', '--capture', 'b'])
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual([str(path) for path in run.call_args.kwargs['captures']], ['a', 'b'])
+
     @patch.object(ui_review, 'run_review', return_value=0)
     def test_cli_forwards_application_selector(self, run):
         result = CliRunner().invoke(test_processes.app, ['ui-review', '--app', 'all', '--plan'])
@@ -68,6 +137,10 @@ class UIReviewTest(unittest.TestCase):
         with patch.object(ui_review.Util, 'cedar_home', '/tmp/cedar'):
             ui_review.run_review(app='metadata-editor', plan=True)
             self.assertIn('--app=metadata-editor', run.call_args.args[0])
+            self.assertIn('--profile=chromium', run.call_args.args[0])
+            # The touch profile's catalog differs, so planning must name it rather than fall back.
+            ui_review.run_review(app='designer', plan=True, profile='webkit-touch')
+            self.assertIn('--profile=webkit-touch', run.call_args.args[0])
             with self.assertRaisesRegex(ValueError, 'Unknown UI review'):
                 ui_review.run_review(app='typo', plan=True)
 
@@ -118,9 +191,26 @@ class UIReviewTest(unittest.TestCase):
         self.assertIn('--app=openview', run.call_args.args[0])
 
     @patch.object(ui_review, '_invoke', return_value=0)
+    @patch.object(ui_review, 'served_findings', return_value=['the designer serves stale components'])
+    @patch.object(ui_review, 'runtime_evidence', return_value={'build': 'b', 'current': True, 'stale': []})
+    @patch.object(ui_review, 'invocation_environment', return_value={})
+    def test_frontends_serving_another_build_refuse_acceptance_and_are_recorded_in_a_diagnostic(
+            self, environment, evidence, served, run):
+        with tempfile.TemporaryDirectory() as parent, patch.object(ui_review.Util, 'cedar_home', '/tmp/cedar'):
+            with self.assertRaisesRegex(ValueError, 'do not serve the selected build: the designer serves stale'):
+                ui_review.run_review(output=Path(parent) / 'refused')
+            self.assertFalse((Path(parent) / 'refused').exists())
+            self.assertEqual(ui_review.run_review(diagnostic=True, output=Path(parent) / 'diagnostic'), 0)
+            provenance = json.loads((Path(parent) / 'diagnostic/provenance.json').read_text())
+        self.assertFalse(provenance['current'])
+        self.assertEqual(provenance['servedFindings'], ['the designer serves stale components'])
+        self.assertEqual(run.call_count, 1)
+
+    @patch.object(ui_review, '_invoke', return_value=0)
+    @patch.object(ui_review, 'served_findings', return_value=[])
     @patch.object(ui_review, 'runtime_evidence', return_value={'current': True, 'stale': []})
     @patch.object(ui_review, 'invocation_environment', return_value={})
-    def test_capture_forwards_a_catalog_profile_and_refuses_others_before_writing(self, environment, evidence, run):
+    def test_capture_forwards_a_catalog_profile_and_refuses_others_before_writing(self, environment, evidence, served, run):
         with tempfile.TemporaryDirectory() as parent, patch.object(ui_review.Util, 'cedar_home', '/tmp/cedar'):
             with self.assertRaisesRegex(ValueError, 'Unknown UI review browser profile'):
                 ui_review.run_review(output=Path(parent) / 'refused', profile='firefox-touch')
@@ -145,11 +235,11 @@ class CaptureAfterBuildTest(unittest.TestCase):
             self.assertFalse(latest.exists())
             self.assertIn('INCOMPLETE', printed[-1])
             self.assertEqual(ui_review.capture_after_build(home, printer=printed.append), 0)
-            self.assertEqual(json.loads(latest.read_text())['sources'], {'cedar-embeddable-designer': 'a'})
+            self.assertEqual(json.loads(latest.read_text())['inputs']['sources'], {'cedar-embeddable-designer': 'a'})
             self.assertEqual(run.call_args.kwargs['app'], 'all')
 
     def test_an_unreviewed_source_alone_does_not_capture_again(self):
-        with tempfile.TemporaryDirectory() as home, patch.object(ui_review, 'run_review', return_value=0) as run:
+        with tempfile.TemporaryDirectory() as home, patch.object(ui_review, 'run_review', side_effect=self.capture) as run:
             with patch.object(ui_review, 'runtime_evidence', return_value=self.evidence(other='x')):
                 ui_review.capture_after_build(home, printer=lambda *_: None)
             with patch.object(ui_review, 'runtime_evidence', return_value=self.evidence(other='y')):
@@ -172,6 +262,63 @@ class CaptureAfterBuildTest(unittest.TestCase):
             kept = sorted(path.name for path in root.iterdir() if path.is_dir())
             self.assertEqual(len(kept), ui_review.AUTOMATIC_PACKETS_KEPT)
             self.assertNotIn('20260100T000000Z-old', kept)
+
+    def capture(self, **kwargs):
+        # Captures in one test can fall in the same second, and so name the same directory.
+        kwargs['output'].mkdir(exist_ok=True)
+        return 0
+
+    def test_a_changed_package_model_library_or_review_tooling_captures_again(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(ui_review, 'run_review', side_effect=self.capture) as run:
+            for evidence, tooling in [(self.evidence(), 't'), ({**self.evidence(), 'packages': {'cedar-embeddable-editor': 'p2'}}, 't'),
+                                      ({**self.evidence(), 'packages': {'cedar-embeddable-editor': 'p2'}}, 'u')]:
+                with patch.object(ui_review, 'runtime_evidence', return_value=evidence), \
+                        patch.object(ui_review, 'review_tooling_sha256', return_value=tooling):
+                    self.assertEqual(ui_review.capture_after_build(home, printer=lambda *_: None), 0)
+            model = self.evidence()
+            model['sources']['cedar-model-typescript-library'] = {'current': {'sourceSha256': 'm2'}}
+            model['packages'] = {'cedar-embeddable-editor': 'p2'}
+            with patch.object(ui_review, 'runtime_evidence', return_value=model), \
+                    patch.object(ui_review, 'review_tooling_sha256', return_value='u'):
+                self.assertEqual(ui_review.capture_after_build(home, printer=lambda *_: None), 0)
+                self.assertIsNone(ui_review.capture_after_build(home, printer=lambda *_: None))
+        self.assertEqual(run.call_count, 4)
+
+    def test_an_unreadable_record_or_evidence_is_reported_and_never_raises(self):
+        with tempfile.TemporaryDirectory() as home:
+            latest = Path(home) / '.cedar/reports/ui-review/automatic/latest.json'
+            latest.parent.mkdir(parents=True)
+            latest.write_text('{not json')
+            with patch.object(ui_review, 'runtime_evidence', return_value=self.evidence()), \
+                    patch.object(ui_review, 'run_review', side_effect=self.capture):
+                self.assertEqual(ui_review.capture_after_build(home, printer=lambda *_: None), 0)
+            printed = []
+            with patch.object(ui_review, 'runtime_evidence', side_effect=KeyError('build')):
+                self.assertEqual(ui_review.capture_after_build(home, printer=printed.append), 2)
+        self.assertIn('build is unaffected', printed[-1])
+
+    def test_incomplete_captures_never_evict_the_complete_packet_the_record_names(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home) / '.cedar/reports/ui-review/automatic'
+            with patch.object(ui_review, 'runtime_evidence', return_value=self.evidence()), \
+                    patch.object(ui_review, 'run_review', side_effect=self.capture):
+                ui_review.capture_after_build(home, printer=lambda *_: None)
+            complete = Path(json.loads((root / 'latest.json').read_text())['packet'])
+            def incomplete(**kwargs):
+                kwargs['output'].mkdir()
+                return 2
+            for index in range(ui_review.AUTOMATIC_PACKETS_KEPT + 2):
+                with patch.object(ui_review, 'runtime_evidence', return_value=self.evidence(designer=f'd{index}')), \
+                        patch.object(ui_review, 'run_review', side_effect=incomplete), \
+                        patch.object(ui_review.time, 'strftime', return_value=f'20990101T00000{index}Z'):
+                    ui_review.capture_after_build(home, printer=lambda *_: None)
+            self.assertTrue(complete.is_dir())
+            # A record whose packet is gone does not skip the capture its sources call for.
+            ui_review.shutil.rmtree(complete)
+            with patch.object(ui_review, 'runtime_evidence', return_value=self.evidence()), \
+                    patch.object(ui_review, 'run_review', side_effect=self.capture) as run:
+                self.assertEqual(ui_review.capture_after_build(home, printer=lambda *_: None), 0)
+            run.assert_called_once()
 
     def test_a_capture_that_cannot_start_is_reported_without_raising(self):
         with tempfile.TemporaryDirectory() as home, \

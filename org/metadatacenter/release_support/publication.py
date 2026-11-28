@@ -8,7 +8,6 @@ import datetime as dt
 import gzip
 import io
 import json
-import posixpath
 import shutil
 import subprocess
 import tarfile
@@ -16,6 +15,7 @@ import tempfile
 import time
 import urllib.request
 from org.metadatacenter.npm_package import NpmPackageError, inspect_tarball, pack_and_inspect
+from org.metadatacenter.release_support.archives import UnsafeArchive, extract_within
 from org.metadatacenter.release_support.parallel import checked_map
 from org.metadatacenter.release_support.distribution import (
     ReleaseDistributionMaterializer,
@@ -50,34 +50,13 @@ from org.metadatacenter.release_support.validation import (
 )
 
 
-# tarfile gained `extractall(filter=...)` in 3.12, backported to 3.10.12 and 3.11.4. The
-# macOS runner image resolves "3.10" to 3.10.11, where the keyword is a TypeError, so the
-# two refusals that matter for an archive of tracked source are made by hand there.
-_TARFILE_HAS_DATA_FILTER = hasattr(tarfile, "data_filter")
-
-
 def _extract_source_archive(archive: Path, destination: Path) -> None:
     """Extract a `git archive` tar under `destination`, refusing any member that leaves it."""
     with tarfile.open(archive, mode="r:") as content:
-        if _TARFILE_HAS_DATA_FILTER:
-            content.extractall(destination, filter="data")
-            return
-        # A member or link target that leaves the destination, and anything that is not a
-        # regular file, directory or link.
-        for member in content.getmembers():
-            if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
-                raise ReleaseError(f"release source archive holds a special file: {member.name}")
-            targets = [member.name]
-            if member.issym():
-                targets.append(posixpath.join(posixpath.dirname(member.name), member.linkname))
-            elif member.islnk():
-                targets.append(member.linkname)
-            for target in targets:
-                resolved = posixpath.normpath(target)
-                if posixpath.isabs(target) or resolved == ".." or resolved.startswith("../"):
-                    raise ReleaseError(
-                        f"release source archive leaves its destination: {member.name}")
-        content.extractall(destination)
+        try:
+            extract_within(content, destination)
+        except UnsafeArchive as error:
+            raise ReleaseError(f"release source archive {error}") from error
 
 
 class ReleaseArtifactPublisher:
@@ -165,6 +144,8 @@ class ReleaseArtifactPublisher:
                 )
             elif surface.get("generatedBuildOutput"):
                 task["buildEvidenceId"] = f"release:npm:{surface['id']}:build"
+            if surface.get("stagedBuild"):
+                task["stagedEvidenceId"] = f"release:npm:{surface['id']}:stage"
             tasks.append(task)
         return self._checked(tasks)
 
@@ -602,7 +583,8 @@ class ReleaseArtifactPublisher:
         ):
             raise ReleaseError(f"npm package provenance differs for {evidence['name']}@{task['version']}")
         runtime_files = evidence.get("runtimeFiles")
-        if task.get("packedRuntimeDirectories") or task.get("generatedBuildOutput"):
+        if (task.get("packedRuntimeDirectories") or task.get("generatedBuildOutput")
+                or task.get("stagedBuild")):
             if not isinstance(runtime_files, dict) or not runtime_files:
                 raise ReleaseError(f"npm package has no runtime asset evidence for {task['id']}")
             self._verify_npm_tarball_files(
@@ -676,6 +658,7 @@ class ReleaseArtifactPublisher:
                 f"{generated_output}/{relative}": digest
                 for relative, digest in build_record["outputFiles"].items()
             }
+        generated_files.update(self._stage_validated_outputs(task, root, package_root))
         package_path = package_root / "package.json"
         try:
             package = json.loads(package_path.read_bytes())
@@ -714,6 +697,40 @@ class ReleaseArtifactPublisher:
             "packedTarball": str(tarball_path),
             "runtimeFiles": runtime_files,
         }
+
+    def _stage_validated_outputs(self, task: dict, root: Path, package_root: Path) -> dict:
+        """Copy the outputs the release's staging step recorded into the archived source.
+
+        The archive holds only what Git tracks, and a staged output is ignored by Git, so it
+        arrives here from the release workspace, proven unchanged since validation recorded it.
+        """
+        staged = task.get("stagedBuild")
+        if not staged:
+            return {}
+        manifest, _ = self.state.read_current_manifest()
+        record = manifest.get("buildValidation", {}).get(
+            "completedTasks", {}).get(task.get("stagedEvidenceId"))
+        if not isinstance(record, dict):
+            raise ReleaseError(f"release has no staged-output proof for {task['id']}")
+        ReleaseBuildValidator.verify_completed_task(record)
+        files = {}
+        for relative in staged["outputs"]:
+            relative_path = PurePosixPath(relative)
+            if relative_path.is_absolute() or ".." in relative_path.parts:
+                raise ReleaseError(f"unsafe staged npm output for {task['id']}")
+            source = root / relative
+            if record.get("stagedOutputs", {}).get(relative) != str(source):
+                raise ReleaseError(f"release has no staged-output proof of {relative} for {task['id']}")
+            destination = package_root / relative_path
+            if destination.exists():
+                raise ReleaseError(
+                    f"staged npm output {relative} collides with archived source for {task['id']}")
+            shutil.copytree(source, destination)
+            files.update({
+                f"{relative}/{name}": digest
+                for name, digest in record["stagedFiles"][relative].items()
+            })
+        return files
 
     def _publish_npm(self, task: dict) -> dict:
         tarball, evidence = self._pack_npm(task)
