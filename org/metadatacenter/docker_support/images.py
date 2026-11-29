@@ -4,6 +4,7 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.BuildTrain import DockerTrain
 from org.metadatacenter.util.DockerImages import DockerImages
 from org.metadatacenter.worker.Worker import Worker
+from pathlib import Path
 import json
 import os
 import re
@@ -185,6 +186,13 @@ def build_images(images, local=False, train=None):
     if backend_manifest and any(image.startswith('cedar-frontend-') for image in images):
         _output_component.console.print('[red]Frontend images require frontend provenance, not backend inputs.[/red]')
         return 1
+    # A Maven repository the jar-fetch stage of each server image starts from. A train restores one
+    # from its own cache and names it here, since each image builds on a fresh runner whose
+    # BuildKit cache holds nothing; without it, every image fetched Maven's plugin from Central.
+    maven_seed = environment.get('CEDAR_DOCKER_MAVEN_SEED')
+    if maven_seed and not (Path(maven_seed) / 'repository').is_dir():
+        _output_component.console.print(f'[red]CEDAR_DOCKER_MAVEN_SEED names {maven_seed}, which holds no repository directory.[/red]')
+        return 1
     steps = []
     for image in images:
         stage = local and DockerImages.stageable(image)
@@ -213,10 +221,12 @@ def build_images(images, local=False, train=None):
                 '--label org.metadatacenter.cedar.backend-manifest-sha256='
                 f'"{backend_manifest}"'
             )
+        seed_context = (f'--build-context maven-seed="{maven_seed}"'
+                        if maven_seed and image.startswith('cedar-server-') else '')
         steps.append(f"""
 echo "==> {image}"
 {f'"{build_home}/bin/stage-local-jar.sh" {image} || exit 1' if stage else ''}
-docker build {build_args} {' '.join(labels)} -t "{reference}" "{build_home}/{image}"
+docker build {build_args} {seed_context} {' '.join(labels)} -t "{reference}" "{build_home}/{image}"
 rc=$?
 {f'rm -f "{build_home}/{image}/local/"*.jar' if stage else ''}
 if [ $rc -ne 0 ]; then
