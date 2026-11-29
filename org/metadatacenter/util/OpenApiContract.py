@@ -48,7 +48,7 @@ NO_CONTENT_STATUS = '204'
 # instead. Every entry was read against its resource class before it was added; an entry whose route
 # later gains a requestBody is reported as stale rather than as a failure.
 BODILESS_WRITES = {
-    ('cedar-monitor-server', 'POST', '/search-index/regenerate'):
+    ('cedar-monitor-server', 'POST', '/command/regenerate-search-index'):
         'starts a full rebuild with fixed server-owned options and reads no caller body',
     ('cedar-messaging-server', 'POST', '/command/mark-all-as-read'):
         'marks the caller\'s own unread messages read and returns the count',
