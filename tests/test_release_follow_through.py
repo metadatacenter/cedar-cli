@@ -41,10 +41,26 @@ class Recorder:
         return ""
 
 
-def follow(recorder, start=None):
+class Keycloak:
+    """Stands in for the wait on native Keycloak."""
+
+    port, stop_seconds, start_seconds = 8080, 60, 300
+
+    def __init__(self, stops=True, starts=True):
+        self.stops, self.starts = stops, starts
+
+    def stopped(self):
+        return self.stops
+
+    def ready(self):
+        return self.starts
+
+
+def follow(recorder, start=None, keycloak=None):
     said = []
     code = run_follow_through(Path("/home"), "2.9.35", follow_through_steps(3, 12), start=start,
-                              run=recorder.run, git=recorder.git, say=said.append)
+                              run=recorder.run, git=recorder.git, say=said.append,
+                              keycloak=keycloak or Keycloak())
     return code, said
 
 
@@ -55,7 +71,7 @@ class FollowThroughTest(unittest.TestCase):
         code, said = follow(recorder)
         self.assertEqual(0, code)
         self.assertEqual(["git", "publish components", "publish baselines", "check", "build",
-                          "native", "build"], recorder.commands)
+                          "dev", "native", "native", "native", "build"], recorder.commands)
         self.assertEqual(["status", "status", "commit", "push"], recorder.git_calls)
         self.assertEqual("Follow-through for 2.9.35 is complete", said[-1])
 
@@ -66,7 +82,7 @@ class FollowThroughTest(unittest.TestCase):
 
     def test_a_failed_step_stops_the_rest_and_names_where_to_resume(self):
         recorder = Recorder(codes={"native": 1})
-        code, said = follow(recorder)
+        code, said = follow(recorder, start="services")
         self.assertEqual(1, code)
         self.assertEqual("native", recorder.commands[-1])
         self.assertIn("cedarcli release follow-through --from services", said[-1])
@@ -80,9 +96,76 @@ class FollowThroughTest(unittest.TestCase):
     def test_resuming_starts_at_the_named_step(self):
         recorder = Recorder()
         self.assertEqual(0, follow(recorder, start="java")[0])
-        self.assertEqual(["build", "native", "build"], recorder.commands)
+        self.assertEqual(["build", "dev", "native", "native", "native", "build"], recorder.commands)
         with self.assertRaisesRegex(ReleaseError, "no follow-through step is called 'nope'"):
             follow(Recorder(), start="nope")
+
+
+class KeycloakStepTest(unittest.TestCase):
+
+    class Commands:
+        def __init__(self, codes=None):
+            self.commands, self.codes = [], codes or {}
+
+        def run(self, arguments, capture=False):
+            self.commands.append(" ".join(arguments))
+            return self.codes.get(" ".join(arguments), 0)
+
+        def git(self, directory, *arguments):
+            return ""
+
+    def keycloak(self, keycloak=None, codes=None):
+        commands, said = self.Commands(codes), []
+        steps = [step for step in follow_through_steps() if step.name == "keycloak"]
+        code = run_follow_through(Path("/home"), "2.9.38", steps, run=commands.run, git=commands.git,
+                                  say=said.append, keycloak=keycloak or Keycloak())
+        return code, commands.commands, said
+
+    def test_the_listener_is_installed_before_keycloak_restarts_and_the_services_after(self):
+        names = [step.name for step in follow_through_steps()]
+        self.assertLess(names.index("java"), names.index("keycloak"))
+        self.assertLess(names.index("keycloak"), names.index("services"))
+        code, commands, _ = self.keycloak()
+        self.assertEqual(0, code)
+        self.assertEqual(["dev copy-keycloak-listener", "native stop keycloak", "native start keycloak"],
+                         commands)
+
+    def test_a_keycloak_that_does_not_stop_is_not_started_again(self):
+        code, commands, said = self.keycloak(Keycloak(stops=False))
+        self.assertEqual(1, code)
+        self.assertNotIn("native start keycloak", commands)
+        self.assertIn("still holds port 8080", said[-2])
+        self.assertIn("--from keycloak", said[-1])
+
+    def test_the_services_wait_until_the_realm_answers(self):
+        code, _, said = self.keycloak(Keycloak(starts=False))
+        self.assertEqual(1, code)
+        self.assertIn("did not answer within 300s", said[-2])
+
+    def test_a_failed_listener_install_stops_before_keycloak_is_touched(self):
+        code, commands, _ = self.keycloak(codes={"dev copy-keycloak-listener": 1})
+        self.assertEqual(1, code)
+        self.assertEqual(["dev copy-keycloak-listener"], commands)
+
+
+class KeycloakWaitTest(unittest.TestCase):
+
+    def test_the_wait_gives_up_at_its_deadline(self):
+        from org.metadatacenter.release_support.follow_through import KeycloakWait
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        wait = KeycloakWait(port=1, start_seconds=5, sleeper=sleep, clock=lambda: now[0])
+        with patch.object(wait, "_realm_answers", return_value=False):
+            self.assertFalse(wait.ready())
+        self.assertEqual(5.0, now[0])
+        answers = iter([False, False, True])
+        with patch.object(wait, "_realm_answers", side_effect=lambda: next(answers)):
+            now[0] = 0.0
+            self.assertTrue(wait.ready())
+        self.assertEqual(2.0, now[0])
 
 
 class BaselineStepTest(unittest.TestCase):
@@ -119,7 +202,7 @@ class FollowThroughCommandTest(unittest.TestCase):
             result = CliRunner().invoke(release_train.app, ["follow-through", "--dry-run"])
         self.assertEqual(0, result.exit_code, result.output)
         self.assertIn("1. pull:", result.output)
-        self.assertIn("7. frontends:", result.output)
+        self.assertIn("8. frontends:", result.output)
         run.assert_not_called()
 
     def test_a_release_that_is_not_accepted_is_refused(self):
