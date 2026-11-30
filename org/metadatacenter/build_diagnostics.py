@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import uuid
 
-REPORT_DIRECTORIES = {'test-results', 'playwright-report', 'surefire-reports',
+REPORT_DIRECTORIES = {'test-reports', 'test-results', 'playwright-report', 'surefire-reports',
                       'failsafe-reports', 'coverage'}
 SKIP_DIRECTORIES = {'node_modules', '.git', '.angular', 'npm-cache'}
 COMMAND_LOG = '.cedar-build-commands.log'

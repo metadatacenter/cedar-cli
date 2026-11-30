@@ -7,6 +7,7 @@ import fcntl
 import os
 import platform
 import re
+import json
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -234,6 +235,8 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
         "runDirectory": str(run_directory),
         "jobs": [_with_log_digest(result.as_record()) for result in finished],
     }
+    # Keep each execution, including repeated attempts of the same commit.
+    (run_directory / "test-monitor-record.json").write_text(json.dumps(record, indent=2) + "\n")
     path = evidence.write_record(record, source_environment)
     outcome = RepositoryOutcome(repository, revision, "failed" if failed else "passed",
                                 f"{len(finished)} job(s); failed: {', '.join(failed)}" if failed

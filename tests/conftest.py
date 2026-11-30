@@ -8,7 +8,14 @@ import pytest
 CHECKOUT_PARENT = Path(__file__).resolve().parents[2]
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    # Every invocation gets its own file, including repeated runs of the same tests.
+    if not config.option.xmlpath:
+        import uuid
+        output = Path(__file__).resolve().parents[1] / 'test-reports'
+        output.mkdir(exist_ok=True)
+        config.option.xmlpath = str(output / ('TEST-pytest-' + uuid.uuid4().hex + '.xml'))
     config.addinivalue_line(
         "markers", "host_toolchain: read the host's real toolchain instead of the declared versions")
 

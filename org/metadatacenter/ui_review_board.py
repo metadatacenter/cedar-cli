@@ -677,6 +677,14 @@ def make_handler(reports):
             try:
                 if url.path == '/':
                     return self.respond(200, PAGE.read_bytes(), 'text/html; charset=utf-8')
+                if url.path == '/test-monitor.js':
+                    return self.respond(200, (PAGE.parent/'test-monitor.js').read_bytes(), 'text/javascript; charset=utf-8')
+                if url.path == '/api/tests':
+                    from org.metadatacenter.test_monitor import inventory
+                    # A custom report root is isolated from this machine's estate evidence.
+                    home = reports.parent.parent
+                    ci = None if reports == home / '.cedar/reports' else reports / 'local-ci'
+                    return self.respond(200, json.dumps(inventory(home, reports, ci)).encode())
                 if url.path == '/api/index':
                     latest = latest_captures(reports)
                     counts = {profile: sum(c['states'] for (p, _), c in latest.items() if p == profile) for profile in PROFILE_ORDER}
