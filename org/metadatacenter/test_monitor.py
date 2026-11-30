@@ -441,12 +441,28 @@ def run_observations(run):
         yield {**verdict, 'attemptRecords':ordered, 'recoveredInRun':recovered}
 
 
-def summarize(runs, warnings=()):
+def summarize_test(key, history):
+    """Keep the same verdict and recovery rules for full and machine-specific details."""
+    first = [h for h in history if not h.get('retryOf') and h['status'] in ('passed','failed')][:20]
+    failures = sum(h['status']=='failed' for h in first)
+    return {'id':digest('|'.join(key)), 'repository':key[0], 'suite':key[1], 'name':key[2],
+                      'category':history[0]['category'], 'latest':history[0], 'history':history,
+                      'failures':failures, 'attempts':len(first),
+                      'recovered':sum(bool(h.get('recoveredInRun')) for h in history)+sum(h['status']=='passed' and bool(h.get('retryOf')) and any(o['run'].endswith(h['retryOf']) and o['status']=='failed' for o in history) for h in history)}
+
+
+def summarize(runs, warnings=(), *, prepared=None):
+    """Optionally reuse observations while projecting the same immutable run objects."""
     observations = defaultdict(list)
     suites = {}
     run_counts = {}
     for run in runs:
-        cases = list(run_observations(run))
+        if prepared is None:
+            cases = list(run_observations(run))
+        else:
+            if id(run) not in prepared:
+                prepared[id(run)] = list(run_observations(run))
+            cases = prepared[id(run)]
         run_counts[run['id']] = dict(Counter(t['status'] for t in cases))
         run_category = 'End-to-end' if run['category']=='End-to-end' else category(run['repository'])
         for test in cases:
@@ -461,12 +477,7 @@ def summarize(runs, warnings=()):
                                'machine':run.get('machine'), 'run':run['id'], 'counts':dict(counts), 'outcome':run['outcome'], 'known':bool(counts)}
     tests = []
     for key, history in observations.items():
-        first = [h for h in history if not h.get('retryOf') and h['status'] in ('passed','failed')][:20]
-        failures = sum(h['status']=='failed' for h in first)
-        tests.append({'id':digest('|'.join(key)), 'repository':key[0], 'suite':key[1], 'name':key[2],
-                      'category':history[0]['category'], 'latest':history[0], 'history':history,
-                      'failures':failures, 'attempts':len(first),
-                      'recovered':sum(bool(h.get('recoveredInRun')) for h in history)+sum(h['status']=='passed' and bool(h.get('retryOf')) and any(o['run'].endswith(h['retryOf']) and o['status']=='failed' for o in history) for h in history)})
+        tests.append(summarize_test(key, history))
     tests.sort(key=lambda t:(t['latest']['status']!='failed',-t['failures'],t['name']))
     categories=[]
     for cat in CATEGORIES:

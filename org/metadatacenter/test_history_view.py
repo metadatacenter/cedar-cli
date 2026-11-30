@@ -9,10 +9,13 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import threading
 import uuid
+import zlib
 
 from org.metadatacenter import test_monitor as monitor, test_history_sync as sharing
+from org.metadatacenter.test_history_cache import DerivedCache, code_identity
 
 
 def file_identity(path):
@@ -67,10 +70,22 @@ class SnapshotExpired(ValueError):
     pass
 
 
+class MachineTests:
+    def __init__(self, tests, machine):
+        self.tests, self.machine = tests, machine
+
+    def __getitem__(self, identifier):
+        test = self.tests[identifier]
+        history = [h for h in test['history'] if (h.get('machine') or {}).get('id') == self.machine]
+        if not history:
+            raise KeyError(identifier)
+        return monitor.summarize_test((test['repository'], test['suite'], test['name']), history)
+
+
 class HistoryView:
     def __init__(self, home, reports, ci_root=None):
-        self.home, self.reports = Path(home), Path(reports)
-        self.ci = Path(ci_root) if ci_root is not None else Path.home() / '.cedar/local-ci'
+        self.home, self.reports = Path(home).resolve(), Path(reports).resolve()
+        self.ci = (Path(ci_root) if ci_root is not None else Path.home() / '.cedar/local-ci').resolve()
         self.shared = self.reports == self.home / '.cedar/reports'
         self.inputs = None
         self.lock = threading.Lock()
@@ -84,8 +99,69 @@ class HistoryView:
         self.warnings = []
         self.machines = []
         self.snapshots = OrderedDict()
+        scope = hashlib.sha256(str((self.home.resolve(), self.reports.resolve(), self.ci.resolve())).encode()).hexdigest()
+        self.cache_path = self.home / '.cedar/cache/test-history' / (scope + '.sqlite3')
+        self.code = code_identity()
+        self.disk = None
+        self.restore_attempted = False
+        self.indexes = None
+        self.tests = None
+        self.archive = None
+        self.local_on_disk = False
+
+    def _archive_state(self):
+        host, files = None, []
+        root = self.home / sharing.RELATIVE_ROOT
+        if self.shared:
+            host = sharing.read(root / 'machine.json')
+            if not isinstance(host, dict) or not re.fullmatch('[a-f0-9]{32}', str(host.get('id', ''))):
+                host = sharing.machine(self.home)
+            files = [(path, file_identity(path)) for folder in ('shared', 'outbox')
+                     for path in sorted((root / folder).glob('v1/*/*.json.gz'))]
+        return host, files
+
+    def _restore(self):
+        self.restore_attempted = True
+        disk = None
+        try:
+            disk = DerivedCache(self.cache_path.resolve())
+            state = disk.metadata
+            if state['code'] != self.code:
+                return
+            inputs = EvidenceInputs()
+            inputs.paths = {Path(path): tuple(identity) if identity is not None else None
+                            for path, identity in state['inputs']}
+            if not inputs.unchanged():
+                return
+            # Validate every small index before adopting this generation. Complete
+            # histories are checksummed and decoded only when selected.
+            indexes = {machine: disk.get('indexes', machine) for machine in state['filters']}
+            self.inputs, self.local_key = inputs, state['local_key']
+            self.local_warnings = state['local_warnings']
+            self.key, self.archive = state['key'], state['archive']
+            self.warnings, self.machines = state['warnings'], state['machines']
+            self.indexes, self.tests = indexes, disk
+            self.disk, self.local_on_disk = disk, True
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, zlib.error):
+            pass  # A disposable cache can always be rebuilt from retained evidence.
+        finally:
+            if disk is not None and self.disk is not disk:
+                disk.connection.close()
 
     def _refresh(self):
+        if not self.restore_attempted:
+            self._restore()
+        host, files = self._archive_state()
+        archive = sharing.encoded((host, [(str(path), identity) for path, identity in files])).decode()
+        if self.inputs is not None and self.inputs.unchanged() and archive == self.archive:
+            return
+        if self.local_on_disk:
+            if self.inputs is not None and self.inputs.unchanged():
+                try:
+                    self.local = json.loads(self.disk.get('local', 'runs'))
+                except (sqlite3.Error, ValueError, KeyError, TypeError, zlib.error):
+                    self.inputs = None
+            self.local_on_disk = False
         if self.inputs is None or not self.inputs.unchanged():
             inputs = EvidenceInputs()
             token = monitor._input_tracker.set(inputs)
@@ -96,14 +172,6 @@ class HistoryView:
             self.inputs = inputs if inputs.unchanged() else None
             self.local_key = uuid.uuid4().hex
         local_key = self.local_key
-        host, files = None, []
-        root = self.home / sharing.RELATIVE_ROOT
-        if self.shared:
-            host = sharing.read(root / 'machine.json')
-            if not isinstance(host, dict) or not re.fullmatch('[a-f0-9]{32}', str(host.get('id', ''))):
-                host = sharing.machine(self.home)
-            files = [(path, file_identity(path)) for folder in ('shared', 'outbox')
-                     for path in sorted((root / folder).glob('v1/*/*.json.gz'))]
         key = hashlib.sha256(repr((local_key, sharing.encoded(host), files)).encode()).hexdigest()
         if key == self.key:
             return
@@ -143,16 +211,43 @@ class HistoryView:
         machines = {r['machine']['id']: r['machine'] for r in runs if r.get('machine')}
         self.runs, self.warnings = runs, warnings
         self.machines = sorted(machines.values(), key=lambda m: m['label'])
-        self.key = key
+        self.key, self.archive = key, archive
+        self.indexes = None
+
+    def _build_indexes(self):
+        prepared = {}
+        report = {**monitor.summarize(self.runs, self.warnings, prepared=prepared), 'machines': self.machines}
+        self.tests = {test['id']: test for test in report['tests']}
+        self.indexes = {'': json.dumps(browser_index(report), separators=(',', ':')).encode()}
+        for machine in self.machines:
+            identifier = machine['id']
+            if not identifier:
+                continue
+            runs = [run for run in self.runs if run.get('machine', {}).get('id') == identifier]
+            projected = {**monitor.summarize(runs, self.warnings, prepared=prepared), 'machines': self.machines}
+            self.indexes[identifier] = json.dumps(browser_index(projected), separators=(',', ':')).encode()
+        if self.inputs is not None:
+            state = {'code': self.code, 'inputs': [(str(path), identity) for path, identity in self.inputs.paths.items()],
+                     'local_key': self.local_key, 'local_warnings': self.local_warnings,
+                     'key': self.key, 'archive': self.archive, 'warnings': self.warnings,
+                     'machines': self.machines, 'filters': list(self.indexes)}
+            try:
+                DerivedCache.write(self.cache_path, state, self.indexes, self.tests, self.local)
+            except (OSError, sqlite3.Error):
+                pass  # Read-only/full disks must not make evidence unavailable.
 
     def _snapshot(self, machine):
         version = hashlib.sha256((str(self.key) + ':' + (machine or '')).encode()).hexdigest()
         snapshot = self.snapshots.get(version)
         if snapshot is None:
-            runs = self.runs if not machine else [r for r in self.runs if r.get('machine', {}).get('id') == machine]
-            report = {**monitor.summarize(runs, self.warnings), 'machines': self.machines}
-            snapshot = {'version': version, 'tests': {t['id']: t for t in report['tests']},
-                        'index': json.dumps(browser_index(report), separators=(',', ':')).encode()}
+            if self.indexes is None:
+                self._build_indexes()
+            index = self.indexes.get(machine or '')
+            if index is None:
+                index = json.dumps({**browser_index(monitor.summarize([])), 'machines': self.machines},
+                                   separators=(',', ':')).encode()
+            snapshot = {'version': version, 'tests': MachineTests(self.tests, machine) if machine else self.tests,
+                        'index': index}
             snapshots = OrderedDict(self.snapshots)
             snapshots[version] = snapshot
             # Keep old row/detail pairs usable during a concurrent refresh. A
@@ -178,4 +273,12 @@ class HistoryView:
         snapshot = self.snapshots.get(version)
         if snapshot is None:
             raise SnapshotExpired('History snapshot changed; refresh records.')
-        return snapshot['tests'][identifier]
+        try:
+            return snapshot['tests'][identifier]
+        except (sqlite3.Error, ValueError, zlib.error):
+            # Fail closed on a damaged derived detail. The next index request
+            # rebuilds, while immutable source evidence is never touched.
+            with self.lock:
+                self.inputs = None
+                self.snapshots = OrderedDict()
+            raise SnapshotExpired('History cache changed; refresh records.')

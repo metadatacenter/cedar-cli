@@ -47,10 +47,11 @@ def test_unchanged_requests_do_not_parse_or_summarize_again(tmp_path):
     retain(reports)
     with patch.object(m, 'load_runs', wraps=m.load_runs) as load, patch.object(m, 'summarize', wraps=m.summarize) as summarize:
         first = json.loads(view.index())
+        built = summarize.call_count
         unchanged = json.loads(view.index(known_version=first['version']))
         assert unchanged['unchanged'] and 'data' not in unchanged
         assert json.loads(view.index()) == first
-        assert load.call_count == summarize.call_count == 1
+        assert load.call_count == 1 and summarize.call_count == built
 
 
 def test_concurrent_first_requests_share_one_build(tmp_path):
@@ -168,3 +169,143 @@ def test_sync_status_changes_without_rebuilding_content_and_expired_snapshots_fa
         view.index()
     with pytest.raises(SnapshotExpired):
         view.evidence(first['version'], first['data']['tests'][0]['id'])
+
+
+def test_restart_and_first_machine_selection_do_not_parse_sources(tmp_path):
+    reports, ci, view = fixture(tmp_path)
+    for n in range(12):
+        retain(reports, str(n), machine='a' if n % 2 else 'b', day=f'{n + 1:02}')
+    expected = {machine: m.inventory(tmp_path, reports, ci, machine) for machine in (None, 'a', 'b')}
+    initial = json.loads(view.index())
+    restarted = HistoryView(tmp_path, reports, ci)
+    with patch.object(m, 'load_runs', side_effect=AssertionError('reparsed sources')), \
+         patch.object(m, 'run_observations', side_effect=AssertionError('reprocessed observations')):
+        for machine, original in expected.items():
+            result = json.loads(restarted.index(machine))
+            assert result['data'] == browser_index(original)
+            for test in original['tests']:
+                assert restarted.evidence(result['version'], test['id']) == test
+        assert json.loads(restarted.index(known_version=initial['version']))['unchanged']
+    assert view.cache_path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize('change', ['edit', 'replace', 'add', 'delete', 'code', 'database'])
+def test_restart_invalidates_sources_code_and_broken_cache(tmp_path, change):
+    reports, ci, view = fixture(tmp_path)
+    retain(reports, status='passed')
+    before = json.loads(view.index())
+    path = reports / 'test-monitor/runs/one.json'
+    if change == 'edit':
+        stat = path.stat()
+        path.write_text(path.read_text().replace('passed', 'failed'))
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    elif change == 'replace':
+        retain(reports, status='failed')
+    elif change == 'add':
+        retain(reports, 'new', name='new test')
+    elif change == 'delete':
+        path.unlink()
+    elif change == 'database':
+        view.cache_path.write_bytes(b'broken cache')
+    restarted = HistoryView(tmp_path, reports, ci)
+    if change == 'code':
+        restarted.code = 'new parser'
+    with patch.object(m, 'load_runs', wraps=m.load_runs) as load:
+        result = json.loads(restarted.index())
+        assert load.call_count == 1
+    assert result['version'] != before['version']
+    assert result['data'] == browser_index(m.inventory(tmp_path, reports, ci))
+
+
+def test_archive_change_after_restart_reuses_local_cache_and_keeps_old_details(tmp_path):
+    reports = tmp_path / '.cedar/reports'
+    ci = tmp_path / 'ci'
+    retain(reports)
+    remote = {'id': 'b' * 32, 'label': 'Desk'}
+    run = m.make_run('remote', 'cedar-workspace', '2026-11-02',
+                     [{'name': 'remote', 'suite': 'Browser', 'status': 'failed'}], origin='CLI', outcome='failed')
+    publish(tmp_path, run, remote, '2026-11-02')
+    HistoryView(tmp_path, reports, ci).index()
+    restarted = HistoryView(tmp_path, reports, ci)
+    old = json.loads(restarted.index(remote['id']))
+    identifier = old['data']['tests'][0]['id']
+    detail = restarted.evidence(old['version'], identifier)
+    revised = {**run, 'tests': [{**run['tests'][0], 'status': 'passed'}]}
+    publish(tmp_path, revised, remote, '2026-11-03')
+    with patch.object(m, 'load_runs', side_effect=AssertionError('reparsed unchanged local sources')):
+        new = json.loads(restarted.index(remote['id']))
+    assert restarted.evidence(old['version'], identifier) == detail
+    assert restarted.evidence(new['version'], identifier)['latest']['status'] == 'passed'
+    assert json.loads(HistoryView(tmp_path, reports, ci).index(remote['id']))['data'] == new['data']
+
+
+def test_corrupt_detail_rebuilds_without_touching_evidence(tmp_path):
+    import sqlite3
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    first = json.loads(view.index())
+    identifier = first['data']['tests'][0]['id']
+    with sqlite3.connect(view.cache_path) as db:
+        db.execute('UPDATE tests SET body=? WHERE id=?', (b'corrupted', identifier))
+    restarted = HistoryView(tmp_path, reports, ci)
+    assert json.loads(restarted.index())['version'] == first['version']
+    with pytest.raises(SnapshotExpired):
+        restarted.evidence(first['version'], identifier)
+    rebuilt = json.loads(restarted.index())
+    assert rebuilt['version'] != first['version']
+    assert restarted.evidence(rebuilt['version'], identifier) == view.evidence(first['version'], identifier)
+
+
+def test_cache_write_failure_keeps_complete_evidence(tmp_path):
+    from org.metadatacenter.test_history_cache import DerivedCache
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    with patch.object(DerivedCache, 'write', side_effect=OSError('disk full')):
+        result = json.loads(view.index('a'))
+    expected = m.inventory(tmp_path, reports, ci, 'a')
+    assert result['data'] == browser_index(expected)
+    assert view.evidence(result['version'], expected['tests'][0]['id']) == expected['tests'][0]
+
+
+def test_prepared_observations_do_not_merge_different_runs_with_same_id():
+    runs = [m.make_run('same', 'cedar-workspace', '2026-11-01',
+                      [{'name': name, 'suite': 'Browser', 'status': status}], origin='CLI')
+            for name, status in [('first', 'failed'), ('second', 'passed')]]
+    assert m.summarize(runs, prepared={}) == m.summarize(runs)
+
+
+@pytest.mark.parametrize('table', ['metadata', 'indexes', 'local', 'tests'])
+def test_damaged_derived_rows_recover_from_sources(tmp_path, table):
+    import sqlite3
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    original = json.loads(view.index())
+    with sqlite3.connect(view.cache_path) as db:
+        db.execute(f'UPDATE {table} SET body=?', (b'invalid checksum',))
+    restarted = HistoryView(tmp_path, reports, ci)
+    if table == 'local':
+        # A host change requires reattribution, which loads parsed local runs.
+        restarted._restore()
+        restarted.archive = 'different archive'
+        restarted.key = None
+    result = json.loads(restarted.index())
+    identifier = result['data']['tests'][0]['id']
+    if table == 'tests':
+        with pytest.raises(SnapshotExpired):
+            restarted.evidence(result['version'], identifier)
+        result = json.loads(restarted.index())
+    assert result['data'] == original['data']
+    assert restarted.evidence(result['version'], identifier) == view.evidence(original['version'], identifier)
+
+
+def test_failed_atomic_replacement_leaves_previous_generation_readable(tmp_path):
+    from org.metadatacenter.test_history_cache import DerivedCache
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    first = json.loads(view.index())
+    disk = DerivedCache(view.cache_path.resolve())
+    with patch.object(Path, 'replace', side_effect=OSError('interrupted publication')):
+        with pytest.raises(OSError):
+            DerivedCache.write(view.cache_path, {}, {}, {}, [])
+    assert json.loads(disk.get('indexes', '')) == first['data']
+    assert json.loads(HistoryView(tmp_path, reports, ci).index()) == first
