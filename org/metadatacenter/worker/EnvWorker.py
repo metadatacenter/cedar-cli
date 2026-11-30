@@ -123,6 +123,11 @@ class EnvWorker(Worker):
                     f"subnet={subnet}" if subnet else None,
                 )))
                 table.add_row(f"{surface.title()} network", network or "not set")
+                if surface == 'native':
+                    from org.metadatacenter.release_support import toolchain_check
+                    table.add_row("Toolchain", toolchain_check.summary(
+                        toolchain_check.statuses({**invocation_environment(), **environment}),
+                        servers_only=True))
                 if surface == 'docker':
                     table.add_row(
                         "Docker topology",

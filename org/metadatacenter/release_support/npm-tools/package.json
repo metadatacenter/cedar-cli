@@ -1,0 +1,8 @@
+{
+  "name": "cedar-cli-npm-tools",
+  "private": true,
+  "description": "Command-line tools the native stack runs from PATH, pinned with their dependencies. The CLI installs this with npm ci under $CEDAR_HOME/.cedar/toolchains; toolchain.json names the versions it checks.",
+  "dependencies": {
+    "gulp": "5.0.0"
+  }
+}

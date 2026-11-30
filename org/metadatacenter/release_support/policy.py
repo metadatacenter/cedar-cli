@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import re
+from org.metadatacenter.release_support.toolchain_manifest import TOOLCHAIN
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
 )
@@ -144,7 +145,8 @@ def maven_dependency_version(artifact: str, version: str) -> re.Pattern:
     )
 
 
-REQUIRED_NODE_VERSION = "v24.22.1"
+# The Node release, the JDK major and their checksums are declared once, in toolchain.json.
+REQUIRED_NODE_VERSION = f"v{TOOLCHAIN.node_version}"
 
 
 NPM_VERSION_SURFACES = {
@@ -441,7 +443,7 @@ PROFILE_COMMAND = ("CEDAR_PROFILE=develop source "
 REQUIRED_TOOLS = ("git", "javac", "mvn", "node", "npm")
 
 
-REQUIRED_JAVA_MAJOR = 17
+REQUIRED_JAVA_MAJOR = TOOLCHAIN.java_major
 
 
 # Where Homebrew keeps the release's Node when the shell's default node is another version:
@@ -454,15 +456,10 @@ NODE_24_CANDIDATE_DIRECTORIES = (
 
 # The release's Node as nodejs.org publishes it, for the hosts CEDAR builds on, which the CLI
 # provisions when no installed Node is REQUIRED_NODE_VERSION. The checksums are the entries of that
-# version's SHASUMS256.txt, recorded here so a download is checked against this repository rather
-# than against a file served by the same host. They change with REQUIRED_NODE_VERSION.
-NODE_DIST_URL = "https://nodejs.org/dist"
-REQUIRED_NODE_ARCHIVE_SHA256 = {
-    "darwin-arm64": "654ba79de6155647e22321932b45f2a1ccb705976cc337c9b8e278beb085a628",
-    "darwin-x64": "65e450f90a6eaacd5000f611861c4ce65fadc87f813795dc4ed0c0e5f2fca2d4",
-    "linux-arm64": "dbabf7a1cbf947e6059ffad2c27b80041db97dea1e553b62afdee7f13fca336e",
-    "linux-x64": "6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6",
-}
+# version's SHASUMS256.txt, recorded in toolchain.json so a download is checked against this
+# repository rather than against a file served by the same host. They change with the version.
+NODE_DIST_URL = TOOLCHAIN.node_dist
+REQUIRED_NODE_ARCHIVE_SHA256 = dict(TOOLCHAIN.node_sha256)
 
 
 LINUX_JVM_ROOT = "/usr/lib/jvm"

@@ -12,6 +12,11 @@ from org.metadatacenter.release_support.policy import (
     REQUIRED_JAVA_MAJOR,
     REQUIRED_NODE_VERSION,
 )
+from org.metadatacenter.release_support.toolchain_manifest import TOOLCHAIN, version_matches
+
+# What a release resolves, and what the workstation commands (build, native, local CI) add to it.
+RELEASE_TOOLS = ("java", "node")
+WORKSTATION_TOOLS = ("java", "node", "python", "maven", "npm-tools", "chrome", "playwright-image")
 
 
 def java_17_remediation() -> str:
@@ -42,11 +47,33 @@ class ToolchainResolver:
     the one nodejs.org publishes under ``$CEDAR_HOME/.cedar/toolchains``. It changes only the
     environment it is given, which for a command is its invocation and children, says what it
     substituted, and leaves the toolchain check to refuse whatever it could not find.
+
+    The workstation commands ask for WORKSTATION_TOOLS, which adds the Python that runs the CLI's
+    helper scripts, Maven, the npm tools the native stack runs from PATH, and the Chrome for Testing
+    build browser unit tests launch through CHROME_BIN, each at the version
+    toolchain.json declares and each provisioned under the same directory when the host lacks it.
     """
 
     def __init__(self, environment, *, command_runner=None, system=None, exists=None, jvms=None,
-                 provision=None):
+                 provision=None, tools=RELEASE_TOOLS, provision_python=None,
+                 provision_maven=None, provision_npm_tools=None, provision_chrome=None,
+                 provision_playwright_image=None):
         self.environment = environment
+        self.tools = tuple(tools)
+        if None in (provision_python, provision_maven, provision_npm_tools, provision_chrome):
+            from org.metadatacenter.release_support import tool_provision
+            provision_python = provision_python or tool_provision.provision_python
+            provision_maven = provision_maven or tool_provision.provision_maven
+            provision_npm_tools = provision_npm_tools or tool_provision.provision_npm_tools
+            provision_chrome = provision_chrome or tool_provision.provision_chrome
+        self.provision_chrome = provision_chrome
+        if provision_playwright_image is None:
+            from org.metadatacenter.release_support import tool_provision
+            provision_playwright_image = tool_provision.provision_playwright_image
+        self.provision_playwright_image = provision_playwright_image
+        self.provision_python = provision_python
+        self.provision_maven = provision_maven
+        self.provision_npm_tools = provision_npm_tools
         self.command_runner = command_runner or subprocess.run
         self.system = system or platform.system()
         self.exists = exists or (lambda path: Path(path).is_file())
@@ -73,7 +100,100 @@ class ToolchainResolver:
 
     def resolve(self) -> list[str]:
         """Substitute what the release needs and report each substitution in one line."""
-        return [*self._resolve_java(), *self._resolve_node()]
+        steps = {
+            "java": self._resolve_java,
+            "node": self._resolve_node,
+            "python": self._resolve_python,
+            "maven": self._resolve_maven,
+            "npm-tools": self._resolve_npm_tools,
+            "chrome": self._resolve_chrome,
+            "playwright-image": self._resolve_playwright_image,
+        }
+        notes = []
+        for tool in self.tools:
+            notes.extend(steps[tool]())
+        return notes
+
+    def _resolve_python(self) -> list[str]:
+        """The declared Python as ``python3`` and in CEDAR_PYTHON, for the CLI's helper scripts."""
+        wanted = TOOLCHAIN.python_version
+        code, output, error = self._capture(["python3", "--version"])
+        found = (output or error).removeprefix("Python ").strip() if code == 0 else None
+        if version_matches(wanted, found):
+            self.environment.setdefault("CEDAR_PYTHON", "python3")
+            return []
+        return self._provisioned(
+            f"Python {wanted}", lambda home: self.provision_python(home, dict(self.environment)),
+            f"Python {found}" if found else "no working python3",
+            after=lambda directory: self.environment.__setitem__(
+                "CEDAR_PYTHON", str(Path(directory) / "python3")))
+
+    def _resolve_maven(self) -> list[str]:
+        wanted = TOOLCHAIN.maven_version
+        code, output, _ = self._capture(["mvn", "-v"])
+        match = re.search(r"Apache Maven (\S+)", output) if code == 0 else None
+        found = match.group(1) if match else None
+        if version_matches(wanted, found):
+            return []
+        return self._provisioned(
+            f"Maven {wanted}", self.provision_maven,
+            f"Maven {found}" if found else "no working mvn", source="from Apache")
+
+    def _resolve_npm_tools(self) -> list[str]:
+        wanted = ", ".join(f"{name} {version}" for name, version in TOOLCHAIN.npm_tools.items())
+        return self._provisioned(
+            wanted, lambda home: self.provision_npm_tools(home, dict(self.environment)),
+            None, quiet_when_present=True)
+
+    def _resolve_chrome(self) -> list[str]:
+        """The declared Chrome for Testing as CHROME_BIN, which Karma and similar launchers read."""
+        home = self.environment.get("CEDAR_HOME")
+        if not home:
+            return []
+        wanted = f"Chrome for Testing {TOOLCHAIN.chrome_version}"
+        try:
+            binary = str(self.provision_chrome(home))
+        except Exception as error:  # a provisioner reports its own reason; any failure is a note
+            return [f"{wanted} could not be provisioned: {error}"]
+        offered = self.environment.get("CHROME_BIN")
+        self.environment["CHROME_BIN"] = binary
+        if offered and offered != binary:
+            return [f"{wanted} from {binary} as CHROME_BIN; the shell offered {offered}"]
+        return []
+
+    def _resolve_playwright_image(self) -> list[str]:
+        """Hold the local Playwright image tag to the pinned digest, when Docker is here at all.
+
+        A host without Docker runs no container tests, so its absence is not worth a note here;
+        `cedarcli check toolchain` still reports it.
+        """
+        code, _, _ = self._capture(["docker", "version", "--format", "{{.Server.Version}}"])
+        if code != 0:
+            return []
+        try:
+            self.provision_playwright_image(dict(self.environment))
+        except Exception as error:  # a provisioner reports its own reason; any failure is a note
+            return [f"Playwright image {TOOLCHAIN.playwright_image} could not be held to "
+                    f"{TOOLCHAIN.playwright_image_digest}: {error}"]
+        return []
+
+    def _provisioned(self, label, provision, offered, *, after=None, source=None,
+                     quiet_when_present=False) -> list[str]:
+        """Put a provisioned tool's directory first on PATH and say so in one line."""
+        home = self.environment.get("CEDAR_HOME")
+        if not home:
+            return []
+        try:
+            directory = str(provision(home))
+        except Exception as error:  # a provisioner reports its own reason; any failure is a note
+            return [f"{label} could not be provisioned: {error}"]
+        self._prepend_path(directory)
+        if after:
+            after(directory)
+        if quiet_when_present:
+            return []
+        where = f"{directory}, which the CLI provisions{' ' + source if source else ''}"
+        return [f"{label} from {where}; the shell offered {offered}"]
 
     def _resolve_java(self) -> list[str]:
         code, _, stderr = self._capture(["java", "-version"])
