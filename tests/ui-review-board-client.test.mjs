@@ -5,6 +5,45 @@ import {runInNewContext} from 'node:vm';
 
 const page=readFileSync(new URL('../assets/ui-review-board/index.html',import.meta.url),'utf8');
 const saving=page.slice(page.indexOf('let screenNoteWrites='),page.indexOf('function render()'));
+const monitor=readFileSync(new URL('../assets/ui-review-board/test-monitor.js',import.meta.url),'utf8');
+test('compact history restores complete evidence including retries and source identity',()=>{
+  const element={};
+  const context={$:()=>element,setInterval:()=>{}};
+  runInNewContext(monitor,context);
+  const source={revision:'exact'},machine={id:'one',label:'Laptop'};
+  const values=['test','Browser','failure details',source,machine,'failed','passed'];
+  const schemas=[['name','suite','message','source','machine','status','attemptRecords'],['name','suite','message','status','retry']];
+  const observation=[0,[0,1,2,3,4,5,[[1,[0,1,2,5,0]],[1,[0,1,2,6,1]]]]];
+  const result=context.unpackTests({encoding:'cedar-test-inventory-v1',values,schemas,inventory:{
+    runs:[{source:3,machine:4,diagnostic:2}],suites:[{name:1,machine:4}],
+    tests:[{name:0,suite:1,latest:0,history:[observation]}]}});
+  const t=result.tests[0];
+  assert.equal(t.latest,t.history[0]);assert.equal(t.name,'test');
+  assert.equal(t.latest.source,source);assert.equal(t.latest.machine,machine);
+  assert.equal(t.latest.message,'failure details');
+  assert.deepEqual(t.latest.attemptRecords.map(a=>[a.status,a.message]),[['failed','failure details'],['passed','failure details']]);
+  assert.equal(result.runs[0].diagnostic,'failure details');
+});
+test('automatic refresh does not supersede a slow history load and preserves open evidence',async()=>{
+  let release,requests=0,renders=0,timer,inspecting=false;
+  const element={hidden:false,textContent:'',querySelectorAll:()=>[]};
+  const context={document:{hidden:false,activeElement:null},
+    $:selector=>selector==='#test-monitor details[open]'?(inspecting?{}:null):selector==='#test-run-detail'?{textContent:''}:element,
+    api:()=>{requests++;return new Promise(resolve=>{release=resolve;});},
+    setInterval:callback=>{timer=callback;}};
+  runInNewContext(monitor,context);
+  context.renderTests=()=>{renders++;};
+  const load=context.openTests();
+  timer();timer();
+  assert.equal(requests,1,'minute ticks must not overtake the pending response');
+  release({runs:['first']});await load;
+  assert.equal(renders,1,'the initial response must become visible');
+  inspecting=true;
+  const refresh=context.openTests(true,true);
+  release({runs:['new']});await refresh;
+  assert.equal(requests,2);
+  assert.equal(renders,1,'automatic refresh must keep open evidence intact');
+});
 test('queued notes retain a preceding status and do not redraw a different screen', async()=>{
   const field={value:'First note'}, status={}, writes=[];
   const state={id:'one',evidenceId:'exact-evidence',group:'Editing',required:true};

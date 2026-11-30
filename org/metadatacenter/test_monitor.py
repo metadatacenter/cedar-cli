@@ -208,7 +208,7 @@ def console_tests(lines):
             if len(unique)-len(failed.intersection(unique)) == int(passed[1]):
                 result.extend({'name': n, 'suite':'Browser tests', 'status':'failed' if n in failed else 'passed', 'message':''} for n in unique)
                 pending, failed = [], set()
-    result.extend({'name': n, 'suite':'Browser tests','status':'failed','message':'Failure reported by the browser runner'} for n in failed)
+    result.extend({'name': n, 'suite':'Browser tests','status':'failed','message':'Failure reported by the browser runner'} for n in sorted(failed))
     return result
 
 
@@ -445,6 +445,57 @@ def summarize(runs, warnings=()):
     return {'tests':tests,'suites':list(suites.values()),'categories':categories,
             'runs':[{k:v for k,v in r.items() if k!='tests'} | {'counts':run_counts[r['id']]} for r in runs],
             'warnings':list(warnings)}
+
+
+def compact_inventory(report):
+    """Intern repeated evidence for browser transport without dropping history.
+
+    Large estates repeat diagnostics in first attempts, retries, latest results and
+    execution histories. The expanded JSON can exceed a browser's string limit.
+    This opt-in wire format keeps every record while sharing repeated values.
+    """
+    values, indices, objects, schemas, schema_indices = [], {}, {}, [], {}
+    fields = ('source', 'machine', 'message', 'diagnostic', 'name', 'suite', 'command',
+              'run', 'at', 'origin', 'repository', 'category', 'status')
+
+    def intern(value):
+        structured = isinstance(value, (dict, list))
+        if structured and id(value) in objects:
+            return objects[id(value)]
+        key = json.dumps(value, sort_keys=True, separators=(',', ':'))
+        if key not in indices:
+            indices[key] = len(values)
+            values.append(value)
+        index = indices[key]
+        if structured:
+            objects[id(value)] = index
+        return index
+
+    def record(item, row=False):
+        result = dict(item)
+        for field in fields:
+            if field in result:
+                result[field] = intern(result[field])
+        if 'attemptRecords' in result:
+            result['attemptRecords'] = [record(attempt, row=True) for attempt in result['attemptRecords']]
+        if row:
+            schema = tuple(result)
+            if schema not in schema_indices:
+                schema_indices[schema] = len(schemas)
+                schemas.append(schema)
+            return [schema_indices[schema], list(result.values())]
+        return result
+
+    tests = []
+    for test in report['tests']:
+        packed = record(test)
+        packed['history'] = [record(observation, row=True) for observation in test['history']]
+        packed['latest'] = 0  # summarize always selects the first history observation.
+        tests.append(packed)
+    return {'encoding': 'cedar-test-inventory-v1', 'values': values, 'schemas': schemas,
+            'inventory': {**report, 'tests': tests,
+                          'runs': [record(run) for run in report['runs']],
+                          'suites': [record(suite) for suite in report['suites']]}}
 
 
 def inventory(home, reports, ci_root=None, machine_id=None):

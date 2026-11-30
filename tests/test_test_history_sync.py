@@ -10,6 +10,24 @@ import pytest
 from org.metadatacenter import test_history_sync as s, test_monitor as m
 
 
+def test_board_worker_keeps_resolved_profile_for_credential_redaction(tmp_path):
+    import threading
+    from org.metadatacenter.util.InvocationContext import InvocationContext, use_context, invocation_environment
+    completed = threading.Event()
+    seen = []
+    def synchronize(home):
+        seen.append(invocation_environment().get('CEDAR_TEST_SECRET'))
+        completed.set()
+    with use_context(InvocationContext(environment={'CEDAR_TEST_SECRET': 'profile-only-value'})):
+        with patch.object(s, 'synchronize', side_effect=synchronize):
+            stop = s.start_worker(tmp_path)
+            try:
+                assert completed.wait(5)
+            finally:
+                stop.set()
+    assert seen == ['profile-only-value']
+
+
 class Archive:
     def __init__(self):
         self.data = {}

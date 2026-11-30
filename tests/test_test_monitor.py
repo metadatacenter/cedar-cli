@@ -12,6 +12,45 @@ def test_line_reporter_requires_accounted_passes():
     assert [(t['name'],t['status']) for t in cases]==[('[firefox] › tests/a.ts › first','passed'),('[firefox] › tests/a.ts › second','failed')]
 
 
+def test_failure_only_history_is_stable_across_python_processes():
+    import os
+    import subprocess
+    import sys
+    program = """
+import json
+from org.metadatacenter.test_monitor import console_tests
+print(json.dumps(console_tests([f'{n}) [chromium] › test-{n}' for n in range(20)])))
+"""
+    outputs = [subprocess.check_output([sys.executable, '-c', program],
+               env={**os.environ, 'PYTHONHASHSEED': str(seed)}) for seed in (1, 2, 3)]
+    assert outputs[0] == outputs[1] == outputs[2]
+
+
+def test_compact_inventory_shares_diagnostics_without_losing_attempts():
+    message = 'Retained failure evidence ' * 1000
+    case = {'name': 'same', 'suite': 'Browser', 'status': 'failed', 'message': message}
+    runs = [m.make_run(str(n), 'cedar-workspace', str(n), [case, {**case, 'retry': 1, 'status': 'passed'}],
+                       machine={'id': 'one', 'label': 'Laptop'}, source={'revision': 'exact'},
+                       diagnostic=message) for n in range(100)]
+    report = m.summarize(runs)
+    before = json.dumps(report)
+    packed = m.compact_inventory(report)
+    assert len(json.dumps(packed)) < len(before) / 10
+    assert json.dumps(report) == before
+    test = packed['inventory']['tests'][0]
+    assert len(test['history']) == 100 and test['latest'] == 0
+    def row(value):
+        return dict(zip(packed['schemas'][value[0]], value[1]))
+    for stored in test['history']:
+        observation = row(stored)
+        assert packed['values'][observation['message']] == message
+        assert packed['values'][observation['source']] == {'revision': 'exact'}
+        assert packed['values'][observation['machine']]['label'] == 'Laptop'
+        attempts = [row(attempt) for attempt in observation['attemptRecords']]
+        assert [packed['values'][attempt['status']] for attempt in attempts] == ['failed', 'passed']
+        assert all(packed['values'][attempt['message']] == message for attempt in attempts)
+
+
 def test_retry_and_duplicate_results_do_not_inflate_inventory():
     case={'name':'example','suite':'Browser','status':'failed'}
     old=m.make_run('old','cedar-workspace','2026-01-01',[case,case],origin='CLI')

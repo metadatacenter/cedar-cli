@@ -5,6 +5,7 @@ credential file or screenshot is uploaded. Bundles are immutable and content add
 there is no shared mutable index for concurrent machines to overwrite.
 """
 from contextlib import contextmanager
+from contextvars import copy_context
 from datetime import datetime, timezone
 import base64
 import fcntl
@@ -333,7 +334,8 @@ def start_worker(home):
         while not stop.is_set():
             synchronize(home)
             stop.wait(60)
-    threading.Thread(target=work, name='cedar-test-history', daemon=True).start()
+    context = copy_context()
+    threading.Thread(target=context.run, args=(work,), name='cedar-test-history', daemon=True).start()
     return stop
 
 

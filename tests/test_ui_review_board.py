@@ -395,6 +395,13 @@ class BoardServerTest(unittest.TestCase):
         self.assertEqual({'failed':1}, filtered['categories'][0]['counts'])
         self.assertEqual('Laptop', filtered['tests'][0]['latest']['machine']['label'])
         self.assertEqual(2, len(filtered['machines']))
+        compact = json.loads(self.get('/api/tests?compact=1&machine=a')[2])
+        self.assertEqual('cedar-test-inventory-v1', compact['encoding'])
+        self.assertEqual(filtered['categories'], compact['inventory']['categories'])
+        history = compact['inventory']['tests'][0]['history']
+        observation = dict(zip(compact['schemas'][history[0][0]], history[0][1]))
+        self.assertEqual('Laptop', compact['values'][observation['machine']]['label'])
+        self.assertEqual(len(filtered['tests'][0]['history']), len(history))
 
     def test_refuses_paths_outside_the_reports_and_non_images(self):
         outside = Path(self.temporary.name) / 'secret.png'

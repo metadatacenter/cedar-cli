@@ -1,11 +1,19 @@
 // Test evidence is read-only. Decisions and inspection notes remain in the design area.
-let testMode=false,testData=null,testView='attention',testCategory='all',testSearch='',testSelected=null,testPage=0,testMachine='',testLoad=0;
+let testMode=false,testData=null,testView='attention',testCategory='all',testSearch='',testSelected=null,testPage=0,testMachine='',testLoad=0,testPending=0;
 const testTitles={attention:'Needs attention',suites:'Latest suite runs',all:'All tests',history:'Run history'};
+function unpackTests(payload){
+ if(payload.encoding!=='cedar-test-inventory-v1')return payload;
+ const {inventory:data,values,schemas}=payload,fields=['source','machine','message','diagnostic','name','suite','command','run','at','origin','repository','category','status'];
+ const record=packed=>{const r=Array.isArray(packed)?Object.fromEntries(schemas[packed[0]].map((key,n)=>[key,packed[1][n]])):packed;for(const field of fields)if(Object.hasOwn(r,field))r[field]=values[r[field]];if(r.attemptRecords)r.attemptRecords=r.attemptRecords.map(record);return r;};
+ data.runs.forEach(record);data.suites.forEach(record);
+ for(const t of data.tests){record(t);t.history=t.history.map(record);t.latest=t.history[t.latest];}
+ return data;
+}
 function leaveTests(){testMode=false;$('#test-monitor').hidden=true;$('#list').hidden=false;$('#detail').hidden=false;render();}
-async function openTests(refresh=false,quiet=false){testMode=true;$('#list').hidden=true;$('#detail').hidden=true;$('#test-monitor').hidden=false;
+async function openTests(refresh=false,quiet=false){if(quiet&&testPending)return;testMode=true;$('#list').hidden=true;$('#detail').hidden=true;$('#test-monitor').hidden=false;
   $('#nav').innerHTML='<h2>Test monitor</h2>'+Object.entries(testTitles).map(([k,v])=>`<button class="entry ${testView===k?'on':''}" data-test-view="${k}">${v}</button>`).join('');
   $('#nav').querySelectorAll('[data-test-view]').forEach(b=>b.onclick=()=>{testView=b.dataset.testView;testSelected=null;testPage=0;openTests();});
-  if(!testData||refresh){if(!quiet)$('#test-monitor').textContent='Loading retained test results…';try{const request=++testLoad,data=await api('/api/tests'+(testMachine?'?machine='+encodeURIComponent(testMachine):''));if(request!==testLoad)return;testData=data;}catch(e){if(!quiet)$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}
+  if(!testData||refresh){if(!quiet)$('#test-monitor').textContent='Loading retained test results…';testPending++;try{const request=++testLoad,data=unpackTests(await api('/api/tests?compact=1'+(testMachine?'&machine='+encodeURIComponent(testMachine):'')));if(request!==testLoad)return;testData=data;}catch(e){if(!quiet)$('#test-monitor').textContent='Could not read test history: '+e.message;return;}finally{testPending--;}}
   const inspecting=$('#test-monitor details[open]')||$('#test-run-detail')?.textContent.trim();
   if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))renderTests();}
 function renderTests(){
