@@ -4,6 +4,7 @@ Missing per-test records are never interpreted as passing tests. Test identities
 repository, suite and browser/configuration. Retries do not replace their first attempt.
 """
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -17,16 +18,42 @@ import xml.etree.ElementTree as ET
 CATEGORIES = ('Frontend', 'Backend', 'End-to-end', 'CLI & tooling')
 ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 SKIP = {'node_modules', '.git', '.venv', 'coverage', 'dist', '.angular'}
+_input_tracker = ContextVar('test_evidence_inputs', default=None)
+
+
+def _watch_input(path):
+    tracker = _input_tracker.get()
+    if tracker is not None:
+        tracker.watch(Path(path))
+
+
+def _glob(root, pattern):
+    tracker = _input_tracker.get()
+    if tracker is not None:
+        tracker.watch_glob(Path(root), pattern)
+    return Path(root).glob(pattern)
+
+
+def _text(path):
+    _watch_input(path)
+    return Path(path).read_text(errors='replace')
+
+
+def _bytes(path):
+    _watch_input(path)
+    return Path(path).read_bytes()
 
 
 def read(path):
     try:
+        _watch_input(path)
         return json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return None
 
 
 def stamp(path):
+    _watch_input(path)
     return datetime.fromtimestamp(Path(path).stat().st_mtime, timezone.utc).isoformat()
 
 
@@ -62,6 +89,7 @@ def xml_files(root):
 def junit(paths):
     result = []
     for path in paths:
+        _watch_input(path)
         try:
             if path.stat().st_size > 20_000_000:
                 continue
@@ -97,7 +125,9 @@ def junit(paths):
 
 def report_files(root):
     """Allowlisted report formats, without walking dependencies or following links."""
+    _watch_input(root)
     for directory, children, files in os.walk(root, followlinks=False):
+        _watch_input(directory)
         children[:] = [n for n in children if n not in SKIP and not (Path(directory)/n).is_symlink()]
         for name in files:
             p=Path(directory)/name
@@ -115,7 +145,7 @@ def structured(paths):
         elif p.suffix=='.jsonl':
             # JSONL is delimited by LF. Unicode line separators are legal inside
             # JSON strings and appear literally in JavaScript reporter output.
-            for line in p.read_text(errors='replace').split('\n'):
+            for line in _text(p).split('\n'):
                 try:
                     t=json.loads(line)
                     if t.get('status') in ('passed','failed','skipped','not run') and isinstance(t.get('name'),str) and isinstance(t.get('suite'),str):
@@ -264,14 +294,14 @@ def retain_command(home, repo, cwd, command, lines, code, started, source_root=N
 def load_runs(home, reports, ci_root=None):
     home, reports = Path(home), Path(reports)
     runs, warnings = [], []
-    for p in (reports/'test-monitor/runs').glob('*.json'):
+    for p in _glob(reports/'test-monitor/runs', '*.json'):
         r = read(p)
         if isinstance(r, dict) and isinstance(r.get('tests'), list):
             runs.append(r)
         else:
             warnings.append('Unreadable retained run: '+p.name)
     journey = home/'cedar-development/ops/e2e/reports/journey-history'
-    for p in journey.glob('*.json'):
+    for p in _glob(journey, '*.json'):
         r = read(p)
         if not isinstance(r, dict) or r.get('inventoryMode') == 'candidate':
             continue
@@ -286,7 +316,7 @@ def load_runs(home, reports, ci_root=None):
     # cannot tell which individual checks failed. Never import fixture bodies or HTTP logs.
     smoke = home/'cedar-development/ops/e2e/reports/smoke-gate'
     for prefix, label in (('rest-smoke-', 'REST checks'), ('search-smoke-', 'Search checks')):
-        for p in smoke.glob(prefix+'*.json'):
+        for p in _glob(smoke, prefix+'*.json'):
             r = read(p)
             if not isinstance(r, dict) or r.get('inventoryMode') == 'candidate' or p.name.endswith('.preflight.json'):
                 continue
@@ -305,7 +335,7 @@ def load_runs(home, reports, ci_root=None):
                                  outcome={'PASS':'passed','FAIL':'failed','IMPLEMENTED_CASES_PASS_WITH_DECLARED_GAPS':'passed'}.get(r.get('verdict',r.get('status')),'unknown'),
                                  limitations=r.get('exclusions',[])))
     ci = Path(ci_root) if ci_root else Path.home()/'.cedar/local-ci'
-    for p in (home/'.cedar/cee-demos/runs').glob('*/structured-tests/*/*/test-monitor-record.json'):
+    for p in _glob(home/'.cedar/cee-demos/runs', '*/structured-tests/*/*/test-monitor-record.json'):
         r = read(p)
         if not isinstance(r, dict):
             continue
@@ -316,22 +346,23 @@ def load_runs(home, reports, ci_root=None):
                              source=r.get('source'),origin='Framework consumer gate',command=r.get('command'),
                              outcome='passed' if r.get('exitCode')==0 else 'failed' if r.get('exitCode') is not None else 'unknown'))
     # Older evidence is keyed by commit. New runs additionally retain a run-scoped record.
-    records = list((ci/'evidence').glob('**/*.json')) + list((ci/'runs').glob('*/test-monitor-record.json'))
+    records = list(_glob(ci/'evidence', '**/*.json')) + list(_glob(ci/'runs', '*/test-monitor-record.json'))
     seen = set()
     for p in records:
         r = read(p)
         if not isinstance(r, dict) or not r.get('runDirectory') or r['runDirectory'] in seen:
             continue
         seen.add(r['runDirectory'])
+        _watch_input(r['runDirectory'])
         directory = Path(r['runDirectory']).resolve()
         if not directory.is_relative_to((ci/'runs').resolve()):
             continue
         step_paths = list(report_files(directory/'artifacts/structured-tests'))
-        step_hashes = {hashlib.sha256(p.read_bytes()).digest() for p in step_paths}
+        step_hashes = {hashlib.sha256(_bytes(p)).digest() for p in step_paths}
         tests = structured(p for p in report_files(directory/'artifacts') if 'structured-tests' not in p.parts
-                           and hashlib.sha256(p.read_bytes()).digest() not in step_hashes)
+                           and hashlib.sha256(_bytes(p)).digest() not in step_hashes)
         step_browser = False
-        for step in (directory/'artifacts/structured-tests').glob('*/*'):
+        for step in _glob(directory/'artifacts/structured-tests', '*/*'):
             metadata = read(step/'step.json') or {}
             for group in report_groups(report_files(step)):
                 cases = structured(group)
@@ -350,13 +381,15 @@ def load_runs(home, reports, ci_root=None):
                 yield job
                 yield from jobs(job.get('called', []))
         for job in jobs(r.get('jobs', [])):
+            _watch_input(job.get('log', ''))
             log = Path(job.get('log','')).resolve()
+            _watch_input(log)
             if not has_browser and log.is_relative_to(directory) and log.is_file():
-                tests += console_tests(log.read_text(errors='replace').splitlines())
+                tests += console_tests(_text(log).splitlines())
         runs.append(make_run('ci:'+digest(directory.name), r['repository'], r['startedAt'], tests,
                              source=r.get('revision'), outcome={'success':'passed','failure':'failed'}.get(r.get('conclusion'),'unknown'), origin='Local CI'))
     retained_reports = {(r['repository'], value) for r in runs for value in r.get('reportDigests',[])}
-    for p in (home/'.cedar/build-reports/failures').glob('*/manifest.json'):
+    for p in _glob(home/'.cedar/build-reports/failures', '*/manifest.json'):
         r = read(p)
         if not isinstance(r, dict):
             continue
@@ -364,9 +397,10 @@ def load_runs(home, reports, ci_root=None):
         if not repo.startswith('cedar-'):
             continue
         log = p.parent/'.cedar-build-commands.log'
-        lines = log.read_text(errors='replace').splitlines() if log.is_file() else []
+        _watch_input(log)
+        lines = _text(log).splitlines() if log.is_file() else []
         paths = list(report_files(p.parent))
-        fresh = [report for report in paths if (repo,hashlib.sha256(report.read_bytes()).hexdigest()) not in retained_reports]
+        fresh = [report for report in paths if (repo,hashlib.sha256(_bytes(report)).hexdigest()) not in retained_reports]
         if paths and not fresh:
             continue  # Diagnostic copies are evidence for the retained execution, not another run.
         tests = structured(fresh)
@@ -375,7 +409,7 @@ def load_runs(home, reports, ci_root=None):
         runs.append(make_run('failure:'+p.parent.name, repo, r.get('createdAt',stamp(p)), tests,
                              outcome='failed', origin='Historical failure bundle', diagnostic=clean('\n'.join(lines[-160:]))))
     # Command-only records expose coverage gaps, never invented individual passes.
-    for p in (home/'.cedar/build-reports').glob('*.json'):
+    for p in _glob(home/'.cedar/build-reports', '*.json'):
         r = read(p)
         if not isinstance(r, dict):
             continue

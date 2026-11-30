@@ -12,6 +12,7 @@ an unlinked finding resembles. A design decision and a captured state keep their
 which are already stable.
 """
 from collections import Counter
+import gzip
 import hashlib
 import json
 import math
@@ -658,18 +659,31 @@ def record_answer(reports, body):
 
 def make_handler(reports):
     reports = Path(reports).resolve()
+    from org.metadatacenter.test_history_view import HistoryView, SnapshotExpired
+    home = reports.parent.parent
+    ci = None if reports == home / '.cedar/reports' else reports / 'local-ci'
+    history = HistoryView(home, reports, ci)
 
     class Handler(BaseHTTPRequestHandler):
-        def respond(self, code, body, kind='application/json; charset=utf-8', cache='no-store'):
+        def respond(self, code, body, kind='application/json; charset=utf-8', cache='no-store', encoding=None):
             self.send_response(code)
             self.send_header('Content-Type', kind)
             self.send_header('Cache-Control', cache)
             self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Content-Length', str(len(body)))
+            if encoding:
+                self.send_header('Content-Encoding', encoding)
+                self.send_header('Vary', 'Accept-Encoding')
             self.end_headers()
             self.wfile.write(body)
 
         def fail(self, code, message):
             self.respond(code, json.dumps({'error': message}).encode())
+
+        def history_response(self, body):
+            if any(part.strip().lower() == 'gzip' for part in self.headers.get('Accept-Encoding', '').split(',')):
+                return self.respond(200, gzip.compress(body, compresslevel=1, mtime=0), encoding='gzip')
+            return self.respond(200, body)
 
         def do_GET(self):
             url = urlparse(self.path)
@@ -679,6 +693,11 @@ def make_handler(reports):
                     return self.respond(200, PAGE.read_bytes(), 'text/html; charset=utf-8')
                 if url.path == '/test-monitor.js':
                     return self.respond(200, (PAGE.parent/'test-monitor.js').read_bytes(), 'text/javascript; charset=utf-8')
+                if url.path == '/api/test-history':
+                    return self.history_response(history.index(query.get('machine', [None])[0], query.get('version', [None])[0]))
+                if url.path == '/api/test-evidence':
+                    result = history.evidence(query.get('version', [''])[0], query.get('id', [''])[0])
+                    return self.history_response(json.dumps(result, separators=(',', ':')).encode())
                 if url.path == '/api/tests':
                     from org.metadatacenter.test_monitor import inventory, compact_inventory
                     # A custom report root is isolated from this machine's estate evidence.
@@ -704,6 +723,8 @@ def make_handler(reports):
                         return self.fail(404, 'No such image')
                     return self.respond(200, target.read_bytes(), mimetypes.guess_type(target.name)[0] or 'image/png',
                                         'private, max-age=3600')
+            except SnapshotExpired as error:
+                return self.fail(409, str(error))
             except (OSError, ValueError, KeyError) as error:
                 return self.fail(400, str(error))
             self.fail(404, 'Not found')

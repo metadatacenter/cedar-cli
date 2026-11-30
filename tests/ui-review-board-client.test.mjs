@@ -27,7 +27,7 @@ test('compact history restores complete evidence including retries and source id
 test('automatic refresh does not supersede a slow history load and preserves open evidence',async()=>{
   let release,requests=0,renders=0,timer,inspecting=false;
   const element={hidden:false,textContent:'',querySelectorAll:()=>[]};
-  const context={document:{hidden:false,activeElement:null},
+  const context={URLSearchParams,document:{hidden:false,activeElement:null},
     $:selector=>selector==='#test-monitor details[open]'?(inspecting?{}:null):selector==='#test-run-detail'?{textContent:''}:element,
     api:()=>{requests++;return new Promise(resolve=>{release=resolve;});},
     setInterval:callback=>{timer=callback;}};
@@ -36,13 +36,55 @@ test('automatic refresh does not supersede a slow history load and preserves ope
   const load=context.openTests();
   timer();timer();
   assert.equal(requests,1,'minute ticks must not overtake the pending response');
-  release({runs:['first']});await load;
+  release({version:'first',data:{runs:['first']},warnings:[],sync:null});await load;
   assert.equal(renders,1,'the initial response must become visible');
   inspecting=true;
   const refresh=context.openTests(true,true);
-  release({runs:['new']});await refresh;
+  release({version:'new',data:{runs:['new']},warnings:[],sync:null});await refresh;
   assert.equal(requests,2);
   assert.equal(renders,1,'automatic refresh must keep open evidence intact');
+});
+test('unchanged refresh retains loaded rows and only updates synchronization status',async()=>{
+  const element={hidden:false,textContent:'',querySelectorAll:()=>[]},sync={textContent:''};
+  let renders=0,calls=0;
+  const context={URLSearchParams,document:{hidden:false,activeElement:null},
+    $:selector=>selector==='#test-sync-status'?sync:selector==='#test-monitor details[open]'?null:selector==='#test-run-detail'?{textContent:''}:element,
+    setInterval:()=>{},api:async()=>++calls===1?{version:'one',data:{runs:['kept']},warnings:[],sync:null}:
+      {version:'one',unchanged:true,warnings:[],sync:{lastSuccess:'2026-11-30T10:00:00Z',pending:2}}};
+  runInNewContext(monitor,context);context.renderTests=()=>{renders++;};
+  await context.openTests();await context.openTests(true,true);
+  assert.equal(renders,1);assert.match(sync.textContent,/2 bundles awaiting upload/);
+  assert.equal(runInNewContext('testData.runs[0]',context),'kept');
+});
+test('detail requests are coalesced, versioned, and failures remain retryable',async()=>{
+  const element={},responses=[];let calls=0;
+  const context={$:()=>element,setInterval:()=>{},fetch:async url=>{
+    calls++;return new Promise(resolve=>responses.push({url,resolve}));}};
+  runInNewContext(monitor,context);
+  const first=context.loadTestEvidence({version:'one'},{id:'test'});
+  const concurrent=context.loadTestEvidence({version:'one'},{id:'test'});
+  assert.equal(calls,1);
+  responses[0].resolve({ok:true,json:async()=>({history:[{message:'complete'}]})});
+  assert.deepEqual(await first,await concurrent);
+  const next=context.loadTestEvidence({version:'two'},{id:'test'});
+  assert.match(responses[1].url,/version=two/);
+  responses[1].resolve({ok:false,status:409,json:async()=>({error:'expired'})});
+  await assert.rejects(next,e=>e.status===409);
+  const retry=context.loadTestEvidence({version:'two'},{id:'test'});
+  assert.equal(calls,3);
+  responses[2].resolve({ok:true,json:async()=>({history:[]})});await retry;
+});
+test('a slower machine response cannot replace the newly selected machine',async()=>{
+  const element={hidden:false,textContent:'',querySelectorAll:()=>[]},responses=[];
+  const context={URLSearchParams,document:{hidden:false,activeElement:null},
+    $:selector=>selector==='#test-monitor details[open]'?null:selector==='#test-run-detail'?{textContent:''}:element,
+    api:()=>new Promise(resolve=>responses.push(resolve)),setInterval:()=>{}};
+  runInNewContext(monitor,context);context.renderTests=()=>{};
+  runInNewContext("testMachine='old'",context);const old=context.openTests(true);
+  runInNewContext("testMachine='new'",context);const newer=context.openTests(true);
+  responses[1]({version:'new',data:{runs:['new']},warnings:[],sync:null});await newer;
+  responses[0]({version:'old',data:{runs:['old']},warnings:[],sync:null});await old;
+  assert.equal(runInNewContext('testData.runs[0]',context),'new');
 });
 test('queued notes retain a preceding status and do not redraw a different screen', async()=>{
   const field={value:'First note'}, status={}, writes=[];

@@ -402,6 +402,22 @@ class BoardServerTest(unittest.TestCase):
         observation = dict(zip(compact['schemas'][history[0][0]], history[0][1]))
         self.assertEqual('Laptop', compact['values'][observation['machine']]['label'])
         self.assertEqual(len(filtered['tests'][0]['history']), len(history))
+        index = json.loads(self.get('/api/test-history?machine=a')[2])
+        self.assertEqual(filtered['categories'], index['data']['categories'])
+        self.assertEqual(filtered['runs'], index['data']['runs'])
+        self.assertNotIn('history', index['data']['tests'][0])
+        identifier = index['data']['tests'][0]['id']
+        detail = json.loads(self.get('/api/test-evidence?version=' + index['version'] + '&id=' + identifier)[2])
+        self.assertEqual(filtered['tests'][0], detail)
+        unchanged = json.loads(self.get('/api/test-history?machine=a&version=' + index['version'])[2])
+        self.assertTrue(unchanged['unchanged'])
+        self.assertNotIn('data', unchanged)
+        self.assertEqual(409, self.status(lambda: self.get('/api/test-evidence?version=expired&id=' + identifier)))
+        import gzip
+        request = Request(self.base + '/api/test-history?machine=a', headers={'Accept-Encoding': 'gzip'})
+        with urlopen(request) as response:
+            self.assertEqual('gzip', response.headers.get('Content-Encoding'))
+            self.assertEqual(index, json.loads(gzip.decompress(response.read())))
 
     def test_refuses_paths_outside_the_reports_and_non_images(self):
         outside = Path(self.temporary.name) / 'secret.png'

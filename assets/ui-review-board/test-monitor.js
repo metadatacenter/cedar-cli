@@ -1,5 +1,6 @@
 // Test evidence is read-only. Decisions and inspection notes remain in the design area.
-let testMode=false,testData=null,testView='attention',testCategory='all',testSearch='',testSelected=null,testPage=0,testMachine='',testLoad=0,testPending=0;
+let testMode=false,testData=null,testView='attention',testCategory='all',testSearch='',testSelected=null,testPage=0,testMachine='',testLoad=0,testPending=0,testRender=0;
+const testEvidence=new Map();
 const testTitles={attention:'Needs attention',suites:'Latest suite runs',all:'All tests',history:'Run history'};
 function unpackTests(payload){
  if(payload.encoding!=='cedar-test-inventory-v1')return payload;
@@ -9,14 +10,37 @@ function unpackTests(payload){
  for(const t of data.tests){record(t);t.history=t.history.map(record);t.latest=t.history[t.latest];}
  return data;
 }
-function leaveTests(){testMode=false;$('#test-monitor').hidden=true;$('#list').hidden=false;$('#detail').hidden=false;render();}
-async function openTests(refresh=false,quiet=false){if(quiet&&testPending)return;testMode=true;$('#list').hidden=true;$('#detail').hidden=true;$('#test-monitor').hidden=false;
+async function loadTestEvidence(data,test){
+ if(test.history)return test;
+ const key=data.version+':'+test.id;
+ if(!testEvidence.has(key)){
+  testPending++;
+  const pending=(async()=>{try{const r=await fetch('/api/test-evidence?version='+encodeURIComponent(data.version)+'&id='+encodeURIComponent(test.id));const body=await r.json();if(!r.ok)throw Object.assign(new Error(body.error||r.statusText),{status:r.status});return body;}finally{testPending--;}})();
+  testEvidence.set(key,pending);
+  while(testEvidence.size>100)testEvidence.delete(testEvidence.keys().next().value);
+  pending.catch(()=>{if(testEvidence.get(key)===pending)testEvidence.delete(key);});
+ }
+ return testEvidence.get(key);
+}
+function leaveTests(){testMode=false;testRender++;$('#test-monitor').hidden=true;$('#list').hidden=false;$('#detail').hidden=false;render();}
+async function openTests(refresh=false,quiet=false){if(quiet&&testPending)return;testMode=true;if(!quiet)testRender++;$('#list').hidden=true;$('#detail').hidden=true;$('#test-monitor').hidden=false;
+ if(!quiet){
   $('#nav').innerHTML='<h2>Test monitor</h2>'+Object.entries(testTitles).map(([k,v])=>`<button class="entry ${testView===k?'on':''}" data-test-view="${k}">${v}</button>`).join('');
   $('#nav').querySelectorAll('[data-test-view]').forEach(b=>b.onclick=()=>{testView=b.dataset.testView;testSelected=null;testPage=0;openTests();});
-  if(!testData||refresh){if(!quiet)$('#test-monitor').textContent='Loading retained test results…';testPending++;try{const request=++testLoad,data=unpackTests(await api('/api/tests?compact=1'+(testMachine?'&machine='+encodeURIComponent(testMachine):'')));if(request!==testLoad)return;testData=data;}catch(e){if(!quiet)$('#test-monitor').textContent='Could not read test history: '+e.message;return;}finally{testPending--;}}
+ }
+ let changed=true;
+ if(!testData||refresh){if(!quiet)$('#test-monitor').textContent='Loading retained test results…';testPending++;try{
+  const query=new URLSearchParams();if(testMachine)query.set('machine',testMachine);if(testData?.machineFilter===testMachine)query.set('version',testData.version);
+  const request=++testLoad,payload=await api('/api/test-history?'+query);if(request!==testLoad)return;
+  changed=!payload.unchanged||JSON.stringify(testData?.warnings)!==JSON.stringify(payload.warnings);
+  if(!payload.unchanged)testData={...payload.data,version:payload.version,machineFilter:testMachine};
+  testData.sync=payload.sync;testData.warnings=payload.warnings;
+ }catch(e){if(!quiet)$('#test-monitor').textContent='Could not read test history: '+e.message;return;}finally{testPending--;}}
+ if(quiet&&!changed){const sync=$('#test-sync-status');if(sync&&testData.sync?.lastSuccess)sync.textContent=`Shared history last synchronized ${new Date(testData.sync.lastSuccess).toLocaleString()}. ${testData.sync.pending||0} bundles awaiting upload.`;return;}
   const inspecting=$('#test-monitor details[open]')||$('#test-run-detail')?.textContent.trim();
-  if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))renderTests();}
-function renderTests(){
+  if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))await renderTests();}
+async function renderTests(){
+ const request=++testRender;
  const scroll=$('#test-monitor').scrollTop;
  const d=testData, match=r=>(testCategory==='all'||r.category===testCategory)&&[r.name,r.repository,r.suite,r.command,r.origin].join(' ').toLowerCase().includes(testSearch.toLowerCase());
  const table=(heads,rows)=>`<div class="test-table"><table><thead><tr>${heads.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
@@ -38,17 +62,22 @@ function renderTests(){
  const start=testPage*100,pageRows=rows.slice(start,start+100);
  const selected=pageRows.find(t=>t.id===testSelected)||pageRows[0];testSelected=selected?.id;
  const paging=rows.length>100?`<p class="test-controls"><button id="test-prev" ${testPage===0?'disabled':''}>Previous 100</button><span>${start+1}–${Math.min(start+100,rows.length)} of ${rows.length} tests</span><button id="test-next" ${start+100>=rows.length?'disabled':''}>Next 100</button></p>`:'';
- content='<p class="note">Failure counts use the last 20 recorded first attempts. Source changes remain visible; mixed outcomes alone do not prove a flaky test. Historical failure-only evidence cannot establish an unbiased failure rate.</p>'+paging+table(['Test','Latest','Failed first attempts','Last 10 (oldest → newest)'],pageRows.map((t,n)=>`<tr class="${t.id===testSelected?'test-selected':''}"><td><button class="test-link" data-test-id="${t.id}">${start+n+1}. ${esc(t.name)}</button><br><span class="note">${esc(t.repository)} · ${esc(t.suite)}</span></td><td>${status(t.latest.status)}<br><span class="note">${host(t.latest)}</span></td><td>${t.failures}/${t.attempts}</td><td>${t.history.filter(h=>!h.retryOf).slice(0,10).reverse().map(h=>status(h.status)).join(' ')}</td></tr>`));
+ content='<p class="note">Failure counts use the last 20 recorded first attempts. Source changes remain visible; mixed outcomes alone do not prove a flaky test. Historical failure-only evidence cannot establish an unbiased failure rate.</p>'+paging+table(['Test','Latest','Failed first attempts','Last 10 (oldest → newest)'],pageRows.map((t,n)=>`<tr class="${t.id===testSelected?'test-selected':''}"><td><button class="test-link" data-test-id="${t.id}">${start+n+1}. ${esc(t.name)}</button><br><span class="note">${esc(t.repository)} · ${esc(t.suite)}</span></td><td>${status(t.latest.status)}<br><span class="note">${host(t.latest)}</span></td><td>${t.failures}/${t.attempts}</td><td>${(t.recent||t.history.filter(h=>!h.retryOf).slice(0,10)).slice().reverse().map(h=>status(h.status)).join(' ')}</td></tr>`));
  if(!rows.length)content+='<p class="empty">No recorded tests match these filters.</p>';
- if(selected)content+=`<section class="test-detail"><div class="item-heading"><h2>${esc(selected.name)}</h2><span class="item-position">${rows.indexOf(selected)+1}/${rows.length}</span></div><p>${esc(selected.repository)} · ${esc(selected.suite)}</p><p>${selected.recovered} recoveries on retry</p>`+table(['Recorded','Machine','Outcome','Source','Failure / evidence'],selected.history.slice(0,40).map(h=>`<tr><td>${date(h.at)}${h.retryOf?'<br>Linked retry':''}</td><td>${host(h)}</td><td>${status(h.status)}</td><td><details><summary>Source identity</summary><pre>${esc(JSON.stringify(h.source,null,2)||'Unavailable')}</pre></details></td><td>${esc(h.message)}${h.attemptRecords?.length>1?`<details><summary>${h.attemptRecords.length} attempts / repeats</summary>${h.attemptRecords.map(a=>`<p>Repeat ${(a.repeat||0)+1}, attempt ${(a.retry||0)+1}: ${status(a.status)} ${esc(a.message)}</p>`).join('')}</details>`:''}<br>${runLink(h.run)}</td></tr>`))+'</section>';
+ let history=[];
+ if(selected){try{history=(await loadTestEvidence(d,selected)).history;}catch(e){if(request!==testRender||testData!==d||!testMode)return;if(e.status===409){await openTests(true);return;}$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}
+ if(selected)content+=`<section class="test-detail"><div class="item-heading"><h2>${esc(selected.name)}</h2><span class="item-position">${rows.indexOf(selected)+1}/${rows.length}</span></div><p>${esc(selected.repository)} · ${esc(selected.suite)}</p><p>${selected.recovered} recoveries on retry</p>`+table(['Recorded','Machine','Outcome','Source','Failure / evidence'],history.slice(0,40).map(h=>`<tr><td>${date(h.at)}${h.retryOf?'<br>Linked retry':''}</td><td>${host(h)}</td><td>${status(h.status)}</td><td><details><summary>Source identity</summary><pre>${esc(JSON.stringify(h.source,null,2)||'Unavailable')}</pre></details></td><td>${esc(h.message)}${h.attemptRecords?.length>1?`<details><summary>${h.attemptRecords.length} attempts / repeats</summary>${h.attemptRecords.map(a=>`<p>Repeat ${(a.repeat||0)+1}, attempt ${(a.retry||0)+1}: ${status(a.status)} ${esc(a.message)}</p>`).join('')}</details>`:''}<br>${runLink(h.run)}</td></tr>`))+'</section>';
  }
- $('#test-monitor').innerHTML=`<div class="test-heading"><h2>${testTitles[testView]}</h2><button id="test-refresh">Refresh records</button></div><div class="test-controls"><input id="test-search" type="search" aria-label="Search tests" placeholder="Search tests, suites, repositories" value="${esc(testSearch)}"><select id="test-category" aria-label="Test category"><option value="all">All categories</option>${d.categories.map(c=>`<option ${c.name===testCategory?'selected':''}>${esc(c.name)}</option>`).join('')}</select><select id="test-machine" aria-label="Test machine"><option value="">All machines</option>${(d.machines||[]).map(m=>`<option value="${esc(m.id)}" ${m.id===testMachine?'selected':''}>${esc(m.label)} (${esc(m.id.slice(0,6))})</option>`).join('')}</select></div>${d.sync?.lastSuccess?`<p class="note">Shared history last synchronized ${date(d.sync.lastSuccess)}. ${d.sync.pending||0} bundles awaiting upload.</p>`:''}${d.warnings.length?`<details><summary>Evidence limitations (${d.warnings.length})</summary>${d.warnings.map(esc).join('<br>')}</details>`:''}${content}<div id="test-run-detail"></div>`;
+ if(request!==testRender||testData!==d||!testMode)return;
+ const search=$('#test-search'),selection=search&&document.activeElement===search?[search.selectionStart,search.selectionEnd]:null;
+ $('#test-monitor').innerHTML=`<div class="test-heading"><h2>${testTitles[testView]}</h2><button id="test-refresh">Refresh records</button></div><div class="test-controls"><input id="test-search" type="search" aria-label="Search tests" placeholder="Search tests, suites, repositories" value="${esc(testSearch)}"><select id="test-category" aria-label="Test category"><option value="all">All categories</option>${d.categories.map(c=>`<option ${c.name===testCategory?'selected':''}>${esc(c.name)}</option>`).join('')}</select><select id="test-machine" aria-label="Test machine"><option value="">All machines</option>${(d.machines||[]).map(m=>`<option value="${esc(m.id)}" ${m.id===testMachine?'selected':''}>${esc(m.label)} (${esc(m.id.slice(0,6))})</option>`).join('')}</select></div>${d.sync?.lastSuccess?`<p class="note" id="test-sync-status">Shared history last synchronized ${date(d.sync.lastSuccess)}. ${d.sync.pending||0} bundles awaiting upload.</p>`:''}${d.warnings.length?`<details><summary>Evidence limitations (${d.warnings.length})</summary>${d.warnings.map(esc).join('<br>')}</details>`:''}${content}<div id="test-run-detail"></div>`;
  $('#test-monitor').scrollTop=scroll;
+ if(selection){$('#test-search').focus();$('#test-search').setSelectionRange(...selection);}
  for(const [id,delta] of [['test-prev',-1],['test-next',1]])if($('#'+id))$('#'+id).onclick=()=>{testPage+=delta;testSelected=null;renderTests();$('#test-monitor').scrollTo(0,0);};
  $('#test-refresh').onclick=()=>openTests(true);
  $('#test-machine').onchange=e=>{testMachine=e.target.value;testSelected=null;testPage=0;openTests(true);};
  $('#test-category').onchange=e=>{testCategory=e.target.value;testSelected=null;testPage=0;renderTests();};
- $('#test-search').oninput=e=>{testSearch=e.target.value;testPage=0;const p=e.target.selectionStart;renderTests();$('#test-search').focus();$('#test-search').setSelectionRange(p,p);};
+ $('#test-search').oninput=e=>{testSearch=e.target.value;testPage=0;renderTests();};
  $('#test-monitor').querySelectorAll('[data-test-id]').forEach(b=>b.onclick=()=>{testSelected=b.dataset.testId;renderTests();});
  $('#test-monitor').querySelectorAll('[data-test-run]').forEach(b=>b.onclick=()=>{const r=d.runs.find(r=>r.id===b.dataset.testRun);$('#test-run-detail').innerHTML=`<h3>Run evidence</h3><p>${esc(r.repository)} · ${esc(r.origin)} · ${date(r.at)} · ${host(r)}</p><pre>${esc(JSON.stringify(r,null,2))}</pre>`;$('#test-run-detail').scrollIntoView({block:'start'});});
 }

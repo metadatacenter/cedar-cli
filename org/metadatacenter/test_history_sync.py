@@ -5,7 +5,6 @@ credential file or screenshot is uploaded. Bundles are immutable and content add
 there is no shared mutable index for concurrent machines to overwrite.
 """
 from contextlib import contextmanager
-from contextvars import copy_context
 from datetime import datetime, timezone
 import base64
 import fcntl
@@ -329,13 +328,17 @@ def synchronize(home, *, client=None, ci_root=None, download_only=False, wait=Fa
 
 
 def start_worker(home):
+    from org.metadatacenter.util.InvocationContext import invocation_environment
     stop = threading.Event()
+    environment = dict(invocation_environment())
     def work():
         while not stop.is_set():
-            synchronize(home)
+            # Large legacy reports hold the GIL while parsing. Use the same
+            # detached worker as completed CLI commands, with the resolved
+            # profile retained for credentials and diagnostic redaction.
+            enqueue_sync(home, environment)
             stop.wait(60)
-    context = copy_context()
-    threading.Thread(target=context.run, args=(work,), name='cedar-test-history', daemon=True).start()
+    threading.Thread(target=work, name='cedar-test-history', daemon=True).start()
     return stop
 
 
