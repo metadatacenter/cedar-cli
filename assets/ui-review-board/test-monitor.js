@@ -6,7 +6,8 @@ async function openTests(refresh=false,quiet=false){testMode=true;$('#list').hid
   $('#nav').innerHTML='<h2>Test monitor</h2>'+Object.entries(testTitles).map(([k,v])=>`<button class="entry ${testView===k?'on':''}" data-test-view="${k}">${v}</button>`).join('');
   $('#nav').querySelectorAll('[data-test-view]').forEach(b=>b.onclick=()=>{testView=b.dataset.testView;testSelected=null;testPage=0;openTests();});
   if(!testData||refresh){if(!quiet)$('#test-monitor').textContent='Loading retained test results…';try{const request=++testLoad,data=await api('/api/tests'+(testMachine?'?machine='+encodeURIComponent(testMachine):''));if(request!==testLoad)return;testData=data;}catch(e){if(!quiet)$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}
-  if(testMode&&(!quiet||!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea')))renderTests();}
+  const inspecting=$('#test-monitor details[open]')||$('#test-run-detail')?.textContent.trim();
+  if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))renderTests();}
 function renderTests(){
  const scroll=$('#test-monitor').scrollTop;
  const d=testData, match=r=>(testCategory==='all'||r.category===testCategory)&&[r.name,r.repository,r.suite,r.command,r.origin].join(' ').toLowerCase().includes(testSearch.toLowerCase());
