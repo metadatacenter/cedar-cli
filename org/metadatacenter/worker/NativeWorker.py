@@ -43,8 +43,8 @@ class NativeWorker(Worker):
                 show_title: bool = True, refresh_dependencies: bool = False,
                 ready_through_nginx: bool = False):
         if action in {'start', 'restart', 'run-one'}:
-            from org.metadatacenter.release_support.toolchain import ToolchainResolver
-            for note in ToolchainResolver(invocation_environment()).resolve():
+            from org.metadatacenter.release_support.toolchain import WORKSTATION_TOOLS, ToolchainResolver
+            for note in ToolchainResolver(invocation_environment(), tools=WORKSTATION_TOOLS).resolve():
                 console.print(f'Toolchain: {note}', markup=False)
         arguments = [cls.controller_path(), action, *services]
         command = " ".join(shlex.quote(argument) for argument in arguments)

@@ -178,3 +178,15 @@ def stores():
     """Check that each artifact collection carries the unique @id index the code relies on."""
     from org.metadatacenter.worker.StoreWorker import StoreWorker
     exit_on_failure(StoreWorker.check_stores())
+
+
+@app.command("toolchain")
+def toolchain():
+    """Check every tool and server version toolchain.json declares, provisioning what the CLI can.
+
+    The JDK, Node, Python, Maven and the npm tools are resolved the way build and native commands
+    resolve them, downloading a declared version the host lacks. The infrastructure servers are
+    read from the binaries the native controller starts. Fails when any entry differs.
+    """
+    from org.metadatacenter.worker.ToolchainWorker import ToolchainWorker
+    exit_on_failure(ToolchainWorker.check())

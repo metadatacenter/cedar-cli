@@ -125,6 +125,7 @@ echo
             missing.append(str(build_script))
         if missing:
             raise DevError(f"Cannot install the Keycloak listener; missing: {', '.join(missing)}")
+        DevWorker.require_listener_matches_keycloak(cedar_home, keycloak_home)
         command = (
             f"cp {shlex.quote(str(source))} {shlex.quote(str(provider_dir))}/"
             " && "
@@ -135,6 +136,37 @@ echo
             cwd=str(keycloak_home / 'bin'),
             title="Installing the CEDAR Keycloak event listener",
         )
+
+    @staticmethod
+    def require_listener_matches_keycloak(cedar_home: Path, keycloak_home: Path):
+        """Refuse to install a listener built for another Keycloak major release than the one here.
+
+        The listener is compiled against the Keycloak provider API cedar-parent's keycloak.version
+        names, and a provider built for one major release is not one another major release can load.
+        Production stays on Keycloak 22 until the planned 26.8.2 rollout while the code already builds
+        the listener for 26, so a routine deploy step would otherwise swap a working listener for one
+        its Keycloak cannot run. Keep the installed listener until Keycloak itself moves.
+        """
+        import re
+        from org.metadatacenter.release_support.toolchain_check import _keycloak_version
+        pom = cedar_home / 'cedar-parent' / 'pom.xml'
+        try:
+            match = re.search(r"<keycloak\.version>([^<]+)</keycloak\.version>", pom.read_text())
+        except OSError as error:
+            raise DevError(f"Cannot read the Keycloak version the listener is built for from {pom}: {error}") from error
+        if not match:
+            raise DevError(f"{pom} declares no keycloak.version, so the listener's Keycloak is unknown")
+        built_for = match.group(1).strip()
+        installed = _keycloak_version(keycloak_home)
+        if not installed:
+            raise DevError(f"Cannot tell which Keycloak is installed at {keycloak_home}; "
+                           "neither version.txt nor the keycloak-core jar names it")
+        if built_for.split('.')[0] != installed.split('.')[0]:
+            raise DevError(
+                f"The listener is built for Keycloak {built_for} (cedar-parent keycloak.version), but "
+                f"{keycloak_home} runs Keycloak {installed}. A provider built for one major release does "
+                "not load in another, so the installed listener was left in place. Install this listener "
+                "only after Keycloak itself is upgraded; PROD-DEPLOY-RUNBOOK.md describes the upgrade.")
 
     @staticmethod
     def generate_api_key(user_id: str):

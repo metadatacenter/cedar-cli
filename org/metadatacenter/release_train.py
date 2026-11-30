@@ -154,9 +154,11 @@ from org.metadatacenter.release_support.planning import (
 
 from org.metadatacenter.release_support.follow_through import (
     FollowThroughStep,
+    KeycloakWait,
     _cli_runner,
     _git_runner,
     _refresh_baselines,
+    _refresh_keycloak,
     baseline_count_changes,
     follow_through_steps,
     run_follow_through,
@@ -268,6 +270,46 @@ from org.metadatacenter.release_support.toolchain import (
     ToolchainResolver,
     java_17_remediation,
     node_24_remediation,
+)
+
+from org.metadatacenter.release_support.toolchain_manifest import (
+    Toolchain,
+    ToolchainManifestError,
+    _version,
+    load,
+    parse,
+    version_at_least,
+    version_matches,
+)
+
+from org.metadatacenter.release_support.tool_provision import (
+    ToolProvisionError,
+    _sha512,
+    chrome_platform,
+    playwright_image_digest,
+    provision_chrome,
+    provision_playwright_image,
+    provision_maven,
+    provision_npm_tools,
+    provision_python,
+    python_candidates,
+)
+
+from org.metadatacenter.release_support.toolchain_check import (
+    ToolStatus,
+    _jar_version,
+    _keycloak_version,
+    _opensearch_version,
+    _run,
+    _search,
+    _walk,
+    docker_image_pins,
+    locked_drift,
+    playwright_image_references,
+    playwright_lock_versions,
+    python_lock_drift,
+    statuses,
+    summary,
 )
 
 from org.metadatacenter.release_support.transport import (

@@ -8,6 +8,11 @@ import pytest
 CHECKOUT_PARENT = Path(__file__).resolve().parents[2]
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "host_toolchain: read the host's real toolchain instead of the declared versions")
+
+
 @pytest.fixture(autouse=True)
 def cedar_home_as_ci_sets_it(monkeypatch):
     """Give a run without CEDAR_HOME the layout CI gives every run.
@@ -51,3 +56,25 @@ def no_github_job_reads(monkeypatch):
         return original(repository, run, runner=runner or offline, environment=environment)
 
     monkeypatch.setattr(gates, "github_failed_to_start", github_failed_to_start)
+
+
+@pytest.fixture(autouse=True)
+def no_host_toolchain_probes(request, monkeypatch):
+    """Answer the toolchain probes with the declared versions unless a test is marked host_toolchain.
+
+    Starting infrastructure and `env status` read each server's version from the host's binaries.
+    A test of either would otherwise pass or fail by what the machine running it has installed,
+    and a CI runner has none of the servers.
+    """
+    if request.node.get_closest_marker("host_toolchain"):
+        return
+    from org.metadatacenter.release_support import toolchain_check
+    from org.metadatacenter.release_support.toolchain_manifest import TOOLCHAIN
+
+    def declared(_environment, toolchain=TOOLCHAIN):
+        rows = [toolchain_check.ToolStatus("java", str(toolchain.java_major), str(toolchain.java_major), True)]
+        rows += [toolchain_check.ToolStatus(name, version, version, True)
+                 for name, version in toolchain.servers.items()]
+        return rows
+
+    monkeypatch.setattr(toolchain_check, "statuses", declared)

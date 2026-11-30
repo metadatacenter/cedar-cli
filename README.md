@@ -90,9 +90,60 @@ release-toolchain pin applies (currently 24.22.1). A mixed Java/frontend plan ch
 frontends before starting any task. Java-only plans and dry runs do not require Node. The CLI
 reports the required version, detected version and executable path on a mismatch. When no installed
 Node is the release-toolchain pin, the CLI provisions it: it downloads the archive nodejs.org
-publishes for this host, checks it against the SHA-256 `release_support/policy.py` pins, and keeps
-it under `$CEDAR_HOME/.cedar/toolchains`, where later commands reuse it. It changes only the PATH of
-the command it runs, never the host's default interpreter.
+publishes for this host, checks it against the SHA-256 `release_support/toolchain.json` pins, and
+keeps it under `$CEDAR_HOME/.cedar/toolchains`, where later commands reuse it. It changes only the
+PATH of the command it runs, never the host's default interpreter.
+
+### The Toolchain Manifest
+
+`org/metadatacenter/release_support/toolchain.json` declares every version CEDAR builds and runs
+on: the JDK major, Node and its archive checksums, the Python that runs the CLI's helper scripts,
+Maven and its archive checksum, the npm tools the native stack runs from PATH (gulp, pinned with its
+dependencies in `release_support/npm-tools/package-lock.json`), the Chrome for Testing build that
+browser unit tests such as the Template Editor's Karma suite launch through `CHROME_BIN`, and the
+locked infrastructure servers (MongoDB, MySQL, Redis, OpenSearch, Neo4j and Keycloak).
+
+`cedarcli build` and `cedarcli native` put the declared JDK, Node, Python, Maven and npm tools first
+on PATH for the commands they run, and set `CHROME_BIN` to the declared Chrome, provisioning any the host lacks under
+`$CEDAR_HOME/.cedar/toolchains`: Maven from Apache's archive checked against its SHA-512, the npm
+tools with `npm ci` from the lockfile, Chrome for Testing from Google's archive checked against the
+SHA-256 recorded when its version was chosen (Google publishes none), and Python as links to an installed interpreter of the
+declared minor version or one `uv` installs. They pass that Python to `cedar-services.sh` as
+`CEDAR_PYTHON`. A release resolves only the JDK and Node, as before. `cedarcli native start infra`
+(and `all` and `backends`) refuses to start when an installed server's version differs from the
+manifest, and `cedarcli env status` summarises the servers in one line. A declared version matches
+a found one by its leading parts, so `8.4` accepts `8.4.13` and `7.2.7` accepts only `7.2.7`.
+
+```bash
+cedarcli check toolchain   # every entry, declared against found; fails on any difference
+```
+
+`check toolchain` also holds what the CLI does not run itself to the manifest. Every
+`package-lock.json` under `CEDAR_HOME` must resolve the declared Playwright, every script that names
+its Docker image must name the declared tag, and the local image under that tag must be the pinned
+digest; the workstation commands pull that digest and point the tag at it when it is not, so a
+republished tag never reaches the visual tests. Docker Desktop must be at least the declared
+version. The server versions in `cedar-docker-build/bin/cedar-images-base.sh` must equal the native
+ones, except where `dockerImages.differences` declares a difference and why; today that is Keycloak,
+whose image stays at 22.0.4, the version production runs, until the 26.8.2 rollout. The CLI's own
+packages must be those `requirements.lock` names: `requirements.txt` states what the CLI needs, and
+the lock, with a hash for every distribution, is what `cli.sh`, the setup below and CI install.
+
+`cedarcli dev copy-keycloak-listener` refuses to install a listener built for another Keycloak major
+release than the one installed, since a provider built for one does not load in another. The
+listener is built for cedar-parent's `keycloak.version`; until a Keycloak is upgraded, it keeps the
+listener it has.
+
+A version moves only by changing `toolchain.json` in a reviewed commit: edit the version (and its
+checksum, from the publisher's own checksum file), run `cedarcli check toolchain` to provision and
+verify it, then `cedarcli build java`, `cedarcli build frontends` and `cedarcli test e2e` before
+committing. For the npm tools, change `npm-tools/package.json` and regenerate its lockfile with
+`npm install --package-lock-only` in that directory; the manifest's `npmTools` must name the same
+versions, which a test enforces. A server version changes on the host first (install and pin the
+new version), then in the manifest. Playwright moves in every repository's lockfile and run script
+together with the manifest's version, tag and digest (`docker image inspect <tag> --format
+'{{json .RepoDigests}}'` after pulling the new tag). The CLI's packages move by editing
+`requirements.txt` and regenerating the lock with the command at the top of `requirements.lock`.
 
 The installation guides establish `CEDAR_HOME`, clone the companion repositories, and create the
 normal alias. For work on cedarcli itself, create its isolated Python environment and install the
@@ -102,7 +153,8 @@ runtime and test dependencies:
 cd "$CEDAR_HOME/cedar-cli"
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt pytest
+python -m pip install --require-hashes -r requirements.lock
+python -m pip install pytest
 ```
 
 Run the test suite from this repository:

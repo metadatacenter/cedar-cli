@@ -1,0 +1,62 @@
+{
+  "java": {
+    "major": 17
+  },
+  "node": {
+    "version": "24.22.1",
+    "dist": "https://nodejs.org/dist",
+    "sha256": {
+      "darwin-arm64": "654ba79de6155647e22321932b45f2a1ccb705976cc337c9b8e278beb085a628",
+      "darwin-x64": "65e450f90a6eaacd5000f611861c4ce65fadc87f813795dc4ed0c0e5f2fca2d4",
+      "linux-arm64": "dbabf7a1cbf947e6059ffad2c27b80041db97dea1e553b62afdee7f13fca336e",
+      "linux-x64": "6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6"
+    }
+  },
+  "python": {
+    "version": "3.14"
+  },
+  "maven": {
+    "version": "3.9.14",
+    "url": "https://archive.apache.org/dist/maven/maven-3/3.9.14/binaries/apache-maven-3.9.14-bin.tar.gz",
+    "sha512": "d50af8ab5e6005b46a07f0ce9d3719e67cfdf898da988a84871304cd59fb1af0fef2f99dea709e6e66f21f732f905979b5c2dce6b6860406f60a70e84d9cf0b8"
+  },
+  "npmTools": {
+    "gulp": "5.0.0"
+  },
+  "chrome": {
+    "version": "158.0.8127.88",
+    "build": "chrome-headless-shell",
+    "baseUrl": "https://storage.googleapis.com/chrome-for-testing-public",
+    "sha256": {
+      "mac-arm64": "69320f6869c4defbbdac8b8fa83aef65dc63975e83bbd06899b75dbea5c464b3",
+      "mac-x64": "dc1ac31965cb2ec7794aed8c66127aceea304ae15353cd56fc4b8bde44091548",
+      "linux64": "63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b",
+      "linux-arm64": "9f89b7ef6574e4bbf6ddda9f17f1fab5626e93d6f7d852653232d0d3554df975"
+    }
+  },
+  "playwright": {
+    "version": "1.64.1",
+    "image": "mcr.microsoft.com/playwright:v1.64.1-noble",
+    "imageDigest": "sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f"
+  },
+  "docker": {
+    "minimumDesktop": "4.93.0"
+  },
+  "servers": {
+    "mongodb": "8.0.38",
+    "mysql": "8.4",
+    "redis": "7.2.7",
+    "opensearch": "2.19.1",
+    "neo4j": "5.26.32",
+    "keycloak": "26.8.2"
+  },
+  "dockerImages": {
+    "pins": "cedar-docker-build/bin/cedar-images-base.sh",
+    "differences": {
+      "keycloak": {
+        "version": "22.0.4",
+        "reason": "Production runs Keycloak 22.0.4 until the 26.8.2 rollout in BACKEND-ROADMAP.md; the workstation runs 26.8.2 to rehearse it."
+      }
+    }
+  }
+}

@@ -46,6 +46,27 @@ app.add_typer(start_frontend.app, name="frontend")
 app.add_typer(start_microservice.app, name="microservice")
 
 
+def _require_declared_servers():
+    """Refuse to start infrastructure whose installed version differs from toolchain.json.
+
+    The servers are locked: data written by one version may not open in another, so a server a
+    package manager moved must be put back, or the manifest moved deliberately in a reviewed
+    commit, before the stack runs on it.
+    """
+    from org.metadatacenter.release_support.toolchain_check import locked_drift, statuses
+    from org.metadatacenter.release_support.toolchain_manifest import MANIFEST_PATH
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+    drift = [row for row in locked_drift(statuses(dict(invocation_environment()))) if row.name != "java"]
+    if drift:
+        for row in drift:
+            console.print(f"[red]{row.name} is {row.found or 'not found'}"
+                          f"{f' ({row.where})' if row.where else ''}; {MANIFEST_PATH.name} declares "
+                          f"{row.declared}.[/red]")
+        console.print("Infrastructure was not started. Install the declared versions, or change "
+                      f"{MANIFEST_PATH} in a reviewed commit; cedarcli check toolchain shows every entry.")
+        raise typer.Exit(code=1)
+
+
 def _start_infrastructure_once():
     """Start the infrastructure the host is missing, and say so when it is missing none.
 
@@ -55,6 +76,7 @@ def _start_infrastructure_once():
     `cedarcli native restart`; saying that here is cheaper than leaving them to read a
     Quarkus port-binding error and guess.
     """
+    _require_declared_servers()
     gaps = NativeWorker.infrastructure_gaps()
     if gaps == []:
         console.print(
