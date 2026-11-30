@@ -684,7 +684,7 @@ def make_handler(reports):
                     # A custom report root is isolated from this machine's estate evidence.
                     home = reports.parent.parent
                     ci = None if reports == home / '.cedar/reports' else reports / 'local-ci'
-                    return self.respond(200, json.dumps(inventory(home, reports, ci)).encode())
+                    return self.respond(200, json.dumps(inventory(home, reports, ci, query.get('machine', [None])[0])).encode())
                 if url.path == '/api/index':
                     latest = latest_captures(reports)
                     counts = {profile: sum(c['states'] for (p, _), c in latest.items() if p == profile) for profile in PROFILE_ORDER}
@@ -738,6 +738,9 @@ def serve(reports, port=DEFAULT_PORT, printer=print):
     handler = make_handler(reports)
     primary = ThreadingHTTPServer(('127.0.0.1', port), handler)
     servers = [primary]
+    from org.metadatacenter.test_history_sync import start_worker
+    root = Path(reports).resolve()
+    sync_stop = start_worker(root.parent.parent) if root == root.parent.parent / '.cedar/reports' else None
     try:
         secondary = _V6Server(('::1', primary.server_address[1]), handler)
         servers.append(secondary)
@@ -751,6 +754,8 @@ def serve(reports, port=DEFAULT_PORT, printer=print):
     except KeyboardInterrupt:
         pass
     finally:
+        if sync_stop:
+            sync_stop.set()
         for server in servers[1:]:
             server.shutdown()
         for server in servers:

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -212,6 +213,8 @@ def console_tests(lines):
 
 
 def make_run(identifier, repo, when, tests, **extra):
+    if isinstance(extra.get('command'), list):
+        extra['command'] = shlex.join(str(part) for part in extra['command'])
     return {'id': identifier, 'repository': repo, 'category': category(repo), 'at': when,
             'tests': tests, 'outcome': 'unknown', 'source': '', 'origin': '', **extra}
 
@@ -243,11 +246,13 @@ def retain_command(home, repo, cwd, command, lines, code, started, source_root=N
         identity = source_identity(Path(source_root) if source_root else Path(home)/repo)
     except Exception as error:
         identity = {'unavailable': type(error).__name__}
+    from org.metadatacenter.test_history_sync import machine
+    host = machine(home)
     for group, tests in groups or [([],[])]:
         at = max(stamp(p) for p in group) if group else datetime.fromtimestamp(started,timezone.utc).isoformat()
         run = make_run(str(uuid.uuid4()), repo, at, tests,
                        command=command, outcome='passed' if code == 0 else 'failed', source=identity,
-                       origin='CLI execution', reportDigests=[hashlib.sha256(p.read_bytes()).hexdigest() for p in group],
+                       origin='CLI execution', machine=host, reportDigests=[hashlib.sha256(p.read_bytes()).hexdigest() for p in group],
                        diagnostic=clean('\n'.join(lines[-160:])))
         path = directory/(run['id']+'.json')
         temporary = path.with_suffix('.tmp')
@@ -307,7 +312,7 @@ def load_runs(home, reports, ci_root=None):
         cases = structured(report_files(p.parent))
         for case in cases:
             case['suite'] += ' ['+p.parent.parent.name+']'
-        runs.append(make_run('demo:'+digest(str(p)), 'cedar-component-demo',r['startedAt'],cases,
+        runs.append(make_run('demo:'+digest(p.relative_to(home/'.cedar/cee-demos/runs').as_posix()), 'cedar-component-demo',r['startedAt'],cases,
                              source=r.get('source'),origin='Framework consumer gate',command=r.get('command'),
                              outcome='passed' if r.get('exitCode')==0 else 'failed' if r.get('exitCode') is not None else 'unknown'))
     # Older evidence is keyed by commit. New runs additionally retain a run-scoped record.
@@ -336,7 +341,7 @@ def load_runs(home, reports, ci_root=None):
                 for case in cases:
                     case['suite'] += ' ['+step.parent.name+']'
                 outcome = ('passed' if metadata['exitCode']==0 else 'failed' if metadata['exitCode'] is not None else 'unknown') if 'exitCode' in metadata else 'unknown'
-                identity = '|'.join(sorted(str(p) for p in group))
+                identity = '|'.join(sorted(p.relative_to(ci/'runs').as_posix() for p in group))
                 runs.append(make_run('ci-step:'+digest(identity),r['repository'],max(stamp(p) for p in group),cases,
                                      source=r.get('revision'),outcome=outcome,origin='Local CI step',step=metadata.get('name')))
         has_browser = step_browser or any(t['suite']=='Browser tests' for t in tests)
@@ -348,7 +353,7 @@ def load_runs(home, reports, ci_root=None):
             log = Path(job.get('log','')).resolve()
             if not has_browser and log.is_relative_to(directory) and log.is_file():
                 tests += console_tests(log.read_text(errors='replace').splitlines())
-        runs.append(make_run('ci:'+digest(str(directory)), r['repository'], r['startedAt'], tests,
+        runs.append(make_run('ci:'+digest(directory.name), r['repository'], r['startedAt'], tests,
                              source=r.get('revision'), outcome={'success':'passed','failure':'failed'}.get(r.get('conclusion'),'unknown'), origin='Local CI'))
     retained_reports = {(r['repository'], value) for r in runs for value in r.get('reportDigests',[])}
     for p in (home/'.cedar/build-reports/failures').glob('*/manifest.json'):
@@ -413,13 +418,13 @@ def summarize(runs, warnings=()):
         for test in cases:
             key = (run['repository'], test['suite'], test['name'])
             observations[key].append({**test, 'run':run['id'], 'at':run['at'], 'source':run.get('source'),
-                                      'retryOf':run.get('retryOf'), 'origin':run['origin'], 'category':run_category})
+                                      'machine':run.get('machine'), 'retryOf':run.get('retryOf'), 'origin':run['origin'], 'category':run_category})
         for suite in {t['suite'] for t in cases} or {run.get('command') or run['origin']}:
             key = (run['repository'], suite)
             if key not in suites:
                 counts = Counter(t['status'] for t in cases if t['suite']==suite)
                 suites[key] = {'repository':key[0], 'name':suite, 'category':run_category, 'at':run['at'],
-                               'run':run['id'], 'counts':dict(counts), 'outcome':run['outcome'], 'known':bool(counts)}
+                               'machine':run.get('machine'), 'run':run['id'], 'counts':dict(counts), 'outcome':run['outcome'], 'known':bool(counts)}
     tests = []
     for key, history in observations.items():
         first = [h for h in history if not h.get('retryOf') and h['status'] in ('passed','failed')][:20]
@@ -442,5 +447,25 @@ def summarize(runs, warnings=()):
             'warnings':list(warnings)}
 
 
-def inventory(home, reports, ci_root=None):
-    return summarize(*load_runs(home,reports,ci_root))
+def inventory(home, reports, ci_root=None, machine_id=None):
+    runs, warnings = load_runs(home, reports, ci_root)
+    sync_status = None
+    if Path(reports) == Path(home)/'.cedar/reports':
+        from org.metadatacenter import test_history_sync as sharing
+        host = sharing.machine(home)
+        remote, issues = sharing.shared_runs(home)
+        warnings.extend(issues)
+        combined = {run['id']: run for run in remote}
+        # Fresh local evidence takes precedence over its previously published version.
+        for run in runs:
+            run = sharing.public_record(sharing.attributed(run, host))
+            combined[run['id']] = run
+        runs = sorted(combined.values(), key=lambda r:(r['at'],r['id']), reverse=True)
+        sync_status = sharing.read(Path(home)/sharing.RELATIVE_ROOT/'sync.json', {})
+        if sync_status.get('error'):
+            warnings.append(sync_status['error'])
+    machines = {r['machine']['id']:r['machine'] for r in runs if r.get('machine')}
+    if machine_id:
+        runs = [r for r in runs if r.get('machine', {}).get('id') == machine_id]
+    return {**summarize(runs, warnings), 'machines': sorted(machines.values(), key=lambda m:m['label']),
+            'sync': sync_status}

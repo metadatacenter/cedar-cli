@@ -378,6 +378,24 @@ class BoardServerTest(unittest.TestCase):
         code, kind, body = self.get(contents['items'][0]['images'][0]['src'])
         self.assertEqual((200, 'image/png', b'png'), (code, kind, body))
 
+    def test_test_history_machine_filter_applies_to_counts_and_observations(self):
+        from org.metadatacenter.test_monitor import make_run
+        directory = self.reports/'test-monitor/runs'
+        directory.mkdir(parents=True)
+        for identifier, label, status, day in [('a','Laptop','failed','01'),('b','Desk','passed','02')]:
+            run = make_run(identifier,'cedar-workspace','2026-11-'+day,
+                           [{'name':'edit','suite':'Vitest','status':status}],
+                           machine={'id':identifier,'label':label},origin='CLI',outcome=status)
+            (directory/(identifier+'.json')).write_text(json.dumps(run))
+        combined = json.loads(self.get('/api/tests')[2])
+        self.assertEqual(2, len(combined['runs']))
+        self.assertEqual(1, combined['categories'][0]['known'])
+        filtered = json.loads(self.get('/api/tests?machine=a')[2])
+        self.assertEqual(1, len(filtered['runs']))
+        self.assertEqual({'failed':1}, filtered['categories'][0]['counts'])
+        self.assertEqual('Laptop', filtered['tests'][0]['latest']['machine']['label'])
+        self.assertEqual(2, len(filtered['machines']))
+
     def test_refuses_paths_outside_the_reports_and_non_images(self):
         outside = Path(self.temporary.name) / 'secret.png'
         outside.write_bytes(b'secret')

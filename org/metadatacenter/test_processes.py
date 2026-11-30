@@ -16,6 +16,27 @@ app = typer.Typer(no_args_is_help=True)
 console = Console()
 
 
+@app.command("history")
+def test_history(
+        sync: bool = typer.Option(False, help="Upload pending results and download other machines' history now."),
+        machine_label: Optional[str] = typer.Option(None, help="Set this machine's friendly label; identity stays unchanged.")):
+    """Show shared test-history status, label this machine, or synchronize with Nexus."""
+    import json
+    from org.metadatacenter import test_history_sync as sharing
+    from org.metadatacenter.util.Util import Util
+    home = Path(Util.cedar_home)
+    try:
+        host = sharing.machine(home, machine_label)
+    except ValueError as error:
+        console.print(str(error), markup=False)
+        raise typer.Exit(2) from error
+    status = sharing.synchronize(home, wait=True) if sync else sharing.read(home/sharing.RELATIVE_ROOT/'sync.json', {})
+    console.print(json.dumps({'machine':host, 'repository':sharing.NEXUS+'/repository/'+sharing.REPOSITORY,
+                             'cache':str(home/sharing.RELATIVE_ROOT), **status}, indent=2), markup=False)
+    if status.get('error') and sync:
+        raise typer.Exit(1)
+
+
 @app.command("ui-review-coordinate")
 def ui_review_coordinate(
         capture: Path = typer.Option(..., help="Existing application capture directory: Designer, Field Designer, Workspace, Metadata Editor or OpenView."),

@@ -85,3 +85,9 @@ def no_host_toolchain_probes(request, monkeypatch):
         return rows
 
     monkeypatch.setattr(toolchain_check, "statuses", declared)
+
+
+@pytest.fixture(autouse=True)
+def no_automatic_history_uploads(monkeypatch):
+    """CLI invocation tests must never publish fixtures with the operator's credentials."""
+    monkeypatch.setattr('org.metadatacenter.test_history_sync.enqueue_sync', lambda *_args: None)
