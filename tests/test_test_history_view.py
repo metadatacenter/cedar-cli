@@ -42,6 +42,23 @@ def test_index_and_complete_details_equal_original_inventory(tmp_path):
             assert len(view.evidence(result['version'], expected['tests'][0]['id'])['history']) == 55
 
 
+def test_index_retains_latest_date_and_origin_after_restart_and_machine_filter(tmp_path):
+    reports, ci, view = fixture(tmp_path)
+    old = retain(reports, 'historical', machine='a', day='01')
+    old['origin'] = 'Historical failure bundle'
+    s.save(reports / 'test-monitor/runs/historical.json', old)
+    retain(reports, 'passing', status='passed', machine='b', day='30')
+    view.index()
+    restarted = HistoryView(tmp_path, reports, ci)
+    for machine, status, date, origin in [
+        ('a', 'failed', '2026-11-01', 'Historical failure bundle'),
+        ('b', 'passed', '2026-11-30', 'CLI'),
+        (None, 'passed', '2026-11-30', 'CLI'),
+    ]:
+        latest = json.loads(restarted.index(machine))['data']['tests'][0]['latest']
+        assert (latest['status'], latest['at'], latest['origin']) == (status, date, origin)
+
+
 def test_unchanged_requests_do_not_parse_or_summarize_again(tmp_path):
     reports, ci, view = fixture(tmp_path)
     retain(reports)

@@ -61,7 +61,7 @@ def browser_index(report):
                 if len(recent) == 10:
                     break
         tests.append({**{k: v for k, v in test.items() if k not in ('history', 'latest')},
-                      'latest': {k: test['latest'].get(k) for k in ('status', 'machine')},
+                      'latest': {k: test['latest'].get(k) for k in ('status', 'machine', 'at', 'origin')},
                       'recent': recent})
     return {**{k: v for k, v in report.items() if k not in ('tests', 'sync', 'warnings')}, 'tests': tests}
 

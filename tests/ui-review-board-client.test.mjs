@@ -6,6 +6,48 @@ import {runInNewContext} from 'node:vm';
 const page=readFileSync(new URL('../assets/ui-review-board/index.html',import.meta.url),'utf8');
 const saving=page.slice(page.indexOf('let screenNoteWrites='),page.indexOf('function render()'));
 const monitor=readFileSync(new URL('../assets/ui-review-board/test-monitor.js',import.meta.url),'utf8');
+test('attention labels distinguish historical evidence and latest passes without assuming current code fails',()=>{
+  const context={$:()=>({}),setInterval:()=>{}};
+  runInNewContext(monitor,context);
+  const historical={latest:{status:'failed',origin:'Historical failure bundle'},failures:2};
+  const failed={latest:{status:'failed',origin:'REST checks'},failures:1};
+  const passing={latest:{status:'passed',origin:'Historical failure bundle'},failures:2};
+  const skipped={latest:{status:'skipped'},failures:2};
+  assert.equal(context.testResultLabel(historical),'Historical failure');
+  assert.equal(context.testResultLabel(failed),'Failed — latest recorded');
+  assert.equal(context.testResultLabel(passing),'Passing — latest recorded');
+  assert.equal(context.testResultLabel(skipped),'skipped');
+  assert.equal(context.testAttentionSummary([historical,failed,passing,skipped]),
+    '1 historical failures · 1 other latest recorded failures · 1 passing with repeated failures · 1 other results with repeated failures');
+});
+
+test('selecting a test reveals and focuses its details, while ordinary renders retain scroll',async()=>{
+  let scrolled=0,focused=0,release;
+  const elements=new Map(),button={dataset:{testId:'chosen'}};
+  const element=selector=>{
+    if(!elements.has(selector))elements.set(selector,{scrollTop:120,innerHTML:'',
+      querySelectorAll:query=>query==='[data-test-id]'?[button]:[],
+      focus:()=>{focused++;},scrollIntoView:()=>{scrolled++;}});
+    return elements.get(selector);
+  };
+  const context={$:element,esc:String,setInterval:()=>{},document:{activeElement:null}};
+  runInNewContext(monitor,context);
+  runInNewContext(`testMode=true;testData={version:'one',categories:[],warnings:[],runs:[],tests:[{
+    id:'chosen',name:'Selected test',repository:'repo',suite:'Browser',failures:2,attempts:3,recovered:0,
+    latest:{status:'passed',at:'2026-11-30T12:00:00Z'},recent:[],history:[]}]};`,context);
+  await context.renderTests();
+  assert.equal(scrolled,0);assert.equal(focused,0);
+  assert.match(element('#test-monitor').innerHTML,/Passing — latest recorded/);
+  button.onclick();await Promise.resolve();
+  assert.equal(scrolled,1);assert.equal(focused,1);
+  await context.renderTests();assert.equal(scrolled,1);
+  context.loadTestEvidence=()=>new Promise(resolve=>{release=resolve;});
+  const stale=context.renderTests(true);
+  runInNewContext('testMode=false;testRender++;',context);
+  release({history:[]});await stale;
+  assert.equal(scrolled,1,'a stale detail load must not move focus or scroll');
+});
+
 test('compact history restores complete evidence including retries and source identity',()=>{
   const element={};
   const context={$:()=>element,setInterval:()=>{}};
