@@ -179,7 +179,7 @@ class CliWrapperTest(unittest.TestCase):
                 self.assertNotEqual(0, result.returncode)
                 self.assertIn(str(venv), result.stderr)
                 self.assertIn('python3 -m venv .venv', result.stderr)
-                self.assertIn('requirements.txt', result.stderr)
+                self.assertIn('requirements.lock', result.stderr)
 
     def test_navigation_handles_spaces(self):
         with tempfile.TemporaryDirectory(prefix='cedar space ') as directory:

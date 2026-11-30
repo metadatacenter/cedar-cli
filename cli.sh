@@ -30,7 +30,7 @@ _cedarcli_run() {
       fi
       echo "    cd $CEDAR_HOME/cedar-cli" >&2
       echo "    rm -rf .venv && python3 -m venv .venv" >&2
-      echo "    .venv/bin/python3 -m pip install -r requirements.txt" >&2
+      echo "    .venv/bin/python3 -m pip install --require-hashes -r requirements.lock" >&2
       exit 1
     fi
     if ! source .venv/bin/activate; then

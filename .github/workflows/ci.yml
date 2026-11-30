@@ -88,13 +88,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-          cache-dependency-path: cedar-cli/requirements.txt
+          cache-dependency-path: cedar-cli/requirements.lock
 
       - name: Install dependencies
         working-directory: cedar-cli
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pytest
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install pytest
 
       # Two tests read sibling frontend checkouts. One compares the frontends' registration
       # order with their manifests, and the other runs CEE's test gate. Only those files are
