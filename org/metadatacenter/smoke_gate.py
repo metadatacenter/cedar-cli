@@ -1055,6 +1055,34 @@ def run_smoke(
                           environment=environment, sleeper=sleeper, subject=subject)
 
 
+def ensure_e2e_dependencies(e2e: Path, environment, runner=subprocess.run) -> int:
+    """Install the smoke harness's packages from its lockfile when they are absent or older than it.
+
+    A new workstation has the checkout but none of its packages, and every tier then fails at its
+    first import. npm records what it installed in node_modules/.package-lock.json, so a lockfile
+    newer than that record means the packages trail it. A checkout without a lockfile has nothing
+    reproducible to install and is left alone.
+    """
+    lock = e2e / "package-lock.json"
+    if not lock.is_file():
+        return 0
+    installed = e2e / "node_modules" / ".package-lock.json"
+    if installed.is_file() and installed.stat().st_mtime >= lock.stat().st_mtime:
+        return 0
+    console.print(f"Installing the smoke harness's packages in {e2e} from its lockfile", markup=False)
+    try:
+        result = runner(["npm", "ci", "--no-audit", "--no-fund"], cwd=str(e2e), text=True,
+                        capture_output=True, check=False, env=environment)
+    except OSError as error:
+        console.print(f"[red]npm ci could not run in {e2e}: {error}[/red]", markup=False)
+        return 1
+    if result.returncode:
+        detail = ((result.stderr or result.stdout or "").strip().splitlines() or [""])[-1]
+        console.print(f"[red]npm ci failed in {e2e}: {detail}[/red]", markup=False)
+        return 1
+    return 0
+
+
 def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, clock, environment,
                sleeper, subject: TrainSubject | None = None) -> int:
     """The smoke itself, run while this process holds the local stack."""
@@ -1065,6 +1093,8 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
         return 1
     if shutil.which("npm", path=environment.get("PATH")) is None:
         console.print("[red]npm is not on PATH; the smoke tiers need Node[/red]")
+        return 1
+    if ensure_e2e_dependencies(e2e, environment, runner):
         return 1
 
     if subject is not None:

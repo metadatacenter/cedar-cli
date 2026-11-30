@@ -2083,3 +2083,36 @@ class TrainFindingsTest(unittest.TestCase):
             for name, report in refusals.items():
                 with self.subTest(name=name):
                     self.assertTrue(smoke_gate.train_findings(report, subject))
+
+
+class E2eDependencyTest(unittest.TestCase):
+    """A new workstation's smoke harness installs its packages from its lockfile before any tier."""
+
+    def test_absent_packages_are_installed_from_the_lockfile(self):
+        from org.metadatacenter.smoke_gate import ensure_e2e_dependencies
+        with tempfile.TemporaryDirectory() as root:
+            e2e = Path(root)
+            (e2e / "package-lock.json").write_text("{}")
+            runner = FakeRunner()
+            self.assertEqual(0, ensure_e2e_dependencies(e2e, {"PATH": "/usr/bin"}, runner))
+            self.assertEqual([["npm", "ci", "--no-audit", "--no-fund"]], runner.commands("npm"))
+
+    def test_packages_newer_than_the_lockfile_are_left_alone(self):
+        from org.metadatacenter.smoke_gate import ensure_e2e_dependencies
+        with tempfile.TemporaryDirectory() as root:
+            e2e = Path(root)
+            (e2e / "package-lock.json").write_text("{}")
+            (e2e / "node_modules").mkdir()
+            (e2e / "node_modules" / ".package-lock.json").write_text("{}")
+            os.utime(e2e / "package-lock.json", (1, 1))
+            runner = FakeRunner()
+            self.assertEqual(0, ensure_e2e_dependencies(e2e, {}, runner))
+            self.assertEqual([], runner.calls)
+
+    def test_a_failed_install_stops_the_smoke(self):
+        from org.metadatacenter.smoke_gate import ensure_e2e_dependencies
+        with tempfile.TemporaryDirectory() as root:
+            e2e = Path(root)
+            (e2e / "package-lock.json").write_text("{}")
+            runner = FakeRunner(default=FakeResult(1, stderr="npm error network"))
+            self.assertEqual(1, ensure_e2e_dependencies(e2e, {}, runner))
