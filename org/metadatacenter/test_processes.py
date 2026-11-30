@@ -96,6 +96,19 @@ def ui_review_coverage(
         raise typer.Exit(2) from error
 
 
+@app.command("ui-review-inventory")
+def ui_review_inventory(
+        capture: list[Path] = typer.Option([], "--capture", help="Optional capture evidence; repeat for each application/profile."),
+        output: Optional[Path] = typer.Option(None, help="Where to write the known-state inventory as JSON.")):
+    """List known visual conditions, missing captures, and areas still needing state discovery."""
+    from org.metadatacenter.ui_review import run_inventory
+    try:
+        raise typer.Exit(run_inventory(captures=capture, output=output))
+    except (ValueError, OSError) as error:
+        console.print(str(error), markup=False)
+        raise typer.Exit(2) from error
+
+
 @app.command("frontend-performance")
 def frontend_performance(
         samples: int = typer.Option(5, min=1, max=30, help="Repetitions per page/profile, each with cold and warm cache."),
