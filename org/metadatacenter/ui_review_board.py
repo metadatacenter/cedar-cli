@@ -299,10 +299,10 @@ def _capture_image(directory, name):
     return path if path.parent == directory.resolve() and path.suffix.lower() in IMAGE_TYPES and path.is_file() else None
 
 
-def latest_captures(reports):
+def latest_captures(reports, captures=None):
     """Prefer complete, verified-at-capture evidence; never imply it is today's deployment."""
     latest = {}
-    for capture in discover_captures(reports):
+    for capture in discover_captures(reports) if captures is None else captures:
         key = capture['profile'], capture['app']
         previous = latest.get(key)
         if previous is None or previous['status'] != 'complete' and capture['status'] == 'complete':
@@ -478,7 +478,58 @@ def decision_problems(reports, decision):
     return problems
 
 
-def decisions(reports):
+def _decision_image(reports, step, captures, manifests):
+    """Resolve a decision's screen, without rewriting its reviewed caption or evidence."""
+    root = Path(reports).resolve()
+    original = root / step.get('path', '')
+    if not original.is_file() or not original.resolve().is_relative_to(root):
+        return None, None
+    image = {'src': image_url(reports, original), 'label': step.get('title') or original.stem,
+             'caption': step.get('caption', ''), 'originalSrc': image_url(reports, original)}
+
+    def manifest(directory):
+        if directory not in manifests:
+            manifests[directory] = _optional(directory / 'capture.json') or {}
+        return manifests[directory]
+
+    old = manifest(original.parent)
+    state = next((s for s in old.get('states', []) if s.get('screenshot') == original.name), None)
+    # Legacy images without a state manifest remain explicitly pinned evidence.
+    if not state or step.get('followLatest') is False:
+        return image, None
+    app = old.get('app') or _app_from_path(str(original.parent))
+    profile = old.get('profile') or 'chromium'
+    latest = next((c for c in captures if c['app'] == app and c['profile'] == profile
+                   and c['status'] == 'complete'), None)
+    if not latest:
+        return image, None
+    if latest['updated'] < _updated(original.parent / 'capture.json'):
+        return image, None
+    directory = root / 'ui-review' / latest['id']
+    if directory == original.parent:
+        return image, None
+    current = manifest(directory)
+    selected = next((s for s in current.get('states', []) if s['id'] == state['id']), None)
+    shot = _capture_image(directory, selected.get('screenshot')) if selected else None
+    if not shot:
+        image['caption'] = 'Historical capture. This screen is absent from the latest complete capture. ' + image['caption']
+        return image, f'{image["label"]}: latest capture has no matching screen; historical evidence retained'
+    digest = hashlib.sha256(shot.read_bytes()).hexdigest()
+    if current.get('files', {}).get(shot.name) != digest:
+        image['caption'] = 'Historical capture. The newer screenshot could not be verified. ' + image['caption']
+        return image, f'{image["label"]}: newer screenshot checksum is missing or invalid'
+    changed = digest != hashlib.sha256(original.read_bytes()).hexdigest()
+    image.update(src=image_url(reports, shot), capture=latest['id'], state=state['id'],
+                 imageSha256=digest, changed=changed)
+    if changed:
+        description = selected.get('note') or selected.get('description') or selected.get('title') or image['label']
+        image['caption'] = f'Capture {latest["updated"]} ({profile}). {description}'
+        return image, (f'{image["label"]}: screenshot updated; recheck the question and background against this evidence. '
+                       'The earlier caption and any recorded answer remain historical, not an assessment of this capture')
+    return image, None
+
+
+def decisions(reports, captures=None):
     """Design decisions put to the person, with their options; kept in the board's own store.
 
     A decision walks through its screens as steps, each a screenshot with a title and a caption
@@ -486,15 +537,23 @@ def decisions(reports):
     and reported as a problem, like any other departure from that form.
     """
     value = _optional(board_dir(reports) / 'decisions.json') or {'decisions': []}
+    captures = discover_captures(reports) if captures is None else captures
+    manifests = {}
     out = []
     for decision in value.get('decisions', []):
         steps = decision.get('steps') or [{'path': path, 'title': Path(path).stem} for path in decision.get('evidence', [])]
         steps = [step for step in steps if isinstance(step, dict)]
-        images = [{'src': image_url(reports, Path(reports) / step['path']), 'label': step.get('title') or Path(step['path']).stem,
-                   'caption': step.get('caption', '')}
-                  for step in steps if isinstance(step.get('path'), str) and (Path(reports) / step['path']).is_file()]
+        images, problems = [], decision_problems(reports, decision)
+        for step in steps:
+            if not isinstance(step.get('path'), str):
+                continue
+            image, problem = _decision_image(reports, step, captures, manifests)
+            if image:
+                images.append(image)
+            if problem:
+                problems.append(problem)
         out.append({**decision, 'id': 'decision/' + decision['slug'], 'images': images, 'selfIdentified': True,
-                    'problems': decision_problems(reports, decision)})
+                    'problems': problems})
     return out
 
 
@@ -708,9 +767,10 @@ def make_handler(reports):
                         result = compact_inventory(result)
                     return self.respond(200, json.dumps(result, separators=(',', ':')).encode())
                 if url.path == '/api/index':
-                    latest = latest_captures(reports)
+                    captures = discover_captures(reports)
+                    latest = latest_captures(reports, captures)
                     counts = {profile: sum(c['states'] for (p, _), c in latest.items() if p == profile) for profile in PROFILE_ORDER}
-                    return self.respond(200, json.dumps({'runs': discover_runs(reports), 'decisions': decisions(reports),
+                    return self.respond(200, json.dumps({'runs': discover_runs(reports), 'decisions': decisions(reports, captures),
                                                          'answers': answers(reports), 'screens': counts}).encode())
                 if url.path == '/api/run':
                     return self.respond(200, json.dumps(run_contents(reports, query.get('id', [''])[0])).encode())

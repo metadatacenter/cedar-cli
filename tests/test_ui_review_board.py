@@ -290,6 +290,95 @@ class BoardContentTest(unittest.TestCase):
         self.assertEqual([('Before', 'Nothing opened.'), ('After', 'Opened.')],
                          [(i['label'], i['caption']) for i in decision['images']], 'a step whose screen is missing is left out')
 
+    def decision_capture(self, name, content=b'new', profile='chromium', app='designer',
+                         state='empty', complete=True, verified=True, age=0):
+        directory = self.reports / 'ui-review' / name
+        write(directory / 'capture.json', {'app': app, 'profile': profile,
+            'provenance': {'current': verified}, 'servedVerified': verified,
+            'states': [{'id': state, 'screenshot': 'screen.png', 'note': 'The current screen.'}],
+            'files': {'screen.png': hashlib.sha256(content).hexdigest()},
+            'incomplete': [] if complete else ['Interrupted']})
+        write(directory / 'coverage.json', {'scenarios': [{'id': state, 'capture': 'captured'}]})
+        (directory / 'screen.png').write_bytes(content)
+        os.utime(directory / 'capture.json', (time.time() - age, time.time() - age))
+        return directory
+
+    def enable_decision_state(self):
+        original = self.reports / 'ui-review/20261115-designer-pilot/capture.json'
+        write(original, {'app': 'designer', 'profile': 'chromium',
+                         'states': [{'id': 'empty', 'screenshot': 'empty.png'}]})
+        os.utime(original, (time.time() - 2000, time.time() - 2000))
+
+    def test_decisions_follow_verified_state_and_profile_without_changing_history(self):
+        self.enable_decision_state()
+        current = self.decision_capture('current', age=100)
+        self.decision_capture('touch', profile='webkit-touch')
+        self.decision_capture('workspace', app='workspace')
+        self.decision_capture('partial', complete=False)
+        self.decision_capture('unverified', verified=False)
+        board.record_answer(self.reports, {'id': 'decision/icons', 'status': 'option', 'option': '1'})
+        before = {str(p): p.read_bytes() for p in self.reports.rglob('*') if p.is_file()}
+        decision, = board.decisions(self.reports)
+        image, = decision['images']
+        self.assertEqual(board.image_url(self.reports, current / 'screen.png'), image['src'])
+        self.assertIn('The current screen.', image['caption'])
+        self.assertNotIn('icons beside', image['caption'])
+        self.assertIn('recheck the question', decision['problems'][0])
+        self.assertTrue(image['originalSrc'].endswith('/empty.png'))
+        self.assertEqual(before, {str(p): p.read_bytes() for p in self.reports.rglob('*') if p.is_file()})
+        self.assertEqual('1', board.answers(self.reports)['issues']['decision/icons']['option'])
+
+    def test_identical_screenshot_keeps_reviewed_caption(self):
+        self.enable_decision_state()
+        self.decision_capture('same', content=b'png')
+        decision, = board.decisions(self.reports)
+        self.assertEqual([], decision['problems'])
+        self.assertEqual('The icons beside the names.', decision['images'][0]['caption'])
+        self.assertIn('/same/screen.png', decision['images'][0]['src'])
+
+    def test_missing_latest_state_does_not_silently_choose_an_older_match(self):
+        self.enable_decision_state()
+        self.decision_capture('older-match', age=100)
+        self.decision_capture('newer-without-state', state='different')
+        decision, = board.decisions(self.reports)
+        self.assertIn('Historical capture.', decision['images'][0]['caption'])
+        self.assertIn('latest capture has no matching screen', decision['problems'][0])
+        self.assertTrue(decision['images'][0]['src'].endswith('/empty.png'))
+
+    def test_corrupt_or_unhashed_new_image_is_not_used(self):
+        self.enable_decision_state()
+        current = self.decision_capture('corrupt')
+        (current / 'screen.png').write_bytes(b'tampered')
+        decision, = board.decisions(self.reports)
+        self.assertTrue(decision['images'][0]['src'].endswith('/empty.png'))
+        self.assertIn('checksum', decision['problems'][0])
+        capture = read_json(current / 'capture.json')
+        capture.pop('files')
+        write(current / 'capture.json', capture)
+        self.assertIn('checksum', board.decisions(self.reports)[0]['problems'][0])
+
+    def test_explicitly_pinned_decision_and_review_stay_historical(self):
+        self.enable_decision_state()
+        self.decision_capture('current')
+        path = self.reports / 'ui-review-board/decisions.json'
+        stored = read_json(path)
+        stored['decisions'][0]['steps'][0]['followLatest'] = False
+        write(path, stored)
+        before = board.run_contents(self.reports, 'single/20261115-designer-pilot')
+        decision, = board.decisions(self.reports)
+        self.assertEqual([], decision['problems'])
+        self.assertTrue(decision['images'][0]['src'].endswith('/empty.png'))
+        self.assertEqual(before, board.run_contents(self.reports, 'single/20261115-designer-pilot'))
+
+    def test_new_capture_is_selected_on_next_read_without_rewriting_decisions(self):
+        self.enable_decision_state()
+        self.decision_capture('first', age=100)
+        first = board.decisions(self.reports)[0]['images'][0]['src']
+        self.decision_capture('second')
+        second = board.decisions(self.reports)[0]['images'][0]['src']
+        self.assertIn('/first/', first)
+        self.assertIn('/second/', second)
+
     def test_answers_are_validated_and_kept_beside_the_reports(self):
         before = tree_digest(self.reports)
         first = 'coordinated/designer-run/A-F1'
