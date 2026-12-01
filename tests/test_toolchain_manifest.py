@@ -356,6 +356,41 @@ def test_scripts_naming_the_playwright_image_are_found(tmp_path):
         "cedar-x/browser/run-visual.sh": ["v1.64.1-noble"]}
 
 
+def test_image_scan_prunes_dependencies_before_descent_and_keeps_deep_sources(tmp_path, monkeypatch):
+    tag = "mcr.microsoft.com/playwright:v1.64.1-noble"
+    expected = {}
+    for relative in ("cedar-x/browser/run.sh", "cedar-x/.github/workflows/check.yml",
+                     "mcp/cedar-x/a/b/c/d/e/runner.mjs", "cedar-x/test/config.ts"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(tag)
+        expected[relative] = ["v1.64.1-noble"]
+    excluded = []
+    for name in toolchain_check._SKIPPED_DIRECTORIES:
+        path = tmp_path / "cedar-x" / name
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "ignored.sh").write_text(tag)
+        excluded.append(path)
+    hidden = tmp_path / ".hidden-checkout"
+    hidden.mkdir()
+    (hidden / "ignored.sh").write_text(tag)
+    excluded.append(hidden)
+    (tmp_path / "cedar-x" / "linked-dependencies").symlink_to(excluded[0], target_is_directory=True)
+    (tmp_path / "cedar-x" / "notes.md").write_text(tag)
+    scanned = []
+    original = os.scandir
+
+    def guarded_scandir(path):
+        directory = Path(path)
+        assert not any(directory == skip or directory.is_relative_to(skip) for skip in excluded), directory
+        scanned.append(directory)
+        return original(path)
+
+    monkeypatch.setattr(toolchain_check.os, "scandir", guarded_scandir)
+    assert toolchain_check.playwright_image_references(tmp_path) == expected
+    assert len(scanned) == len(set(scanned)), "Scan each directory once, not once per suffix"
+
+
 def test_the_docker_pins_are_read_by_server(tmp_path):
     pins = tmp_path / TOOLCHAIN.docker_pins
     pins.parent.mkdir(parents=True)
