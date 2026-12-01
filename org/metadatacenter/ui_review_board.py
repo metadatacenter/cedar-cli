@@ -529,8 +529,8 @@ def _decision_image(reports, step, captures, manifests):
     if changed:
         description = selected.get('note') or selected.get('description') or selected.get('title') or image['label']
         image['caption'] = f'Capture {latest["updated"]} ({profile}). {description}'
-        return image, (f'{image["label"]}: screenshot updated; recheck the question and background against this evidence. '
-                       'The earlier caption and any recorded answer remain historical, not an assessment of this capture')
+        return image, ('These screenshots differ from the original review. '
+                       'Check that the question and background still apply. Existing answers are preserved')
     return image, None
 
 
@@ -556,7 +556,7 @@ def decisions(reports, captures=None):
             image, problem = _decision_image(reports, step, captures, manifests)
             if image:
                 images.append(image)
-            if problem:
+            if problem and problem not in problems:
                 problems.append(problem)
         for conflict in conflicts:
             if conflict['key'] in ('decision/' + decision['slug'], 'answer/decision/' + decision['slug']):

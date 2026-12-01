@@ -6,6 +6,29 @@ import {runInNewContext} from 'node:vm';
 const page=readFileSync(new URL('../assets/ui-review-board/index.html',import.meta.url),'utf8');
 const saving=page.slice(page.indexOf('let screenNoteWrites='),page.indexOf('function render()'));
 const monitor=readFileSync(new URL('../assets/ui-review-board/test-monitor.js',import.meta.url),'utf8');
+test('answered decisions show their saved answer without asking again, and clearing restores the prompt',()=>{
+  const context={};
+  runInNewContext(page.slice(page.indexOf('const LABEL='),page.indexOf('async function api(')),context);
+  runInNewContext(page.slice(page.indexOf('function chips('),page.indexOf('function list(')),context);
+  const item={id:'decision/layout',selfIdentified:true,kind:'decision',status:'decision',
+    options:[{key:'2',label:'Follow the tab'}],problems:['Missing local evidence']};
+  assert.match(context.chips(item),/Needs your decision/);
+  for(const answer of [{status:'option',option:'2'},{status:'approved'},{status:'needs-fix'},{status:'deferred'}]){
+    context.saved=answer;
+    runInNewContext("INDEX.answers.issues['decision/layout']=saved",context);
+    const before=JSON.stringify(answer),badges=context.chips(item);
+    assert.doesNotMatch(badges,/Needs your decision/);
+    assert.match(badges,/You/);
+    assert.match(badges,/Not ready to decide/,'evidence limitations remain visible');
+    if(answer.option)assert.match(badges,/You chose: Follow the tab/);
+    assert.equal(JSON.stringify(answer),before,'rendering must not change the saved answer');
+  }
+  runInNewContext("delete INDEX.answers.issues['decision/layout']",context);
+  assert.match(context.chips(item),/Needs your decision/);
+  runInNewContext("INDEX.answers.issues['decision/layout']=saved",context);
+  assert.match(context.chips({...item,status:'confirmed'}),/Confirmed defect/,'reviewer verdicts are independent of answers');
+});
+
 test('attention labels distinguish historical evidence and latest passes without assuming current code fails',()=>{
   const context={$:()=>({}),setInterval:()=>{}};
   runInNewContext(monitor,context);

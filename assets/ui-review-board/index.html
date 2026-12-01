@@ -166,7 +166,7 @@ async function openScreens(p){
 }
 async function chooseCapture(app,id){captureChoices[app]=id;const query=new URLSearchParams({profile:view.profile});for(const value of Object.values(captureChoices))query.append('capture',value);SCREENS[view.profile]=(await api('/api/screens?'+query)).captures;cursor=0;render();}
 function chips(i){if(i.kind==='screen')return `<span class="chip">${esc(i.area)}</span>${i.group?`<span class="chip">${esc(i.group)}</span>`:''}${i.width?`<span class="chip">${i.width}px</span>`:''}<span class="chip">${esc(i.change)}</span>${i.human?.status?`<span class="chip mine">${esc(i.human.status)}</span>`:''}`;
-  const v=V(i);let s=`<span class="chip ${esc(i.status)}">${LABEL[i.status]||esc(i.status)}</span>`;
+  const v=V(i);let s=i.status==='decision'&&v?'':`<span class="chip ${esc(i.status)}">${LABEL[i.status]||esc(i.status)}</span>`;
   if(i.severity)s+=`<span class="chip sev-${esc(i.severity)}">${esc(i.severity)}</span>`;
   if(i.provisional)s+='<span class="chip provisional">Provisional</span>';
   if((i.problems||[]).length)s+='<span class="chip provisional">Not ready to decide</span>';

@@ -323,10 +323,30 @@ class BoardContentTest(unittest.TestCase):
         self.assertEqual(board.image_url(self.reports, current / 'screen.png'), image['src'])
         self.assertIn('The current screen.', image['caption'])
         self.assertNotIn('icons beside', image['caption'])
-        self.assertIn('recheck the question', decision['problems'][0])
+        self.assertIn('Check that the question and background still apply', decision['problems'][0])
         self.assertTrue(image['originalSrc'].endswith('/empty.png'))
         self.assertEqual(before, {str(p): p.read_bytes() for p in self.reports.rglob('*') if p.is_file()})
         self.assertEqual('1', board.answers(self.reports)['issues']['decision/icons']['option'])
+
+    def test_changed_steps_share_one_notice_without_hiding_missing_evidence_or_conflicts(self):
+        self.enable_decision_state()
+        self.decision_capture('current')
+        path = self.reports / 'ui-review-board/decisions.json'
+        stored = read_json(path)
+        steps = stored['decisions'][0]['steps']
+        steps.append({**steps[0], 'title': 'Another view of the same screen'})
+        steps.append({**steps[0], 'title': 'Touch view',
+                      'path': 'ui-review/absent/touch.png',
+                      'screen': {'app': 'designer', 'profile': 'webkit-touch', 'state': 'empty'}})
+        write(path, stored)
+        write(self.reports / 'ui-review-board/sharing/conflicts.json',
+              [{'key': 'decision/icons', 'machines': ['First', 'Second']}])
+        decision, = board.decisions(self.reports)
+        self.assertEqual(2, len(decision['images']))
+        self.assertEqual(3, len(decision['problems']))
+        self.assertEqual(1, sum('These screenshots differ' in p for p in decision['problems']))
+        self.assertIn('Touch view: No complete verified capture', decision['problems'][1])
+        self.assertIn('Concurrent shared edits from First, Second', decision['problems'][2])
 
     def test_identical_screenshot_keeps_reviewed_caption(self):
         self.enable_decision_state()
