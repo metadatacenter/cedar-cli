@@ -240,6 +240,7 @@ def run_contents(reports, run_id):
                            'images': _images(reports, packet, list(row.get('images', {})))})
         app = report.get('app', 'designer')
         _suggest(answers(reports), items, app)
+        _sharing_notes(reports, items + states)
         return {'run': run_id, 'app': app, 'items': items, 'states': states, 'blockers': report.get('blockers', [])}
     review = read_json(directory / 'review.json')
     capture = _optional(directory / 'capture.json') or {}
@@ -251,6 +252,7 @@ def run_contents(reports, run_id):
               'occurrences': [{**_occurrence(reports, directory, {**f, 'stateIds': []}), 'verifier': 'unverified'}]}
              for f in review.get('findings', [])]
     _suggest(answers(reports), items, app)
+    _sharing_notes(reports, items)
     return {'run': run_id, 'app': app, 'items': items, 'states': [], 'blockers': []}
 
 
@@ -464,7 +466,7 @@ def decision_problems(reports, decision):
             if not isinstance(step, dict):
                 problems.append(f'screen {number} is not a step')
                 continue
-            if not (isinstance(step.get('path'), str) and (Path(reports) / step['path']).is_file()):
+            if not (isinstance(step.get('path'), str) and (Path(reports) / step['path']).is_file()) and not isinstance(step.get('screen'), dict):
                 problems.append(f'screen {number} has no screenshot at {step.get("path")!r}')
             if not text(step.get('title')):
                 problems.append(f'screen {number} has no title')
@@ -482,44 +484,47 @@ def _decision_image(reports, step, captures, manifests):
     """Resolve a decision's screen, without rewriting its reviewed caption or evidence."""
     root = Path(reports).resolve()
     original = root / step.get('path', '')
-    if not original.is_file() or not original.resolve().is_relative_to(root):
-        return None, None
-    image = {'src': image_url(reports, original), 'label': step.get('title') or original.stem,
-             'caption': step.get('caption', ''), 'originalSrc': image_url(reports, original)}
+    exists = original.is_file() and original.resolve().is_relative_to(root)
+    image = {'src': image_url(reports, original) if exists else None,
+             'label': step.get('title') or original.stem, 'caption': step.get('caption', ''),
+             'originalSrc': image_url(reports, original) if exists else None}
 
     def manifest(directory):
         if directory not in manifests:
             manifests[directory] = _optional(directory / 'capture.json') or {}
         return manifests[directory]
 
-    old = manifest(original.parent)
+    old = manifest(original.parent) if exists else {}
     state = next((s for s in old.get('states', []) if s.get('screenshot') == original.name), None)
-    # Legacy images without a state manifest remain explicitly pinned evidence.
-    if not state or step.get('followLatest') is False:
-        return image, None
-    app = old.get('app') or _app_from_path(str(original.parent))
-    profile = old.get('profile') or 'chromium'
+    reference = step.get('screen') or {}
+    identifier = reference.get('state') or (state or {}).get('id')
+    def unavailable(reason):
+        if exists:
+            image['caption'] = 'Historical capture. ' + reason + ' ' + step.get('caption', '')
+        return image if exists else None, image['label'] + ': ' + reason
+    if step.get('followLatest') is False or not identifier:
+        return (image, None) if exists else (unavailable('No matching screenshot on this machine.') if reference else (None, None))
+    app = reference.get('app') or old.get('app') or _app_from_path(str(original.parent))
+    profile = reference.get('profile') or old.get('profile') or 'chromium'
     latest = next((c for c in captures if c['app'] == app and c['profile'] == profile
                    and c['status'] == 'complete'), None)
     if not latest:
-        return image, None
-    if latest['updated'] < _updated(original.parent / 'capture.json'):
-        return image, None
+        return (image, None) if exists else unavailable('No complete verified capture on this machine; screenshots are not synchronized.')
     directory = root / 'ui-review' / latest['id']
-    if directory == original.parent:
-        return image, None
+    if not reference and exists:
+        if latest['updated'] < _updated(original.parent / 'capture.json') or directory == original.parent:
+            return image, None
     current = manifest(directory)
-    selected = next((s for s in current.get('states', []) if s['id'] == state['id']), None)
+    selected = next((s for s in current.get('states', []) if s['id'] == identifier), None)
     shot = _capture_image(directory, selected.get('screenshot')) if selected else None
     if not shot:
-        image['caption'] = 'Historical capture. This screen is absent from the latest complete capture. ' + image['caption']
-        return image, f'{image["label"]}: latest capture has no matching screen; historical evidence retained'
+        return unavailable('latest capture has no matching screen; historical evidence retained')
     digest = hashlib.sha256(shot.read_bytes()).hexdigest()
     if current.get('files', {}).get(shot.name) != digest:
-        image['caption'] = 'Historical capture. The newer screenshot could not be verified. ' + image['caption']
-        return image, f'{image["label"]}: newer screenshot checksum is missing or invalid'
-    changed = digest != hashlib.sha256(original.read_bytes()).hexdigest()
-    image.update(src=image_url(reports, shot), capture=latest['id'], state=state['id'],
+        return unavailable('newer screenshot checksum is missing or invalid')
+    original_digest = reference.get('imageSha256') or (hashlib.sha256(original.read_bytes()).hexdigest() if exists else None)
+    changed = digest != original_digest
+    image.update(src=image_url(reports, shot), capture=latest['id'], state=identifier,
                  imageSha256=digest, changed=changed)
     if changed:
         description = selected.get('note') or selected.get('description') or selected.get('title') or image['label']
@@ -539,6 +544,7 @@ def decisions(reports, captures=None):
     value = _optional(board_dir(reports) / 'decisions.json') or {'decisions': []}
     captures = discover_captures(reports) if captures is None else captures
     manifests = {}
+    conflicts = _optional(board_dir(reports) / 'sharing/conflicts.json') or []
     out = []
     for decision in value.get('decisions', []):
         steps = decision.get('steps') or [{'path': path, 'title': Path(path).stem} for path in decision.get('evidence', [])]
@@ -552,9 +558,31 @@ def decisions(reports, captures=None):
                 images.append(image)
             if problem:
                 problems.append(problem)
+        for conflict in conflicts:
+            if conflict['key'] in ('decision/' + decision['slug'], 'answer/decision/' + decision['slug']):
+                problems.append('Concurrent shared edits from ' + ', '.join(conflict['machines']) + '; all revisions retained. Record the intended answer again after reviewing them.')
         out.append({**decision, 'id': 'decision/' + decision['slug'], 'images': images, 'selfIdentified': True,
                     'problems': problems})
+    _sharing_notes(reports, out)
     return out
+
+
+def _sharing_notes(reports, items):
+    """Use the existing evidence-note area only for actual synchronization limitations."""
+    folder = board_dir(reports)
+    status = _optional(folder / 'sharing/status.json') or {}
+    conflicts = _optional(folder / 'sharing/conflicts.json') or []
+    host = _optional(Path(reports) / 'test-monitor/machine.json') or {}
+    for item in items:
+        identifier = item.get('issue') or item['id']
+        key = identifier if identifier.startswith(('decision/', 'machine/')) else 'machine/' + host.get('id', '') + '/' + identifier
+        notes = []
+        if status.get('error'):
+            notes.append('Review metadata synchronization: ' + status['error'])
+        if any(c['key'] == 'answer/' + key for c in conflicts):
+            notes.append('Concurrent shared answers exist. All revisions are retained; review them and record the intended answer again.')
+        if notes:
+            item['note'] = ' '.join([item.get('note', ''), *notes]).strip()
 
 
 def answers(reports):
@@ -670,6 +698,12 @@ def _drop_orphan(store, issue):
 
 
 def record_answer(reports, body):
+    from org.metadatacenter.review_history_sync import editing
+    with editing(reports, body.get('id') if isinstance(body, dict) else None):
+        return _record_answer(reports, body)
+
+
+def _record_answer(reports, body):
     """Store one answer, link, or clear, and return the whole store.
 
     An answer to an unlinked finding opens an issue for it. A link joins a finding to an issue

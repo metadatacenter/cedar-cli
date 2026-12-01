@@ -16,6 +16,30 @@ app = typer.Typer(no_args_is_help=True)
 console = Console()
 
 
+@app.command("review-history")
+def review_history(
+        sync: bool = typer.Option(False, help="Synchronize review decisions and answers with Nexus."),
+        enable: bool = typer.Option(False, help="Enable metadata sharing on this machine; screenshots stay local."),
+        resolve: Optional[str] = typer.Option(None, help="Confirm the local value for this reported conflict key after reviewing its revisions.")):
+    """Show or synchronize shared review metadata, without transferring screenshots."""
+    import json
+    from org.metadatacenter import review_history_sync as sharing
+    from org.metadatacenter.util.Util import Util
+    home = Path(Util.cedar_home)
+    if enable:
+        sharing.enable(home)
+    if resolve:
+        try:
+            sharing.resolve(home, resolve)
+        except ValueError as error:
+            console.print(str(error), markup=False)
+            raise typer.Exit(2) from error
+    status = sharing.synchronize(home) if sync else sharing.transport.read(sharing.root(home) / 'sharing/status.json', {})
+    console.print(json.dumps({'enabled':sharing.enabled(home), **status}, indent=2), markup=False)
+    if status.get('error') or status.get('conflicts'):
+        raise typer.Exit(1)
+
+
 @app.command("history")
 def test_history(
         sync: bool = typer.Option(False, help="Upload pending results and download other machines' history now."),

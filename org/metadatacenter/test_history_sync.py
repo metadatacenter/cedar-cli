@@ -162,6 +162,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Nexus:
+    asset_pattern = ASSET
+
     def __init__(self, environment=None):
         values = environment_with_nexus_credentials(environment)
         username, password = values.get('BMIR_NEXUS_USERNAME'), values.get('BMIR_NEXUS_PASSWORD')
@@ -189,7 +191,7 @@ class Nexus:
             for item in page['items']:
                 # Raw repositories may return an absolute-looking repository-relative path.
                 path = item.get('path', '').removeprefix('/')
-                if ASSET.fullmatch(path):
+                if self.asset_pattern.fullmatch(path):
                     yield path
             token = page.get('continuationToken')
             if not token:
@@ -199,12 +201,12 @@ class Nexus:
             seen.add(token)
 
     def get(self, path):
-        if not ASSET.fullmatch(path):
+        if not self.asset_pattern.fullmatch(path):
             raise ValueError('Invalid history asset path')
         return self.request('/repository/' + REPOSITORY + '/' + path)
 
     def put(self, path, data):
-        if not ASSET.fullmatch(path):
+        if not self.asset_pattern.fullmatch(path):
             raise ValueError('Invalid history asset path')
         try:
             self.request('/repository/' + REPOSITORY + '/' + path, data, 'PUT')
@@ -337,6 +339,8 @@ def start_worker(home):
             # detached worker as completed CLI commands, with the resolved
             # profile retained for credentials and diagnostic redaction.
             enqueue_sync(home, environment)
+            from org.metadatacenter.review_history_sync import enqueue
+            enqueue(home, environment)
             stop.wait(60)
     threading.Thread(target=work, name='cedar-test-history', daemon=True).start()
     return stop
