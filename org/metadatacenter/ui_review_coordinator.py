@@ -101,10 +101,10 @@ FINDING_SCHEMA = object_schema({
     **{key: array_schema(text_schema()) for key in ('stateIds', 'steps', 'evidence')},
     'evidenceCaptions': array_schema(object_schema({'file': text_schema(), 'caption': text_schema()})),
 })
-# A reviewer writes an answer's properties in the order the schema lists them, so every verdict
-# follows the observation or reasoning behind it. Listed first, a verdict was committed before the
-# reasoning, and a reason that then contradicted it ("the issue flag should be true") could not
-# change it.
+# Each verdict must follow the observation or reasoning behind it. Written first, a verdict is
+# committed before the reasoning, and a reason that then contradicts it ("the issue flag should be
+# true") cannot change it. These are the shapes the coordinator validates, stores and scores; the
+# reviewer answers in the form answer_form gives them.
 ASSESSMENT_SCHEMA = object_schema({
     'id': text_schema(), 'images': array_schema(text_schema()), 'visualObservation': text_schema(),
     'aspects': object_schema({aspect: object_schema({
@@ -119,6 +119,80 @@ CALIBRATION_SCHEMA = object_schema({'cases': array_schema(object_schema({
 VERIFICATION_SCHEMA = object_schema({'decisions': array_schema(object_schema({
     'id': text_schema(), 'evidence': array_schema(text_schema()), 'reason': text_schema(),
     'decision': {'type': 'string', 'enum': ['confirmed', 'design-decision', 'uncertain', 'dismissed']}}))})
+
+
+# A reviewer does not keep the property order of a small object. In the review of 30 November it wrote
+# an aspect's status before its observation in 5,016 of 5,148 assessments, a calibration case's issue
+# flag before its reason in 2,959 of 3,373, and a verification decision before its reason in 126 of
+# 292. It kept the order of an object's larger members. The reviewer therefore answers with its
+# reasoning and its verdicts in separate members, verdicts last, and their names sort in the same
+# order. The answer is converted to the stored shape before anything validates it, so an answer that
+# omits, repeats or invents a case still fails validation as before.
+def answer_form(schema):
+    """The schema the reviewer answers in, and the conversion of its answer to the stored shape."""
+    properties = schema['properties']
+    if set(properties) == {'cases'}:
+        return split_list(schema, 'cases', 'observations', 'verdicts', ('issue',))
+    if set(properties) == {'decisions'}:
+        return split_list(schema, 'decisions', 'assessments', 'verdicts', ('decision',))
+    if set(properties) == {'assessments', 'findings'}:
+        return split_aspects(schema)
+    return schema, lambda answer: answer
+
+
+def split_list(schema, name, reasoning, verdicts, verdict_keys):
+    """Split a list of {id, reasoning..., verdict} into a reasoning list followed by a verdict list."""
+    listed = schema['properties'][name]
+    item = listed['items']['properties']
+    bounds = {key: listed[key] for key in ('minItems', 'maxItems') if key in listed}
+
+    def part(keys):
+        return {**array_schema(object_schema({key: copy.deepcopy(item[key]) for key in keys})), **bounds}
+    wire = object_schema({reasoning: part([key for key in item if key not in verdict_keys]),
+                          verdicts: part(['id', *verdict_keys])})
+
+    def convert(answer):
+        if not isinstance(answer, dict) or set(answer) != {reasoning, verdicts}:
+            return answer
+        rows = [dict(row) for row in answer[reasoning]]
+        for verdict in answer[verdicts]:
+            matches = [row for row in rows if isinstance(row, dict) and row.get('id') == verdict.get('id')]
+            if len(matches) == 1 and not any(key in matches[0] for key in verdict_keys):
+                matches[0].update({key: verdict[key] for key in verdict_keys if key in verdict})
+            else:
+                rows.append(dict(verdict))
+        return {name: rows}
+    return wire, convert
+
+
+def split_aspects(schema):
+    """Write each assessment's aspect observations, then its aspect statuses."""
+    wire = copy.deepcopy(schema)
+    assessment = wire['properties']['assessments']['items']
+    aspects = assessment['properties'].pop('aspects')['properties']
+    assessment['properties']['observations'] = object_schema(
+        {aspect: value['properties']['observation'] for aspect, value in aspects.items()})
+    assessment['properties']['verdicts'] = object_schema(
+        {aspect: value['properties']['status'] for aspect, value in aspects.items()})
+    assessment['required'] = list(assessment['properties'])
+
+    def convert(answer):
+        if not isinstance(answer, dict) or not isinstance(answer.get('assessments'), list):
+            return answer
+        rows = []
+        for row in answer['assessments']:
+            if not isinstance(row, dict) or not isinstance(row.get('observations'), dict) \
+                    or not isinstance(row.get('verdicts'), dict):
+                rows.append(row)
+                continue
+            row = dict(row)
+            observations, verdicts = row.pop('observations'), row.pop('verdicts')
+            row['aspects'] = {aspect: {key: value for key, value in (
+                ('observation', observations.get(aspect)), ('status', verdicts.get(aspect))) if value is not None}
+                for aspect in [*observations, *(a for a in verdicts if a not in observations)]}
+            rows.append(row)
+        return {**answer, 'assessments': rows}
+    return wire, convert
 
 
 def review_schema(states):
@@ -548,6 +622,7 @@ class CodexRunner(ReviewerProcess):
         self.version = subprocess.check_output([self.executable, '--version'], text=True).strip()
 
     def run(self, directory, prompt, images, schema, *, resume=None):
+        schema, stored_form = answer_form(schema)
         request = self.record_request(directory, prompt, images, schema, resume)
         # Neither the evidence repository nor its parents become the reviewer's project.
         with tempfile.TemporaryDirectory(prefix='cedar-ui-reviewer-') as isolated:
@@ -596,7 +671,11 @@ class CodexRunner(ReviewerProcess):
         thread = next((e['thread_id'] for e in events if e.get('type') == 'thread.started'), resume)
         if not thread or not any(e.get('type') == 'turn.completed' for e in events):
             raise ValueError('Reviewer has no completed turn or session identity')
-        return self.finish(directory, request, read_json(directory / 'response.json'), thread)
+        answer = read_json(directory / 'response.json')
+        write_json(directory / 'answer.json', answer)
+        response = stored_form(answer)
+        write_json(directory / 'response.json', response)
+        return self.finish(directory, request, response, thread)
 
 
 CLAUDE_SYSTEM = ('You are an independent reviewer of recorded user-interface evidence. The user turn '
@@ -663,6 +742,7 @@ class ClaudeRunner(ReviewerProcess):
     def run(self, directory, prompt, images, schema, *, resume=None):
         if len(images) > self.image_limit:
             raise ValueError(f'{len(images)} images exceed the {self.image_limit} one Claude turn accepts')
+        schema, stored_form = answer_form(schema)
         request = self.record_request(directory, prompt, images, schema, resume)
         session = resume or str(uuid.uuid4())
         workspace = self.workspace(session)
@@ -703,6 +783,7 @@ class ClaudeRunner(ReviewerProcess):
         response = result.get('structured_output')
         if not isinstance(response, dict):
             raise ValueError('Reviewer returned no structured answer')
+        response = stored_form(response)
         write_json(directory / 'response.json', response)
         return self.finish(directory, request, response, session)
 

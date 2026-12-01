@@ -721,16 +721,21 @@ class ClaudeRunnerTest(unittest.TestCase):
     def test_delivers_labelled_images_on_stdin_without_tools_settings_or_credentials(self):
         launches = []
         images = [self.packet / 'state-0.png']
+        stored = self.response
+        # The reviewer answers with its reasoning and its verdicts apart; the coordinator stores one list.
+        self.response = {'observations': [{'id': 'one', 'reason': 'Visible control.'}],
+                         'verdicts': [{'id': 'one', 'issue': False}]}
         result, receipt = self.runner(launches).run(self.root / 'runner', 'Review the image.', images,
                                                     c.CALIBRATION_SCHEMA)
-        self.assertEqual(result, self.response)
-        self.assertEqual(c.read_json(self.root / 'runner/response.json'), self.response)
+        self.assertEqual(result, stored)
+        self.assertEqual(c.read_json(self.root / 'runner/response.json'), stored)
         command, options = launches[0]
         for flag in ('--print', '--safe-mode', '--strict-mcp-config', '--disable-slash-commands', '--no-chrome'):
             self.assertIn(flag, command)
         self.assertEqual(command[command.index('--tools') + 1], '')
         self.assertEqual(command[command.index('--setting-sources') + 1], '')
-        self.assertEqual(json.loads(command[command.index('--json-schema') + 1]), c.CALIBRATION_SCHEMA)
+        self.assertEqual(json.loads(command[command.index('--json-schema') + 1]),
+                         c.answer_form(c.CALIBRATION_SCHEMA)[0])
         self.assertEqual(receipt['thread'], command[command.index('--session-id') + 1])
         self.assertEqual(receipt['runner'], '2.1.330 (Claude Code)')
         self.assertNotIn('CEDAR_PRIVATE_TOKEN', options['env'])
@@ -852,6 +857,79 @@ class SharedEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'reserved'):
             c.shared_evidence_json({'original': {'$sharedEvidenceValue': 0}})
 
+
+
+class AnswerFormTest(unittest.TestCase):
+    """The reviewer writes each verdict after its reasoning, and its answer is stored in the usual shape."""
+
+    def wire_members(self, schema):
+        wire, _ = c.answer_form(schema)
+        return list(wire['properties'])
+
+    def test_verdicts_follow_reasoning_in_schema_and_name_order(self):
+        for schema, expected in ((c.CALIBRATION_SCHEMA, ['observations', 'verdicts']),
+                                 (c.VERIFICATION_SCHEMA, ['assessments', 'verdicts'])):
+            members = self.wire_members(schema)
+            self.assertEqual(members, expected)
+            self.assertEqual(members, sorted(members))
+        wire, _ = c.answer_form(c.REVIEW_SCHEMA)
+        assessment = list(wire['properties']['assessments']['items']['properties'])
+        self.assertNotIn('aspects', assessment)
+        self.assertLess(assessment.index('observations'), assessment.index('verdicts'))
+        self.assertLess('observations', 'verdicts')
+
+    def test_calibration_answer_is_stored_as_one_list_and_still_validated(self):
+        calibration = [{'id': 'a1'}, {'id': 'b2'}]
+        wire, stored = c.answer_form(c.calibration_schema(calibration))
+        self.assertEqual(wire['properties']['verdicts']['maxItems'], 2)
+        self.assertEqual(wire['properties']['verdicts']['items']['properties']['id']['enum'], ['a1', 'b2'])
+        answer = {'observations': [{'id': 'a1', 'reason': 'Clipped label.'}, {'id': 'b2', 'reason': 'Aligned.'}],
+                  'verdicts': [{'id': 'b2', 'issue': False}, {'id': 'a1', 'issue': True}]}
+        c.validate_shape(answer, wire)
+        converted = stored(answer)
+        self.assertEqual(converted, {'cases': [{'id': 'a1', 'reason': 'Clipped label.', 'issue': True},
+                                               {'id': 'b2', 'reason': 'Aligned.', 'issue': False}]})
+        c.validate_calibration(converted, calibration)
+
+    def test_calibration_answer_that_repeats_omits_or_invents_a_verdict_fails_validation(self):
+        calibration = [{'id': 'a1'}, {'id': 'b2'}]
+        _, stored = c.answer_form(c.calibration_schema(calibration))
+        observations = [{'id': 'a1', 'reason': 'One.'}, {'id': 'b2', 'reason': 'Two.'}]
+        for verdicts in ([{'id': 'a1', 'issue': True}],
+                         [{'id': 'a1', 'issue': True}, {'id': 'a1', 'issue': False}, {'id': 'b2', 'issue': False}],
+                         [{'id': 'a1', 'issue': True}, {'id': 'zz', 'issue': False}]):
+            with self.subTest(verdicts=verdicts), self.assertRaises(ValueError):
+                c.validate_calibration(stored({'observations': observations, 'verdicts': verdicts}), calibration)
+
+    def test_verification_answer_is_stored_as_decisions(self):
+        _, stored = c.answer_form(c.VERIFICATION_SCHEMA)
+        converted = stored({'assessments': [{'id': 'f1', 'evidence': ['s.png'], 'reason': 'Overlap is visible.'}],
+                            'verdicts': [{'id': 'f1', 'decision': 'confirmed'}]})
+        self.assertEqual(converted, {'decisions': [{'id': 'f1', 'evidence': ['s.png'],
+                                                    'reason': 'Overlap is visible.', 'decision': 'confirmed'}]})
+        c.validate_shape(converted, c.VERIFICATION_SCHEMA)
+
+    def test_review_answer_is_stored_with_aspects(self):
+        wire, stored = c.answer_form(c.REVIEW_SCHEMA)
+        aspects = list(c.ASPECTS)
+        row = {'id': 's1', 'images': ['s1.png'], 'visualObservation': 'A form.',
+               'observations': {a: 'Looks right.' for a in aspects},
+               'verdicts': {a: 'acceptable' for a in aspects}}
+        c.validate_shape({'assessments': [row], 'findings': []}, wire)
+        converted = stored({'assessments': [row], 'findings': []})
+        c.validate_shape(converted, c.REVIEW_SCHEMA)
+        self.assertEqual(converted['assessments'][0]['aspects'][aspects[0]],
+                         {'observation': 'Looks right.', 'status': 'acceptable'})
+        missing = dict(row, verdicts={a: 'acceptable' for a in aspects[1:]})
+        with self.assertRaises(ValueError):
+            c.validate_shape(stored({'assessments': [missing], 'findings': []}), c.REVIEW_SCHEMA)
+
+    def test_other_schemas_and_stored_shapes_pass_through(self):
+        other = c.object_schema({'groups': c.array_schema(c.text_schema())})
+        wire, stored = c.answer_form(other)
+        self.assertEqual(wire, other)
+        canonical = {'cases': [{'id': 'a1', 'reason': 'One.', 'issue': True}]}
+        self.assertEqual(c.answer_form(c.CALIBRATION_SCHEMA)[1](canonical), canonical)
 
 
 if __name__ == '__main__':
