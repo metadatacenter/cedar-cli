@@ -241,14 +241,15 @@ def search(plan: bool = typer.Option(False, help="Print the offline corpus and e
            validate: bool = typer.Option(False, help="Validate artifacts offline using the prebuilt local Java 17 validator/reader."),
            live: bool = typer.Option(False, help="Explicitly create temporary corpus artifacts and exercise the running stack."),
            isolated: bool = typer.Option(False, help="Use unwrapped queries; requires an otherwise isolated test deployment."),
+           maintenance: bool = typer.Option(False, help="Explicitly test local native worker recovery and search-index rebuilding; stops and restores the worker."),
            tier: str = typer.Option("rest", help="rest, journey or all"),
            workers: int = typer.Option(4, min=1, max=4, help="Concurrent independent search reads; permission transitions stay ordered."),
            report: Optional[Path] = typer.Option(None, help="Live evidence/cleanup ledger; defaults under .cedar/reports/search.")):
-    """Prepare or explicitly run the standalone search corpus; never builds or restarts the stack."""
+    """Prepare or run the search corpus; service recovery requires explicit --maintenance."""
     from org.metadatacenter.search_harness import run_search
     try:
         raise typer.Exit(run_search(plan=plan, check=check, validate=validate, live=live,
-                                    isolated=isolated, tier=tier, report=report, workers=workers))
+                                    isolated=isolated, maintenance=maintenance, tier=tier, report=report, workers=workers))
     except ValueError as error:
         console.print(str(error), markup=False)
         raise typer.Exit(2) from error

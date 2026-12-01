@@ -8,11 +8,13 @@ from org.metadatacenter.util.Util import Util
 
 
 def run_search(*, plan=False, check=False, validate=False, live=False,
-               isolated=False, tier="rest", report=None, workers=4):
+               isolated=False, maintenance=False, tier="rest", report=None, workers=4):
     if tier not in ("rest", "journey", "all"):
         raise ValueError("tier must be rest, journey or all")
     if sum((plan, check, validate, live)) > 1:
         raise ValueError("Choose one of --plan, --check, --validate or --live")
+    if maintenance and (check or validate or tier == "journey"):
+        raise ValueError("Maintenance requires a REST/all live run or plan")
     if type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("workers must be an integer from 1 to 4")
     home = Path(Util.cedar_home).resolve()
@@ -31,6 +33,8 @@ def run_search(*, plan=False, check=False, validate=False, live=False,
         command.append("--plan")
     if isolated:
         command.append("--isolated")
+    if maintenance:
+        command.append("--maintenance")
     if report is not None:
         report = Path(report)
         if not report.is_absolute():
