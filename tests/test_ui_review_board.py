@@ -571,6 +571,36 @@ class BoardServerTest(unittest.TestCase):
         self.assertEqual(stored, board.answers(self.reports))
 
 
+class ClosedConnection:
+    """A response stream whose client has gone: every write fails as the socket would."""
+
+    def __init__(self, error):
+        self.error, self.writes = error, 0
+
+    def write(self, data):
+        self.writes += 1
+        raise self.error
+
+    def flush(self):
+        pass
+
+
+class DroppedConnectionTest(unittest.TestCase):
+    def test_a_client_that_has_gone_ends_the_request_without_an_error_response(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            handler_class = board.make_handler(fixture(Path(temporary)))
+            for error in (BrokenPipeError(), ConnectionResetError(), ConnectionAbortedError()):
+                with self.subTest(error=type(error).__name__):
+                    handler = handler_class.__new__(handler_class)
+                    handler.path, handler.request_version = '/api/index', 'HTTP/1.1'
+                    handler.requestline = 'GET /api/index HTTP/1.1'
+                    handler.wfile, handler.close_connection = ClosedConnection(error), False
+                    handler.do_GET()
+                    # One failed write, and no second attempt to send the client an error.
+                    self.assertEqual(1, handler.wfile.writes)
+                    self.assertTrue(handler.close_connection)
+
+
 class BoardCommandTest(unittest.TestCase):
     def test_plan_lists_reviews_without_serving(self):
         with tempfile.TemporaryDirectory() as temporary:

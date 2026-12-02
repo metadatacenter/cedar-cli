@@ -32,6 +32,8 @@ DEFAULT_PORT = 47831
 APP_NAMES = {'designer': 'Designer', 'field-designer': 'Field Designer', 'workspace': 'Workspace', 'metadata-editor': 'Metadata Editor', 'openview': 'OpenView'}
 ANSWERS = 'answers.json'
 _BOARD_WRITES = threading.Lock()
+# What a write raises once the browser has closed its end of the connection.
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _ID = re.compile(r'^[\w./:@-]{1,300}$')
 # A suggestion is offered from SUGGEST and called likely from LIKELY. Both were set by scoring every
 # pair of findings across six retained Designer runs: above 0.6 the pairs were the same problem.
@@ -771,8 +773,13 @@ def make_handler(reports):
             if encoding:
                 self.send_header('Content-Encoding', encoding)
                 self.send_header('Vary', 'Accept-Encoding')
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_GONE:
+                # A browser drops requests it no longer needs, such as the images of an item the
+                # viewer has left. Nothing more can reach it, so the request ends without a response.
+                self.close_connection = True
 
         def fail(self, code, message):
             self.respond(code, json.dumps({'error': message}).encode())
