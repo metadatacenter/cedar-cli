@@ -210,7 +210,7 @@ STATUS_SUGGESTIONS = {
 
 
 class StackStandIn:
-    """Answers the controller and the smoke tiers, and hands every git command to git."""
+    """Answers the controller, the query-cache clear and the smoke tiers, and hands every git command to git."""
 
     def __init__(self, reports: Path):
         self.reports = reports
@@ -218,6 +218,8 @@ class StackStandIn:
     def __call__(self, args, **kwargs):
         if args and str(args[0]).endswith("cedar-services.sh"):
             return SimpleNamespace(returncode=0, stdout=HEALTHY, stderr="")
+        if args and args[0] == "curl":
+            return SimpleNamespace(returncode=0, stdout='{"_shards":{"total":1,"successful":1,"failed":0}}', stderr="")
         if args[:3] == ["npm", "run", "smoke"]:
             return browser_runner()(args, kwargs)
         if args and args[0] == "npm":
