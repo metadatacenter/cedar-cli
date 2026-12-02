@@ -286,3 +286,14 @@ def test_a_superseded_failure_leaves_the_category_failure_count():
     full = _suite_run('full', '2026-12-02T06:00:00+00:00', ['kept'])
     frontend = next(c for c in m.summarize([full, old])['categories'] if c['name'] == 'Frontend')
     assert frontend['known'] == 2 and frontend['counts'] == {'passed': 1}
+
+
+def test_equal_failure_counts_list_the_most_recent_failure_first():
+    def run(identifier, when, failing):
+        return m.make_run(identifier, 'cedar-workspace', when,
+                          [{'name': n, 'suite': 'Browser tests', 'status': 'failed' if n in failing else 'passed'}
+                           for n in ('a-old', 'b-old', 'z-recent')], outcome='failed' if failing else 'passed')
+    runs = [run('5', '2026-12-05T00:00:00+00:00', ()), run('4', '2026-12-04T00:00:00+00:00', ('z-recent',)),
+            run('3', '2026-12-03T00:00:00+00:00', ('z-recent',)), run('2', '2026-12-02T00:00:00+00:00', ('b-old',)),
+            run('1', '2026-12-01T00:00:00+00:00', ('a-old', 'b-old')), run('0', '2026-11-30T00:00:00+00:00', ('a-old',))]
+    assert [t['name'] for t in m.summarize(runs)['tests']] == ['z-recent', 'b-old', 'a-old']

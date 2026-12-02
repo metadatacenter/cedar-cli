@@ -536,7 +536,11 @@ def summarize(runs, warnings=(), *, prepared=None):
         last = _when(test['latest']['at'])
         test['supersededBy'] = next((run for moment, run in complete.get(key[:2], []) if last and moment > last), None)
         tests.append(test)
-    tests.sort(key=lambda t:(bool(t['supersededBy']),t['latest']['status']!='failed',-t['failures'],t['name']))
+    def last_failure(test):
+        # Among equal failure counts, the test that failed most recently is the likelier current problem.
+        moment = next((_when(h['at']) for h in test['history'] if h['status']=='failed' and not h.get('retryOf')), None)
+        return -moment.timestamp() if moment else 0
+    tests.sort(key=lambda t:(bool(t['supersededBy']),t['latest']['status']!='failed',-t['failures'],last_failure(t),t['name']))
     categories=[]
     for cat in CATEGORIES:
         selected=[t for t in tests if t['category']==cat]
