@@ -39,6 +39,13 @@ async function openTests(refresh=false,quiet=false){if(quiet&&testPending)return
  if(quiet&&!changed){const sync=$('#test-sync-status');if(sync&&testData.sync?.lastSuccess)sync.textContent=`Shared history last synchronized ${new Date(testData.sync.lastSuccess).toLocaleString()}. ${testData.sync.pending||0} bundles awaiting upload.`;return;}
   const inspecting=$('#test-monitor details[open]')||$('#test-run-detail')?.textContent.trim();
   if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))await renderTests();}
+// Refresh records first exchanges history with Nexus, then rereads it. The minute's quiet refresh
+// waits while the exchange holds testPending, so it cannot redraw the page underneath it.
+async function syncTests(){
+ testPending++;$('#test-monitor').textContent='Exchanging test history with Nexus…';
+ try{await fetch('/api/test-sync',{method:'POST'});}catch(e){}finally{testPending--;}
+ await openTests(true);
+}
 function testResultKind(test){
  if(test.supersededBy)return 'retired';
  if(test.latest.status==='failed')return test.latest.origin==='Historical failure bundle'?'historical':'failed';
@@ -89,7 +96,7 @@ async function renderTests(revealSelection=false){
  if(selection){$('#test-search').focus();$('#test-search').setSelectionRange(...selection);}
  if(revealSelection&&$('#test-detail-title')){$('#test-detail-title').focus({preventScroll:true});$('.test-detail').scrollIntoView({block:'start',behavior:'instant'});}
  for(const [id,delta] of [['test-prev',-1],['test-next',1]])if($('#'+id))$('#'+id).onclick=()=>{testPage+=delta;testSelected=null;renderTests();$('#test-monitor').scrollTo(0,0);};
- $('#test-refresh').onclick=()=>openTests(true);
+ $('#test-refresh').onclick=()=>syncTests();
  $('#test-machine').onchange=e=>{testMachine=e.target.value;testSelected=null;testPage=0;openTests(true);};
  $('#test-category').onchange=e=>{testCategory=e.target.value;testSelected=null;testPage=0;renderTests();};
  $('#test-search').oninput=e=>{testSearch=e.target.value;testPage=0;renderTests();};

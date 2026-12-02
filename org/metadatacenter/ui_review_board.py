@@ -756,6 +756,10 @@ def make_handler(reports):
     home = reports.parent.parent
     ci = None if reports == home / '.cedar/reports' else reports / 'local-ci'
     history = HistoryView(home, reports, ci)
+    # Only the estate's own report root shares history through Nexus; a custom root is isolated.
+    shared = reports == home / '.cedar/reports'
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+    environment = dict(invocation_environment())
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, code, body, kind='application/json; charset=utf-8', cache='no-store', encoding=None):
@@ -825,11 +829,16 @@ def make_handler(reports):
 
         def do_POST(self):
             endpoint = urlparse(self.path).path
-            if endpoint not in ('/api/answer', '/api/screen-note'):
+            if endpoint not in ('/api/answer', '/api/screen-note', '/api/test-sync'):
                 return self.fail(404, 'Not found')
             origin = self.headers.get('Origin')
             if origin and urlparse(origin).hostname not in ('127.0.0.1', 'localhost', '::1'):
                 return self.fail(403, 'Answers are accepted from this board only')
+            if endpoint == '/api/test-sync':
+                if not shared:
+                    return self.fail(404, 'This report root does not share history')
+                from org.metadatacenter.test_history_sync import sync_now
+                return self.respond(200, json.dumps(sync_now(home, environment)).encode())
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if length > 20000:

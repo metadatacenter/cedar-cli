@@ -479,6 +479,32 @@ class BoardServerTest(unittest.TestCase):
             call()
         return caught.exception.code
 
+    def test_a_custom_report_root_does_not_exchange_history(self):
+        request = Request(self.base + '/api/test-sync', data=b'', method='POST')
+        self.assertEqual(404, self.status(lambda: urlopen(request)))
+
+    def test_refresh_exchanges_shared_history_and_returns_its_status(self):
+        from unittest.mock import patch
+        home = Path(self.temporary.name) / 'estate'
+        (home / '.cedar/reports').mkdir(parents=True)
+        calls = []
+        def exchange(where, environment):
+            calls.append(where)
+            return {'lastSuccess': '2026-12-02T20:00:00+00:00', 'error': None}
+        with patch('org.metadatacenter.test_history_sync.sync_now', side_effect=exchange):
+            server = ThreadingHTTPServer(('127.0.0.1', 0), board.make_handler(home / '.cedar/reports'))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                base = f'http://127.0.0.1:{server.server_address[1]}'
+                with urlopen(Request(base + '/api/test-sync', data=b'', method='POST')) as response:
+                    self.assertEqual({'lastSuccess': '2026-12-02T20:00:00+00:00', 'error': None}, json.loads(response.read()))
+                foreign = Request(base + '/api/test-sync', data=b'', method='POST', headers={'Origin': 'https://example.test'})
+                self.assertEqual(403, self.status(lambda: urlopen(foreign)))
+            finally:
+                server.shutdown()
+                server.server_close()
+        self.assertEqual([home.resolve()], [Path(c).resolve() for c in calls])
+
     def test_serves_the_page_index_review_and_images(self):
         self.assertIn(b'UI Review Board', self.get('/')[2])
         index = json.loads(self.get('/api/index')[2])

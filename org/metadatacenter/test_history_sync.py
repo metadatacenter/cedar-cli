@@ -370,6 +370,24 @@ def synchronize_all(home):
     return result
 
 
+def sync_now(home, environment, timeout=300):
+    """Exchange test and review history now, for a person who asked, and wait for it.
+
+    The exchange runs in its own process, as the board's worker does, so parsing large reports
+    cannot stall the board. Its outcome is what it records in sync.json.
+    """
+    root = Path(home) / RELATIVE_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        with (root / 'sync-worker.log').open('ab') as output:
+            subprocess.run([sys.executable, '-m', 'org.metadatacenter.test_history_sync', str(home), '--reviews'],
+                           cwd=Path(__file__).resolve().parents[2], env=dict(environment),
+                           stdin=subprocess.DEVNULL, stdout=output, stderr=output, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {**read(root / 'sync.json', {}), 'error': 'Synchronization did not finish within ' + str(timeout) + ' seconds.'}
+    return read(root / 'sync.json', {})
+
+
 def enqueue_sync(home, environment, reviews=False):
     """A completed command must not wait for Nexus or change its test verdict."""
     try:
