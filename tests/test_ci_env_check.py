@@ -14,10 +14,10 @@ class FakeResult:
 
 
 DRIFTED = (
-    "ci-env-block.yml: 136 entries, and the code asks for nothing it lacks\n"
+    "ci-env-block.yml: 3 entries, each a variable the code declares\n"
     "  OK      cedar-artifact-server\n"
-    "  DRIFTED cedar-project: 135 entries, 1 missing, 0 extra\n"
-    "  DRIFTED cedar-user-server: 135 entries, 1 missing, 0 extra\n"
+    "  DRIFTED cedar-project: 98 entries, 0 missing, 95 extra\n"
+    "  DRIFTED cedar-user-server: 2 entries, 1 missing, 0 extra\n"
     "\n2 copy(ies) have drifted from ci-env-block.yml. Re-run with --apply to rewrite them.\n"
 )
 
@@ -52,6 +52,18 @@ class CiEnvPreflightTest(unittest.TestCase):
         self.assertIn("cedar-project", joined)
         self.assertIn("cedar-user-server", joined)
         self.assertIn("cedarcli check ci-env --apply", joined)
+
+    def test_an_entry_the_code_does_not_declare_advises_without_naming_a_repository(self):
+        undeclared = ("ci-env-block.yml sets 1 variable(s) no server declares:\n"
+                      "    CEDAR_RETIRED_SETTING\n"
+                      "  OK      cedar-artifact-server\n")
+        printed = []
+        with patch.object(ci_env, "ci_env_report", return_value=(1, undeclared)), \
+                patch.object(preflight._output_component.console, "print", printed.append):
+            preflight._ci_env_preflight()
+        joined = " ".join(printed)
+        self.assertIn("ci-env-block.yml no longer matches the code", joined)
+        self.assertNotIn("stale copy", joined)
 
     def test_a_check_that_cannot_run_is_said_plainly(self):
         printed = []
