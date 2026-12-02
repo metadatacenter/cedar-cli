@@ -171,6 +171,7 @@ class Nexus:
             raise ValueError('Nexus credentials unavailable; configure bmir-nexus-releases in ~/.m2/settings.xml.')
         self.headers = {'Authorization': 'Basic ' + base64.b64encode((username + ':' + password).encode()).decode()}
         self.opener = urllib.request.build_opener(NoRedirect())
+        self.listing = None
 
     def request(self, path, data=None, method='GET'):
         request = urllib.request.Request(NEXUS + path, data=data, method=method,
@@ -182,6 +183,16 @@ class Nexus:
             return content
 
     def assets(self):
+        """The history files this client reads, from one listing of the repository per client.
+
+        Nexus Community Edition limits requests a day and the listing grows with the history, so a
+        synchronization lists once, and the review synchronization that follows it reuses that list.
+        """
+        if self.listing is None:
+            self.listing = list(self.paths())
+        return [path for path in self.listing if self.asset_pattern.fullmatch(path)]
+
+    def paths(self):
         token, seen = None, set()
         while True:
             query = {'repository': REPOSITORY}
@@ -190,9 +201,7 @@ class Nexus:
             page = json.loads(self.request('/service/rest/v1/assets?' + urllib.parse.urlencode(query)))
             for item in page['items']:
                 # Raw repositories may return an absolute-looking repository-relative path.
-                path = item.get('path', '').removeprefix('/')
-                if self.asset_pattern.fullmatch(path):
-                    yield path
+                yield item.get('path', '').removeprefix('/')
             token = page.get('continuationToken')
             if not token:
                 break
@@ -329,6 +338,11 @@ def synchronize(home, *, client=None, ci_root=None, download_only=False, wait=Fa
         return status
 
 
+# Each synchronization costs Nexus requests in proportion to the history it lists, against the
+# Community Edition's daily limit, so an open board exchanges every 15 minutes, not every minute.
+BOARD_INTERVAL = 15 * 60
+
+
 def start_worker(home):
     from org.metadatacenter.util.InvocationContext import invocation_environment
     stop = threading.Event()
@@ -338,21 +352,31 @@ def start_worker(home):
             # Large legacy reports hold the GIL while parsing. Use the same
             # detached worker as completed CLI commands, with the resolved
             # profile retained for credentials and diagnostic redaction.
-            enqueue_sync(home, environment)
-            from org.metadatacenter.review_history_sync import enqueue
-            enqueue(home, environment)
-            stop.wait(60)
+            enqueue_sync(home, environment, reviews=True)
+            stop.wait(BOARD_INTERVAL)
     threading.Thread(target=work, name='cedar-test-history', daemon=True).start()
     return stop
 
 
-def enqueue_sync(home, environment):
+def synchronize_all(home):
+    """Test history, then review history, from one listing of the shared repository."""
+    client = Nexus()
+    result = synchronize(home, client=client, wait=True)
+    from org.metadatacenter import review_history_sync as reviews
+    if reviews.enabled(home):
+        review_client = reviews.Nexus()
+        review_client.listing = client.listing
+        reviews.synchronize(home, client=review_client)
+    return result
+
+
+def enqueue_sync(home, environment, reviews=False):
     """A completed command must not wait for Nexus or change its test verdict."""
     try:
         root = Path(home) / RELATIVE_ROOT
         root.mkdir(parents=True, exist_ok=True)
         with (root / 'sync-worker.log').open('ab') as output:
-            subprocess.Popen([sys.executable, '-m', 'org.metadatacenter.test_history_sync', str(home)],
+            subprocess.Popen([sys.executable, '-m', 'org.metadatacenter.test_history_sync', str(home), *(['--reviews'] if reviews else [])],
                              cwd=Path(__file__).resolve().parents[2], env=dict(environment),
                              stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
     except OSError:
@@ -360,6 +384,10 @@ def enqueue_sync(home, environment):
 
 
 if __name__ == '__main__':
-    result = synchronize(Path(sys.argv[1]), wait=True)
+    try:
+        result = synchronize_all(Path(sys.argv[1])) if '--reviews' in sys.argv[2:] else synchronize(Path(sys.argv[1]), wait=True)
+    except ValueError as error:
+        # Missing credentials: synchronize records the same reason when it constructs its own client.
+        result = synchronize(Path(sys.argv[1]), wait=True)
     print(json.dumps(result))
     raise SystemExit(1 if result.get('error') else 0)

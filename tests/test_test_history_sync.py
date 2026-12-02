@@ -15,8 +15,8 @@ def test_board_worker_keeps_resolved_profile_for_credential_redaction(tmp_path):
     from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
     completed = threading.Event()
     seen = []
-    def enqueue(home, environment):
-        seen.append(environment.get('CEDAR_TEST_SECRET'))
+    def enqueue(home, environment, reviews=False):
+        seen.append((environment.get('CEDAR_TEST_SECRET'), reviews))
         completed.set()
     with use_context(InvocationContext(environment={'CEDAR_TEST_SECRET': 'profile-only-value'})):
         with patch.object(s, 'enqueue_sync', side_effect=enqueue), patch.object(s, 'synchronize') as inline:
@@ -26,7 +26,7 @@ def test_board_worker_keeps_resolved_profile_for_credential_redaction(tmp_path):
             finally:
                 stop.set()
             inline.assert_not_called()
-    assert seen == ['profile-only-value']
+    assert seen == [('profile-only-value', True)]
 
 
 class Archive:
@@ -267,3 +267,26 @@ def test_nexus_get_does_not_send_upload_content_type():
         assert opened.call_args.args[0].get_header('Content-type') is None
         nexus.request('/repository/cedar-test-history/test',b'data','PUT')
         assert opened.call_args.args[0].get_header('Content-type')=='application/gzip'
+
+
+def test_a_synchronization_lists_nexus_once_and_shares_the_listing_with_reviews(tmp_path):
+    from org.metadatacenter import review_history_sync as r
+    test_asset = 'v1/' + '0' * 32 + '/' + 'a' * 64 + '.json.gz'
+    review_asset = 'review-v1/' + '1' * 32 + '/' + 'b' * 64 + '.json.gz'
+    pages = []
+    client = object.__new__(s.Nexus)
+    client.listing = None
+    def paths():
+        pages.append(1)
+        yield test_asset
+        yield review_asset
+    client.paths = paths
+    assert client.assets() == client.assets() == [test_asset]
+    review = object.__new__(r.Nexus)
+    review.listing = client.listing
+    assert review.assets() == [review_asset]
+    assert len(pages) == 1
+
+
+def test_the_board_exchanges_every_fifteen_minutes():
+    assert s.BOARD_INTERVAL == 900
