@@ -5,7 +5,7 @@ repository, suite and browser/configuration. Retries do not replace their first 
 """
 from collections import Counter, defaultdict
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -63,6 +63,25 @@ def category(repo):
     if any(s in repo for s in ('editor', 'designer', 'workspace', 'openview', 'term-picker', 'typescript', 'frontend', 'monitoring', 'bridging', 'component-demo')):
         return 'Frontend'
     return 'Backend'
+
+
+def checkout(repo):
+    """The Git checkout a registered sub-repository lives in, so its tests keep one identity.
+
+    A reactor build names the sub-repository it builds, such as cedar-openview-src, while local
+    CI and failure bundles name the checkout. Both record the same tests.
+    """
+    global _CHECKOUTS
+    if _CHECKOUTS is None:
+        try:
+            from org.metadatacenter.config.ReposFactory import ReposFactory
+            _CHECKOUTS = {sub.name: top.name for top in ReposFactory.build_repos().get_list_top() for sub in top.sub_repos}
+        except Exception:
+            _CHECKOUTS = {}
+    return _CHECKOUTS.get(repo, repo)
+
+
+_CHECKOUTS = None
 
 
 def digest(value):
@@ -388,7 +407,7 @@ def load_runs(home, reports, ci_root=None):
                 tests += console_tests(_text(log).splitlines())
         runs.append(make_run('ci:'+digest(directory.name), r['repository'], r['startedAt'], tests,
                              source=r.get('revision'), outcome={'success':'passed','failure':'failed'}.get(r.get('conclusion'),'unknown'), origin='Local CI'))
-    retained_reports = {(r['repository'], value) for r in runs for value in r.get('reportDigests',[])}
+    retained_reports = {(checkout(r['repository']), value) for r in runs for value in r.get('reportDigests',[])}
     for p in _glob(home/'.cedar/build-reports/failures', '*/manifest.json'):
         r = read(p)
         if not isinstance(r, dict):
@@ -451,11 +470,40 @@ def summarize_test(key, history):
                       'recovered':sum(bool(h.get('recoveredInRun')) for h in history)+sum(h['status']=='passed' and bool(h.get('retryOf')) and any(o['run'].endswith(h['retryOf']) and o['status']=='failed' for o in history) for h in history)}
 
 
+COMPLETE_SHARE = 0.9
+COMPLETE_WINDOW = timedelta(days=7)
+
+
+def _when(value):
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def complete_runs(sizes):
+    """The passing executions of one suite that ran all of it, as far as the record can tell.
+
+    Many commands run a selection of a suite, so a later passing run that lacks a test does not by
+    itself mean the test is gone. A run counts as complete when it recorded at least 90% as many of
+    the suite's tests as the largest passing run of the suite in the week before it.
+    """
+    ordered = sorted((moment, count, run) for moment, count, run in sizes if moment)
+    complete = []
+    for moment, count, run in ordered:
+        largest = max(n for m, n, _ in ordered if moment - COMPLETE_WINDOW <= m <= moment)
+        if count >= COMPLETE_SHARE * largest:
+            complete.append((moment, run))
+    return complete
+
+
 def summarize(runs, warnings=(), *, prepared=None):
     """Optionally reuse observations while projecting the same immutable run objects."""
     observations = defaultdict(list)
     suites = {}
     run_counts = {}
+    sizes = defaultdict(list)
     for run in runs:
         if prepared is None:
             cases = list(run_observations(run))
@@ -464,26 +512,36 @@ def summarize(runs, warnings=(), *, prepared=None):
                 prepared[id(run)] = list(run_observations(run))
             cases = prepared[id(run)]
         run_counts[run['id']] = dict(Counter(t['status'] for t in cases))
-        run_category = 'End-to-end' if run['category']=='End-to-end' else category(run['repository'])
+        repository = checkout(run['repository'])
+        run_category = 'End-to-end' if run['category']=='End-to-end' else category(repository)
         for test in cases:
-            key = (run['repository'], test['suite'], test['name'])
+            key = (repository, test['suite'], test['name'])
             observations[key].append({**test, 'run':run['id'], 'at':run['at'], 'source':run.get('source'),
                                       'machine':run.get('machine'), 'retryOf':run.get('retryOf'), 'origin':run['origin'], 'category':run_category})
+        if run['outcome'] == 'passed':
+            for suite, count in Counter(t['suite'] for t in cases).items():
+                sizes[(repository, suite)].append((_when(run['at']), count, {'run': run['id'], 'at': run['at']}))
         for suite in {t['suite'] for t in cases} or {run.get('command') or run['origin']}:
-            key = (run['repository'], suite)
+            key = (repository, suite)
             if key not in suites:
                 counts = Counter(t['status'] for t in cases if t['suite']==suite)
                 suites[key] = {'repository':key[0], 'name':suite, 'category':run_category, 'at':run['at'],
                                'machine':run.get('machine'), 'run':run['id'], 'counts':dict(counts), 'outcome':run['outcome'], 'known':bool(counts)}
+    complete = {key: complete_runs(value) for key, value in sizes.items()}
     tests = []
     for key, history in observations.items():
-        tests.append(summarize_test(key, history))
-    tests.sort(key=lambda t:(t['latest']['status']!='failed',-t['failures'],t['name']))
+        test = summarize_test(key, history)
+        # A complete passing run after a test's latest record ran its suite without it: the test was
+        # renamed, removed or moved to another configuration, or is reported only when it fails.
+        last = _when(test['latest']['at'])
+        test['supersededBy'] = next((run for moment, run in complete.get(key[:2], []) if last and moment > last), None)
+        tests.append(test)
+    tests.sort(key=lambda t:(bool(t['supersededBy']),t['latest']['status']!='failed',-t['failures'],t['name']))
     categories=[]
     for cat in CATEGORIES:
         selected=[t for t in tests if t['category']==cat]
         latest=[s for s in suites.values() if s['category']==cat]
-        counts=Counter(t['latest']['status'] for t in selected)
+        counts=Counter(t['latest']['status'] for t in selected if not t['supersededBy'])
         categories.append({'name':cat,'known':len(selected),'counts':dict(counts),
                            'unavailable':sum(not s['known'] for s in latest),
                            'reused':sum(s['outcome']=='reused' for s in latest)})

@@ -238,3 +238,51 @@ def test_ember_browser_upgrade_keeps_test_identity(tmp_path):
         p.write_text(f'<testsuite><testcase classname="Chrome {version}" name="editor renders"/></testsuite>')
         names.append(m.structured([p])[0]['name'])
     assert names==['Chrome · editor renders']*2
+
+
+def test_a_sub_repository_and_its_checkout_share_one_test_history():
+    """A reactor build records cedar-openview-src; local CI and failure bundles record cedar-openview."""
+    case = lambda status: [{'name': '[firefox] › a.spec.mjs › check', 'suite': 'Browser tests', 'status': status}]
+    failed = m.make_run('bundle', 'cedar-openview', '2026-11-12', case('failed'), outcome='failed', origin='Historical failure bundle')
+    passed = m.make_run('reactor', 'cedar-openview-src', '2026-12-02', case('passed'), outcome='passed', origin='CLI execution')
+    tests = m.summarize([passed, failed])['tests']
+    assert [(t['repository'], t['latest']['status'], t['attempts']) for t in tests] == [('cedar-openview', 'passed', 2)]
+
+
+def _suite_run(identifier, when, names, outcome='passed', origin='CLI execution', status='passed'):
+    return m.make_run(identifier, 'cedar-openview', when,
+                      [{'name': n, 'suite': 'Browser tests', 'status': status} for n in names],
+                      outcome=outcome, origin=origin)
+
+
+def test_a_later_complete_passing_run_without_a_test_supersedes_it():
+    """A renamed configuration's old failures stop reading as current failures."""
+    names = [f'[firefox] › a.spec.mjs › check {n}' for n in range(10)]
+    old = _suite_run('bundle', '2026-11-12T19:00:00+00:00', ['[firefox-accessibility] › tests/a.spec.mjs › check 0'],
+                     outcome='failed', origin='Historical failure bundle', status='failed')
+    full = _suite_run('full', '2026-12-02T06:00:00+00:00', names)
+    tests = {t['name']: t for t in m.summarize([full, old])['tests']}
+    retired = tests['[firefox-accessibility] › tests/a.spec.mjs › check 0']
+    assert retired['supersededBy'] == {'run': 'full', 'at': '2026-12-02T06:00:00+00:00'}
+    assert all(tests[n]['supersededBy'] is None for n in names)
+
+
+def test_a_partial_or_failing_later_run_does_not_supersede_a_failure():
+    names = [f'[firefox] › a.spec.mjs › check {n}' for n in range(10)]
+    full = _suite_run('full', '2026-12-01T06:00:00+00:00', names + ['[firefox] › a.spec.mjs › fails'])
+    failure = _suite_run('failure', '2026-12-01T08:00:00+00:00', ['[firefox] › a.spec.mjs › fails'],
+                         outcome='failed', status='failed')
+    partial = _suite_run('partial', '2026-12-01T09:00:00+00:00', names[:2])
+    broken = _suite_run('broken', '2026-12-01T10:00:00+00:00', names, outcome='failed')
+    report = m.summarize([broken, partial, failure, full])
+    failing = next(t for t in report['tests'] if t['name'].endswith('fails'))
+    assert failing['supersededBy'] is None and failing['latest']['status'] == 'failed'
+    frontend = next(c for c in report['categories'] if c['name'] == 'Frontend')
+    assert frontend['counts']['failed'] == 1
+
+
+def test_a_superseded_failure_leaves_the_category_failure_count():
+    old = _suite_run('old', '2026-11-12T19:00:00+00:00', ['gone'], outcome='failed', status='failed')
+    full = _suite_run('full', '2026-12-02T06:00:00+00:00', ['kept'])
+    frontend = next(c for c in m.summarize([full, old])['categories'] if c['name'] == 'Frontend')
+    assert frontend['known'] == 2 and frontend['counts'] == {'passed': 1}

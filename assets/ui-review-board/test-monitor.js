@@ -40,11 +40,12 @@ async function openTests(refresh=false,quiet=false){if(quiet&&testPending)return
   const inspecting=$('#test-monitor details[open]')||$('#test-run-detail')?.textContent.trim();
   if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))await renderTests();}
 function testResultKind(test){
+ if(test.supersededBy)return 'retired';
  if(test.latest.status==='failed')return test.latest.origin==='Historical failure bundle'?'historical':'failed';
  return test.latest.status==='passed'?'passing':'other';
 }
 function testResultLabel(test){
- return {historical:'Historical failure',failed:'Failed — latest recorded',passing:'Passing — latest recorded'}[testResultKind(test)]||test.latest.status;
+ return {retired:'Not run since',historical:'Historical failure',failed:'Failed — latest recorded',passing:'Passing — latest recorded'}[testResultKind(test)]||test.latest.status;
 }
 function testAttentionSummary(tests){
  const counts={historical:0,failed:0,passing:0,other:0};
@@ -60,7 +61,7 @@ async function renderTests(revealSelection=false){
  const date=s=>s&&!Number.isNaN(new Date(s).getTime())?esc(new Date(s).toLocaleString()):'Date unavailable';
  const host=r=>`<span class="test-machine-label" title="${esc(r.machine?[r.machine.label,r.machine.id,r.machine.attribution||'Executed on this machine'].join(' · '):'Origin unavailable')}">${esc(r.machine?.label||'Unknown machine')}</span>`;
  const status=(s,label=s)=>`<span class="chip ${s==='failed'?'needs-fix':s==='passed'?'passed':''}">${esc(label)}</span>`;
- const latest=t=>`${status(t.latest.status,testResultLabel(t))}<br><span class="note">${date(t.latest.at)}</span>`;
+ const latest=t=>t.supersededBy?`${status('',Number.isNaN(new Date(t.latest.at).getTime())?'Not run since an unknown date':`Not run since ${new Date(t.latest.at).toLocaleString()}`)}`:`${status(t.latest.status,testResultLabel(t))}<br><span class="note">${date(t.latest.at)}</span>`;
  const runLink=id=>`<button class="test-link" data-test-run="${esc(id)}">View run evidence</button>`;
  let content='';
  if(testView==='suites'){
@@ -70,12 +71,12 @@ async function renderTests(revealSelection=false){
  }else if(testView==='history'){
  content=table(['Run','Outcome','Recorded counts','Recorded','Machine','Evidence'],d.runs.filter(match).map(r=>`<tr><td>${esc(r.repository)}<br><span class="note">${esc(r.origin)}${r.retryOf?' · linked retry':''}</span></td><td>${status(r.outcome)}</td><td>${Object.keys(r.counts).length?counts(r.counts):'Unavailable'}</td><td>${date(r.at)}</td><td>${host(r)}</td><td>${runLink(r.id)}</td></tr>`));
  }else{
- const rows=d.tests.filter(match).filter(t=>testView==='all'||t.latest.status==='failed'||t.failures>1);
+ const rows=d.tests.filter(match).filter(t=>testView==='all'||!t.supersededBy&&(t.latest.status==='failed'||t.failures>1));
  testPage=Math.min(testPage,Math.max(0,Math.ceil(rows.length/100)-1));
  const start=testPage*100,pageRows=rows.slice(start,start+100);
  const selected=pageRows.find(t=>t.id===testSelected)||pageRows[0];testSelected=selected?.id;
  const paging=rows.length>100?`<p class="test-controls"><button id="test-prev" ${testPage===0?'disabled':''}>Previous 100</button><span>${start+1}–${Math.min(start+100,rows.length)} of ${rows.length} tests</span><button id="test-next" ${start+100>=rows.length?'disabled':''}>Next 100</button></p>`:'';
- content=(testView==='attention'?`<p id="test-attention-summary">${testAttentionSummary(rows)}</p>`:'')+'<p class="note">Results describe recorded executions, not a verification of today’s code. Historical failures come from imported failure bundles; passing means the latest recorded result passed. Failure counts use the last 20 recorded first attempts. Source changes remain visible; mixed outcomes alone do not prove a flaky test. Historical failure-only evidence cannot establish an unbiased failure rate.</p>'+paging+table(['Test','Latest recorded result','Failed first attempts','Last 10 (oldest → newest)'],pageRows.map((t,n)=>`<tr class="${t.id===testSelected?'test-selected':''}"><td><button class="test-link" data-test-id="${t.id}">${start+n+1}. ${esc(t.name)}</button><br><span class="note">${esc(t.repository)} · ${esc(t.suite)}</span></td><td>${latest(t)}<br><span class="note">${host(t.latest)}</span></td><td>${t.failures}/${t.attempts}</td><td>${(t.recent||t.history.filter(h=>!h.retryOf).slice(0,10)).slice().reverse().map(h=>status(h.status)).join(' ')}</td></tr>`));
+ content=(testView==='attention'?`<p id="test-attention-summary">${testAttentionSummary(rows)}</p>`:'')+'<p class="note">Results describe recorded executions, not a verification of today’s code. Historical failures come from imported failure bundles; passing means the latest recorded result passed. Failure counts use the last 20 recorded first attempts. Source changes remain visible; mixed outcomes alone do not prove a flaky test. Historical failure-only evidence cannot establish an unbiased failure rate. A test shown as not run since a date was missing from a later passing run of its whole suite. It was renamed or removed, or it is reported only when it fails. Needs attention leaves it out.</p>'+paging+table(['Test','Latest recorded result','Failed first attempts','Last 10 (newest → oldest)'],pageRows.map((t,n)=>`<tr class="${t.id===testSelected?'test-selected':''}"><td><button class="test-link" data-test-id="${t.id}">${start+n+1}. ${esc(t.name)}</button><br><span class="note">${esc(t.repository)} · ${esc(t.suite)}</span></td><td>${latest(t)}<br><span class="note">${host(t.latest)}</span></td><td>${t.failures}/${t.attempts}</td><td>${(t.recent||t.history.filter(h=>!h.retryOf).slice(0,10)).map(h=>status(h.status)).join(' ')}</td></tr>`));
  if(!rows.length)content+='<p class="empty">No recorded tests match these filters.</p>';
  let history=[];
  if(selected){try{history=(await loadTestEvidence(d,selected)).history;}catch(e){if(request!==testRender||testData!==d||!testMode)return;if(e.status===409){await openTests(true);return;}$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}

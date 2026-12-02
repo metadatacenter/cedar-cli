@@ -71,15 +71,19 @@ class SnapshotExpired(ValueError):
 
 
 class MachineTests:
-    def __init__(self, tests, machine):
-        self.tests, self.machine = tests, machine
+    def __init__(self, tests, machine, index=b'{}'):
+        self.tests, self.machine, self.index, self.superseded = tests, machine, index, None
 
     def __getitem__(self, identifier):
         test = self.tests[identifier]
         history = [h for h in test['history'] if (h.get('machine') or {}).get('id') == self.machine]
         if not history:
             raise KeyError(identifier)
-        return monitor.summarize_test((test['repository'], test['suite'], test['name']), history)
+        if self.superseded is None:
+            # Supersession depends on the machine's other runs, which its projected index already weighed.
+            self.superseded = {t['id']: t.get('supersededBy') for t in json.loads(self.index).get('tests', [])}
+        return {**monitor.summarize_test((test['repository'], test['suite'], test['name']), history),
+                'supersededBy': self.superseded.get(identifier)}
 
 
 class HistoryView:
@@ -246,7 +250,7 @@ class HistoryView:
             if index is None:
                 index = json.dumps({**browser_index(monitor.summarize([])), 'machines': self.machines},
                                    separators=(',', ':')).encode()
-            snapshot = {'version': version, 'tests': MachineTests(self.tests, machine) if machine else self.tests,
+            snapshot = {'version': version, 'tests': MachineTests(self.tests, machine, index) if machine else self.tests,
                         'index': index}
             snapshots = OrderedDict(self.snapshots)
             snapshots[version] = snapshot
