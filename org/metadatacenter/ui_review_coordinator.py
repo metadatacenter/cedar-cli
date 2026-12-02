@@ -132,7 +132,7 @@ def answer_form(schema):
     """The schema the reviewer answers in, and the conversion of its answer to the stored shape."""
     properties = schema['properties']
     if set(properties) == {'cases'}:
-        return split_list(schema, 'cases', 'observations', 'verdicts', ('issue',))
+        return named_calibration_verdict(*split_list(schema, 'cases', 'observations', 'verdicts', ('issue',)))
     if set(properties) == {'decisions'}:
         return split_list(schema, 'decisions', 'assessments', 'verdicts', ('decision',))
     if set(properties) == {'assessments', 'findings'}:
@@ -163,6 +163,28 @@ def split_list(schema, name, reasoning, verdicts, verdict_keys):
                 rows.append(dict(verdict))
         return {name: rows}
     return wire, convert
+
+
+# Apart from its reason, a bare true is ambiguous. On 1 December two reviewers each ended a case's
+# reason with "This is correct" and then answered that case's issue flag true. The reviewer therefore
+# names the verdict, in the words an aspect's status already uses, and it is stored as the flag.
+CALIBRATION_VERDICTS = {'concern': True, 'acceptable': False}
+
+
+def named_calibration_verdict(wire, convert):
+    item = wire['properties']['verdicts']['items']
+    item['properties'] = {'id': item['properties']['id'],
+                          'verdict': {'type': 'string', 'enum': list(CALIBRATION_VERDICTS)}}
+    item['required'] = list(item['properties'])
+
+    def stored(answer):
+        if isinstance(answer, dict) and isinstance(answer.get('verdicts'), list):
+            answer = {**answer, 'verdicts': [
+                {'id': row.get('id'), 'issue': CALIBRATION_VERDICTS[row['verdict']]}
+                if isinstance(row, dict) and row.get('verdict') in CALIBRATION_VERDICTS and set(row) == {'id', 'verdict'}
+                else row for row in answer['verdicts']]}
+        return convert(answer)
+    return wire, stored
 
 
 def split_aspects(schema):

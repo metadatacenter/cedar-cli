@@ -724,7 +724,7 @@ class ClaudeRunnerTest(unittest.TestCase):
         stored = self.response
         # The reviewer answers with its reasoning and its verdicts apart; the coordinator stores one list.
         self.response = {'observations': [{'id': 'one', 'reason': 'Visible control.'}],
-                         'verdicts': [{'id': 'one', 'issue': False}]}
+                         'verdicts': [{'id': 'one', 'verdict': 'acceptable'}]}
         result, receipt = self.runner(launches).run(self.root / 'runner', 'Review the image.', images,
                                                     c.CALIBRATION_SCHEMA)
         self.assertEqual(result, stored)
@@ -884,7 +884,7 @@ class AnswerFormTest(unittest.TestCase):
         self.assertEqual(wire['properties']['verdicts']['maxItems'], 2)
         self.assertEqual(wire['properties']['verdicts']['items']['properties']['id']['enum'], ['a1', 'b2'])
         answer = {'observations': [{'id': 'a1', 'reason': 'Clipped label.'}, {'id': 'b2', 'reason': 'Aligned.'}],
-                  'verdicts': [{'id': 'b2', 'issue': False}, {'id': 'a1', 'issue': True}]}
+                  'verdicts': [{'id': 'b2', 'verdict': 'acceptable'}, {'id': 'a1', 'verdict': 'concern'}]}
         c.validate_shape(answer, wire)
         converted = stored(answer)
         self.assertEqual(converted, {'cases': [{'id': 'a1', 'reason': 'Clipped label.', 'issue': True},
@@ -895,11 +895,25 @@ class AnswerFormTest(unittest.TestCase):
         calibration = [{'id': 'a1'}, {'id': 'b2'}]
         _, stored = c.answer_form(c.calibration_schema(calibration))
         observations = [{'id': 'a1', 'reason': 'One.'}, {'id': 'b2', 'reason': 'Two.'}]
-        for verdicts in ([{'id': 'a1', 'issue': True}],
-                         [{'id': 'a1', 'issue': True}, {'id': 'a1', 'issue': False}, {'id': 'b2', 'issue': False}],
-                         [{'id': 'a1', 'issue': True}, {'id': 'zz', 'issue': False}]):
+        for verdicts in ([{'id': 'a1', 'verdict': 'concern'}],
+                         [{'id': 'a1', 'verdict': 'concern'}, {'id': 'a1', 'verdict': 'acceptable'},
+                          {'id': 'b2', 'verdict': 'acceptable'}],
+                         [{'id': 'a1', 'verdict': 'concern'}, {'id': 'zz', 'verdict': 'acceptable'}]):
             with self.subTest(verdicts=verdicts), self.assertRaises(ValueError):
                 c.validate_calibration(stored({'observations': observations, 'verdicts': verdicts}), calibration)
+
+    def test_calibration_verdict_is_named_and_stored_as_the_issue_flag(self):
+        wire, stored = c.answer_form(c.calibration_schema([{'id': 'a1'}]))
+        verdict = wire['properties']['verdicts']['items']['properties']
+        self.assertEqual(list(verdict), ['id', 'verdict'])
+        self.assertEqual(verdict['verdict']['enum'], ['concern', 'acceptable'])
+        for word, flag in (('concern', True), ('acceptable', False)):
+            converted = stored({'observations': [{'id': 'a1', 'reason': 'Seen.'}],
+                                'verdicts': [{'id': 'a1', 'verdict': word}]})
+            self.assertEqual(converted, {'cases': [{'id': 'a1', 'reason': 'Seen.', 'issue': flag}]})
+        with self.assertRaises(ValueError):
+            c.validate_calibration(stored({'observations': [{'id': 'a1', 'reason': 'Seen.'}],
+                                           'verdicts': [{'id': 'a1', 'verdict': 'fine'}]}), [{'id': 'a1'}])
 
     def test_verification_answer_is_stored_as_decisions(self):
         _, stored = c.answer_form(c.VERIFICATION_SCHEMA)
