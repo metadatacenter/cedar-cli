@@ -9,15 +9,8 @@ from org.metadatacenter.util.Util import Util
 
 # The cedar-project profile that adds cedar-libraries to its reactor.
 LIBRARIES_PROFILE = 'libraries'
-# The artifact library's checks of the shared corpus in cedar-test-artifacts, run as its CI runs them.
-# The first holds the corpus's committed fixtures to what the library's writers produce, the second
-# writes every corpus artifact as JSON both directly and through YAML, and the third holds the record
-# of the YAML keys the reader reads, which the TypeScript library compares its own with.
-CORPUS_VERIFIERS = (
-    'org.metadatacenter.artifacts.model.CorpusFixtureVerifier',
-    'org.metadatacenter.artifacts.model.CorpusYamlTripVerifier',
-    'org.metadatacenter.artifacts.model.reader.CorpusYamlKeyVerifier',
-)
+# The shared corpus the artifact library's build verifies itself against, beside the library.
+CORPUS_DIRECTORY = 'cedar-test-artifacts'
 
 
 class BuildPlanner(Planner):
@@ -69,24 +62,21 @@ class BuildPlanner(Planner):
         activate(plan.tasks[-1])
 
     @staticmethod
-    def corpus_verifiers(plan: Plan):
-        """Run the artifact library's corpus verifiers against $CEDAR_HOME/cedar-test-artifacts.
+    def require_corpus(plan: Plan):
+        """Fail the build at once unless $CEDAR_HOME/cedar-test-artifacts is present.
 
-        They are programs rather than tests, so the library's Maven build never runs them, and a
-        writer change that leaves the shared corpus stale would otherwise pass the local build and
-        fail the library's CI after the push. A missing corpus fails the task rather than skipping
-        it, so a green build always means the verifiers ran.
+        The artifact library's corpus-verifiers profile runs its three corpus verifiers in the
+        Maven verify phase, so the libraries reactor runs them. Maven activates that profile only
+        when the corpus is checked out beside the library, and would otherwise skip the verifiers
+        without failing. This check runs first, so a green build always means they ran.
         """
         from org.metadatacenter.model.PlanTask import PlanTask
         library = next(repo for repo in GlobalContext.repos.get_list_top() if repo.name == 'cedar-artifact-library')
-        corpus = shlex.quote(str(Path(Util.cedar_home) / 'cedar-test-artifacts'))
-        task = PlanTask("Verify the shared corpus", TaskType.SHELL, library)
+        corpus = shlex.quote(str(Path(Util.cedar_home) / CORPUS_DIRECTORY))
+        task = PlanTask("Check the shared corpus", TaskType.SHELL, library)
         task.command_list = [
-            f'test -d {corpus} || {{ echo "The shared corpus {corpus} is missing; '
+            f'test -d {corpus}/artifacts || {{ echo "The shared corpus {corpus} is missing; '
             f'clone metadatacenter/cedar-test-artifacts there." >&2; exit 1; }}',
-            *(f'./mvnw --batch-mode --no-transfer-progress test-compile exec:java '
-              f'-Dexec.classpathScope=test -Dexec.mainClass={verifier} -Dexec.args={corpus}'
-              for verifier in CORPUS_VERIFIERS),
         ]
         plan.add_task_as_task_no_expand(task)
 

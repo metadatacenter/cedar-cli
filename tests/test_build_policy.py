@@ -107,42 +107,43 @@ class BuildPolicyTest(unittest.TestCase):
                             for command in maven_commands))
 
     @patch.object(build.plan_executor, "execute")
-    def test_full_java_builds_run_the_corpus_verifiers_after_the_libraries(self, execute):
+    def test_full_java_builds_require_the_corpus_before_building(self, execute):
         for command in ("java", "all"):
             result = self.runner.invoke(build.app, [command, "--dry-run"])
             self.assertEqual(0, result.exit_code, result.output)
             plan = execute.call_args.args[0]
             names = [task.name for task in plan.tasks]
-            self.assertEqual(names.index("Build libraries and project") + 1, names.index("Verify the shared corpus"))
-            self.assertEqual(names.index("Build clients") - 1, names.index("Verify the shared corpus"))
-            verification = plan.tasks[names.index("Verify the shared corpus")]
-            self.assertEqual("cedar-artifact-library", verification.repo.name)
+            # The check precedes every build, since the libraries reactor runs the verifiers.
+            self.assertEqual(0, names.index("Check the shared corpus"))
+            check = plan.tasks[0]
+            self.assertEqual("cedar-artifact-library", check.repo.name)
             corpus = str(Path(Util.cedar_home) / "cedar-test-artifacts")
-            # A missing corpus fails the task rather than skipping the verifiers.
-            self.assertTrue(verification.command_list[0].startswith(f"test -d {corpus} ||"))
-            self.assertIn("exit 1", verification.command_list[0])
-            self.assertEqual(
-                ["CorpusFixtureVerifier", "CorpusYamlTripVerifier", "CorpusYamlKeyVerifier"],
-                [re.search(r"-Dexec\.mainClass=\S+\.(\w+) ", c)[1] for c in verification.command_list[1:]])
-            self.assertTrue(all(c.endswith(f"-Dexec.args={corpus}") and "-Dexec.classpathScope=test" in c
-                                for c in verification.command_list[1:]))
+            self.assertEqual(1, len(check.command_list))
+            self.assertTrue(check.command_list[0].startswith(f"test -d {corpus}/artifacts ||"))
+            self.assertIn("exit 1", check.command_list[0])
+            # The artifact library's Maven build runs the verifiers, so no plan task runs them again.
+            self.assertFalse([c for c in self.commands(plan) if "Corpus" in c and "Verifier" in c])
 
             result = self.runner.invoke(build.app, [command, "--skip-tests", "--dry-run"])
             self.assertEqual(0, result.exit_code, result.output)
-            self.assertNotIn("Verify the shared corpus", [task.name for task in execute.call_args.args[0].tasks])
+            self.assertNotIn("Check the shared corpus", [task.name for task in execute.call_args.args[0].tasks])
 
     def test_the_corpus_check_fails_when_the_corpus_is_absent(self):
         import subprocess
         from org.metadatacenter.planner.BuildPlanner import BuildPlanner
         with tempfile.TemporaryDirectory() as home, patch.object(Util, "cedar_home", home):
             plan = Plan("Build java")
-            BuildPlanner.corpus_verifiers(plan)
+            BuildPlanner.require_corpus(plan)
             guard = plan.tasks[0].command_list[0]
             missing = subprocess.run(["/bin/sh", "-c", guard], capture_output=True, text=True)
             (Path(home) / "cedar-test-artifacts").mkdir()
+            empty = subprocess.run(["/bin/sh", "-c", guard], capture_output=True, text=True)
+            (Path(home) / "cedar-test-artifacts" / "artifacts").mkdir()
             present = subprocess.run(["/bin/sh", "-c", guard], capture_output=True, text=True)
         self.assertEqual(1, missing.returncode)
         self.assertIn("cedar-test-artifacts is missing", missing.stderr)
+        # Maven activates the verifiers only when the corpus holds its artifacts directory.
+        self.assertEqual(1, empty.returncode)
         self.assertEqual(0, present.returncode, present.stderr)
 
     @patch.object(build.plan_executor, "execute")
