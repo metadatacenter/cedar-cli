@@ -1,7 +1,7 @@
 // Test evidence is read-only. Decisions and inspection notes remain in the design area.
 let testMode=false,testData=null,testView='attention',testCategory='all',testSearch='',testSelected=null,testPage=0,testMachine='',testLoad=0,testPending=0,testRender=0;
 const testEvidence=new Map();
-const testTitles={attention:'Needs attention',suites:'Latest suite runs',all:'All tests',history:'Run history'};
+const testTitles={attention:'Recent failures',suites:'Latest suite runs',all:'All tests',history:'Run history'};
 function unpackTests(payload){
  if(payload.encoding!=='cedar-test-inventory-v1')return payload;
  const {inventory:data,values,schemas}=payload,fields=['source','machine','message','diagnostic','name','suite','command','run','at','origin','repository','category','status'];
@@ -57,7 +57,15 @@ function testResultLabel(test){
 function testAttentionSummary(tests){
  const counts={historical:0,failed:0,passing:0,other:0};
  for(const test of tests)counts[testResultKind(test)]++;
- return `${counts.historical} historical failures · ${counts.failed} other latest recorded failures · ${counts.passing} passing with repeated failures${counts.other?` · ${counts.other} other results with repeated failures`:''}`;
+ const failing=counts.historical+counts.failed, tests_=n=>n===1?'1 test':`${n} tests`;
+ return `${tests_(failing)} failing in the latest run · ${tests_(counts.passing)} passing now, after failing at least twice in the last 20 runs${counts.other?` · ${tests_(counts.other)} with another latest result, after failing at least twice`:''}`;
+}
+function testNote(){
+ return '<p class="note">Each row is one test, read from its recorded runs. Nothing here reruns today’s code. '
+  +(testView==='attention'?'A test is listed when its latest run failed, or when it failed at least twice in its last 20 runs. ':'')
+  +'Last 20 shows those runs newest first, counting first attempts and not retries. A “Historical failure” is known only from a kept failed-build workspace, which records failures but never passes. '
+  +'“Not run since” marks a test that a later complete run of its suite no longer contains, because it was renamed or removed, or because it is reported only when it fails.'
+  +(testView==='attention'?' Recent failures leaves those tests out.':'')+'</p>';
 }
 async function renderTests(revealSelection=false){
  const request=++testRender;
@@ -83,7 +91,7 @@ async function renderTests(revealSelection=false){
  const start=testPage*100,pageRows=rows.slice(start,start+100);
  const selected=pageRows.find(t=>t.id===testSelected)||pageRows[0];testSelected=selected?.id;
  const paging=rows.length>100?`<p class="test-controls"><button id="test-prev" ${testPage===0?'disabled':''}>Previous 100</button><span>${start+1}–${Math.min(start+100,rows.length)} of ${rows.length} tests</span><button id="test-next" ${start+100>=rows.length?'disabled':''}>Next 100</button></p>`:'';
- content=(testView==='attention'?`<p id="test-attention-summary">${testAttentionSummary(rows)}</p>`:'')+'<p class="note">Results describe recorded executions, not a verification of today’s code. Historical failures come from imported failure bundles; passing means the latest recorded result passed. Failure counts use the last 20 recorded first attempts. Source changes remain visible; mixed outcomes alone do not prove a flaky test. Historical failure-only evidence cannot establish an unbiased failure rate. A test shown as not run since a date was missing from a later passing run of its whole suite. It was renamed or removed, or it is reported only when it fails. Needs attention leaves it out.</p>'+paging+table(['Test','Latest recorded result','Failed first attempts','Last 10 (newest → oldest)'],pageRows.map((t,n)=>`<tr class="${t.id===testSelected?'test-selected':''}"><td><button class="test-link" data-test-id="${t.id}">${start+n+1}. ${esc(t.name)}</button><br><span class="note">${esc(t.repository)} · ${esc(t.suite)}</span></td><td>${latest(t)}<br><span class="note">${host(t.latest)}</span></td><td>${t.failures}/${t.attempts}</td><td>${(t.recent||t.history.filter(h=>!h.retryOf).slice(0,10)).map(h=>status(h.status)).join(' ')}</td></tr>`));
+ content=(testView==='attention'?`<p id="test-attention-summary">${testAttentionSummary(rows)}</p>`:'')+testNote()+paging+table(['Test','Latest recorded result','Failed first attempts','Last 20 (newest → oldest)'],pageRows.map((t,n)=>`<tr class="${t.id===testSelected?'test-selected':''}"><td><button class="test-link" data-test-id="${t.id}">${start+n+1}. ${esc(t.name)}</button><br><span class="note">${esc(t.repository)} · ${esc(t.suite)}</span></td><td>${latest(t)}<br><span class="note">${host(t.latest)}</span></td><td>${t.failures}/${t.attempts}</td><td>${(t.recent||t.history.filter(h=>!h.retryOf).slice(0,20)).map(h=>status(h.status)).join(' ')}</td></tr>`));
  if(!rows.length)content+='<p class="empty">No recorded tests match these filters.</p>';
  let history=[];
  if(selected){try{history=(await loadTestEvidence(d,selected)).history;}catch(e){if(request!==testRender||testData!==d||!testMode)return;if(e.status===409){await openTests(true);return;}$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}

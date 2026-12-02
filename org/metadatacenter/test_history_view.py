@@ -58,7 +58,8 @@ def browser_index(report):
         for observation in test['history']:
             if not observation.get('retryOf'):
                 recent.append({'status': observation['status']})
-                if len(recent) == 10:
+                # Twenty, the same first attempts the failure count reads.
+                if len(recent) == 20:
                     break
         tests.append({**{k: v for k, v in test.items() if k not in ('history', 'latest')},
                       'latest': {k: test['latest'].get(k) for k in ('status', 'machine', 'at', 'origin')},

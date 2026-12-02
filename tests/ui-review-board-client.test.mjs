@@ -41,7 +41,7 @@ test('attention labels distinguish historical evidence and latest passes without
   assert.equal(context.testResultLabel(passing),'Passing — latest recorded');
   assert.equal(context.testResultLabel(skipped),'skipped');
   assert.equal(context.testAttentionSummary([historical,failed,passing,skipped]),
-    '1 historical failures · 1 other latest recorded failures · 1 passing with repeated failures · 1 other results with repeated failures');
+    '2 tests failing in the latest run · 1 test passing now, after failing at least twice in the last 20 runs · 1 test with another latest result, after failing at least twice');
 });
 
 test('selecting a test reveals and focuses its details, while ordinary renders retain scroll',async()=>{
