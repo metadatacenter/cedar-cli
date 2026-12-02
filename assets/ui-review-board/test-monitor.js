@@ -42,7 +42,7 @@ async function openTests(refresh=false,quiet=false){if(quiet&&testPending)return
 // Refresh records first exchanges history with Nexus, then rereads it. The minute's quiet refresh
 // waits while the exchange holds testPending, so it cannot redraw the page underneath it.
 async function syncTests(){
- testPending++;$('#test-monitor').textContent='Exchanging test history with Nexus…';
+ testPending++;$('#test-monitor').textContent='Synchronizing test history with Nexus…';
  try{await fetch('/api/test-sync',{method:'POST'});}catch(e){}finally{testPending--;}
  await openTests(true);
 }
