@@ -539,11 +539,11 @@ def _test_tag_preflight():
 def _ci_env_preflight():
     """Report CI environment drift without refusing the train.
 
-    A copy missing an entry breaks only the repositories whose suites build that part of the
-    configuration, so drift is not evidence that this train would fail, and refusing on it would
-    have stopped legitimate trains. It is still worth saying here, because the next repository
-    whose suite asks goes red at a moment nobody chose, and the operator is already looking at
-    exactly this report.
+    A copy missing an entry breaks only the CI steps that read it, such as the OpenSearch suites,
+    so drift is not evidence that this train would fail, and refusing on it would have stopped
+    legitimate trains. It is still worth saying here, because the next repository whose step reads
+    the entry goes red at a moment nobody chose, and the operator is already looking at exactly
+    this report.
     """
     try:
         code, output = _ci_env_component.ci_env_report()

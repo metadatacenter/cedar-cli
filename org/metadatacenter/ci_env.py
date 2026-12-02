@@ -1,9 +1,11 @@
 """The CI environment block each Java repository copies, and whether the copies still agree.
 
-A CEDAR server declares in code what its configuration needs, and a variable it needs but does not
-get stops a suite at the first CedarConfig.getInstance. Every Java repository's ci.yml therefore
-carries a copy of one block, `cedar-development/ops/ci-env-block.yml`, and `ops/check_ci_env.py`
-compares each copy against it and against what the code asks for.
+Every Java repository's ci.yml carries a copy of one block of CEDAR_ entries,
+`cedar-development/ops/ci-env-block.yml`, and `ops/check_ci_env.py` compares each copy against it.
+The block holds only what a CI step reads from the process environment. Tests configure CEDAR from
+cedar-test-support-library's baseline, which ignores the process environment, so the block no
+longer restates every variable the servers declare. The script still asks the code which variables
+the servers declare, and reports an entry that names none of them.
 
 That script had no command in front of it and ran in no gate. It was written to prevent exactly the
 failure it then failed to prevent: on 2026-09-11 seventeen copies were missing the artifact service
