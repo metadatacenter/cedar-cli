@@ -13,6 +13,7 @@ the tarball inventories, the registry digests, and the byte proof between the tr
 the public package.
 """
 from __future__ import annotations
+from org.metadatacenter.release_support.layout import development_tool
 from pathlib import Path
 import json
 import re
@@ -26,10 +27,9 @@ RELEASE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
 def _configuration(workspace: Path) -> tuple[dict, dict]:
-    ops = workspace / "cedar-development" / "ops"
     try:
-        frontend = json.loads((ops / "frontend-train.json").read_text(encoding="utf-8"))
-        build = json.loads((ops / "build-train.json").read_text(encoding="utf-8"))
+        frontend = json.loads(development_tool(workspace, "build", "frontend-train.json").read_text(encoding="utf-8"))
+        build = json.loads(development_tool(workspace, "build", "build-train.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ReleaseError(f"cannot read the train configuration: {error}") from error
     return frontend, build

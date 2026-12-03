@@ -31,10 +31,20 @@ class SearchHarnessTest(unittest.TestCase):
     def test_invalid_or_ambiguous_modes_spawn_nothing(self, run):
         for kwargs in ({"live": True, "check": True}, {"live": True, "validate": True},
                        {"live": True, "plan": True}, {"check": True, "validate": True}, {"tier": "invalid"},
+                       {"maintenance": True, "check": True}, {"maintenance": True, "tier": "journey"},
                        *({"workers": value} for value in (0, 5, 1.5, True, "2"))):
             with self.assertRaises(ValueError):
                 search_harness.run_search(**kwargs)
         run.assert_not_called()
+
+    @patch.object(search_harness.subprocess, "run", return_value=Mock(returncode=0))
+    @patch.object(search_harness, "invocation_environment", return_value={})
+    def test_maintenance_requires_an_explicit_flag(self, environment, run):
+        with patch.object(search_harness.Util, "cedar_home", "/tmp/cedar"):
+            search_harness.run_search(live=True)
+            self.assertNotIn("--maintenance", run.call_args.args[0])
+            search_harness.run_search(live=True, maintenance=True)
+            self.assertIn("--maintenance", run.call_args.args[0])
 
     @patch.object(search_harness.subprocess, "run", return_value=Mock(returncode=7))
     @patch.object(search_harness, "invocation_environment", return_value={"CEDAR_CLI_CALLER_DIR": "/tmp/caller"})

@@ -30,7 +30,7 @@ from org.metadatacenter.worker.StopMicroserviceWorker import StopMicroserviceWor
 
 NATIVE_CONTROLLER = (
     Path(__file__).resolve().parents[2]
-    / "cedar-development" / "ops" / "cedar-services.sh"
+    / "cedar-development" / "ops" / "runtime" / "cedar-services.sh"
 )
 FRONTEND_READY = NATIVE_CONTROLLER.with_name("frontend_ready.py")
 

@@ -14,6 +14,7 @@ from org.metadatacenter import smoke_gate
 from org.metadatacenter.smoke_gate import (
     SCHEMA_VERSION,
     SmokeGateError,
+    clear_query_cache,
     develop_heads,
     evaluate,
     findings_for,
@@ -58,6 +59,9 @@ REST_CHECKS = ["runner\x1fpreflight\x1fclean", "folders\x1ffolders\x1fcreated",
 SKIP_REASON = "the local terminology store does not serve DOID"
 ALLOWED_SKIPS = {"version": 1, "skips": [
     {"suite": "freeze", "section": "freeze", "name": "pin", "reason": SKIP_REASON}]}
+
+# OpenSearch's answer to a query-cache clear of one primary whose replica is unassigned.
+CLEARED = '{"_shards":{"total":2,"successful":1,"failed":0}}'
 
 HEALTHY_TSV = (
     "service\tpid\tport\tlistener\thealth\tbinary\tlog_errors\n"
@@ -108,8 +112,10 @@ def fake_home(directory, repositories=HEADS):
     (ops / "e2e" / "rest" / "allowed-skips.json").write_text(json.dumps(ALLOWED_SKIPS), encoding="utf-8")
     (ops / "e2e" / "browser-steps.json").write_text(json.dumps(BROWSER_STEPS), encoding="utf-8")
     (ops / "e2e" / "journey-scenarios.json").write_text(json.dumps(JOURNEY_SCENARIOS), encoding="utf-8")
-    (ops / "cedar-services.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-    (ops / "build-train.json").write_text(json.dumps({
+    (ops / "runtime/cedar-services.sh").parent.mkdir(parents=True, exist_ok=True)
+    (ops / "runtime/cedar-services.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (ops / "build/build-train.json").parent.mkdir(parents=True, exist_ok=True)
+    (ops / "build/build-train.json").write_text(json.dumps({
         "organization": "metadatacenter",
         "sourceBranch": "develop",
         "repositories": list(repositories),
@@ -148,7 +154,7 @@ def write_frontend_build(home, sources, dirty=(), packages=(), applications=()):
     (store / "builds" / f"{build}.json").write_text(json.dumps({"schemaVersion": 1, "packages": selected, "repositories": {
         repository: {"source": {"revision": head, "dirty": repository in dirty, "sourceSha256": "0" * 64}}
         for repository, head in dict(sources).items()}}), encoding="utf-8")
-    inventory = Path(home) / "cedar-development" / "ops" / "frontend-train.json"
+    inventory = Path(home) / "cedar-development" / "ops" / "build" / "frontend-train.json"
     inventory.parent.mkdir(parents=True, exist_ok=True)
     inventory.write_text(json.dumps({"frontends": [{"repository": name} for name in applications]}),
                          encoding="utf-8")
@@ -339,8 +345,8 @@ def search_runner(payload=None, exit_code=0):
 
 
 def runner_for(home, *, tsv=HEALTHY_TSV, heads=HEADS, dirty=(), rest=None, browser=None,
-               split=None, search=None):
-    controller = str(home / "cedar-development" / "ops" / "cedar-services.sh")
+               split=None, search=None, cleared=None):
+    controller = str(home / "cedar-development" / "ops" / "runtime" / "cedar-services.sh")
 
     def status(_args, kwargs):
         repository = Path(kwargs["cwd"]).name
@@ -354,6 +360,7 @@ def runner_for(home, *, tsv=HEALTHY_TSV, heads=HEADS, dirty=(), rest=None, brows
         (("npm", "run", "smoke:workspace:modern:full"), split or split_runner()),
         (("npm", "run", "smoke"), browser or browser_runner()),
         (("npm", "run", "smoke:search"), search or search_runner()),
+        (("curl",), cleared or FakeResult(stdout=CLEARED)),
     ])
 
 
@@ -394,6 +401,36 @@ class SourcesDigestTest(unittest.TestCase):
         self.assertEqual(forward, reversed_)
         self.assertNotEqual(forward, moved)
         self.assertEqual(16, len(forward))
+
+
+class ClearQueryCacheTest(unittest.TestCase):
+    URL = "http://localhost:9200/_cache/clear?query=true"
+
+    def test_a_clear_every_shard_answered_reports_nothing(self):
+        runner = FakeRunner([(("curl",), FakeResult(stdout=CLEARED))])
+        self.assertIsNone(clear_query_cache({}, runner))
+        self.assertEqual([["curl", "-sS", "--max-time", "30", "-X", "POST", self.URL]], runner.commands("curl"))
+
+    def test_the_docker_profile_names_the_host(self):
+        runner = FakeRunner([(("curl",), FakeResult(stdout=CLEARED))])
+        self.assertIsNone(clear_query_cache({"CEDAR_OPENSEARCH_HOST": "192.168.17.204"}, runner))
+        self.assertEqual("http://192.168.17.204:9200/_cache/clear?query=true", runner.commands("curl")[0][-1])
+
+    def test_each_way_a_clear_can_fail_is_reported(self):
+        answers = {
+            "curl exited 7: curl: (7) Failed to connect":
+                FakeResult(returncode=7, stderr="curl: (7) Failed to connect"),
+            "answered '{\"error\":\"x\",\"status\":500}'": FakeResult(stdout='{"error":"x","status":500}'),
+            "answered ''": FakeResult(stdout=""),
+            "not cleared on 1 of 2 shards":
+                FakeResult(stdout='{"_shards":{"total":2,"successful":1,"failed":1}}'),
+            "not cleared on 0 of 2 shards":
+                FakeResult(stdout='{"_shards":{"total":2,"successful":0,"failed":0}}'),
+        }
+        for expected, answer in answers.items():
+            with self.subTest(expected=expected):
+                problem = clear_query_cache({}, FakeRunner([(("curl",), answer)]))
+                self.assertIn(expected, problem)
 
 
 class RunSmokeTest(unittest.TestCase):
@@ -454,6 +491,17 @@ class RunSmokeTest(unittest.TestCase):
                 self.assertFalse(report["tiers"]["rest"]["evidenceValid"])
                 self.assertTrue(evaluate(report, HEADS))
                 self.assertEqual(4, len(runner.commands("npm", "run")))
+
+    def test_the_query_cache_is_cleared_before_any_tier_and_a_failed_clear_stops_nothing(self):
+        for cleared, verdict in [(None, "PASS"), (FakeResult(returncode=7, stderr="refused"), "PASS")]:
+            with self.subTest(cleared=cleared), tempfile.TemporaryDirectory() as directory:
+                home = fake_home(directory)
+                runner = runner_for(home, cleared=cleared)
+                self.assertEqual(0, run_smoke(home, runner=runner, clock=clock(), environment={"PATH": "/usr/bin"}))
+                order = [args[0] for args, _ in runner.calls if args[0] in ("curl", "npm")]
+                self.assertEqual("curl", order[0], "the cache is cleared before the first tier starts")
+                self.assertEqual(1, order.count("curl"))
+                self.assertEqual(verdict, read_report(home, HEADS)["verdict"])
 
     def test_native_smoke_accepts_identified_dirty_mcp_bytes_but_release_evidence_refuses_them(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1598,7 +1646,7 @@ class ChangesDuringRunTest(unittest.TestCase):
         restarted = HEALTHY_TSV.replace("resource\t101", "resource\t999")
 
         def change(home, runner):
-            controller = str(home / "cedar-development" / "ops" / "cedar-services.sh")
+            controller = str(home / "cedar-development" / "ops" / "runtime" / "cedar-services.sh")
             runner.answers.insert(0, ((controller, "status-tsv"), self._after_tiers(
                 runner, FakeResult(stdout=HEALTHY_TSV), FakeResult(stdout=restarted))))
         with tempfile.TemporaryDirectory() as directory:
@@ -1846,7 +1894,7 @@ class ServedBundleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             self._workspace(home)
-            (home / "cedar-development" / "ops" / "frontend-train.json").unlink()
+            (home / "cedar-development" / "ops" / "build" / "frontend-train.json").unlink()
             self.assertIn("frontend inventory cannot be read", self._findings(home)[0][0])
 
 
@@ -2011,7 +2059,7 @@ class TrainRunTest(unittest.TestCase):
             self.assertEqual(["cedar-infra-keycloak", "cedar-server-resource", "cedar-frontend-workspace"],
                              [image["image"] for image in report["subject"]["images"]])
             self.assertEqual([], train_findings_for(report, home, state))
-            self.assertEqual([], runner.commands(str(home / "cedar-development" / "ops" / "cedar-services.sh")))
+            self.assertEqual([], runner.commands(str(home / "cedar-development" / "ops" / "runtime" / "cedar-services.sh")))
             browser = next(kwargs for args, kwargs in runner.calls if args == ["npm", "run", "smoke"])
             self.assertEqual("2.0.40-dev.20261122.gabc.t1200", browser["env"]["CEDAR_EXPECT_CEE_VERSION"])
 

@@ -148,3 +148,12 @@ jobs:
           make -C "$RUNNER_TEMP/git-2.34.1" $flags CFLAGS="$cflags" hook-list.h
           make -C "$RUNNER_TEMP/git-2.34.1" $flags CFLAGS="$cflags" -j2 git
           PATH="$RUNNER_TEMP/git-2.34.1:$PATH" python -m pytest tests/test_git_checkout.py tests/test_git_failures.py -v
+
+      - name: Retain individual test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-records-test-${{ matrix.os }}-${{ matrix.python }}
+          path: '**/test-reports/**'
+          if-no-files-found: ignore
+          retention-days: 90

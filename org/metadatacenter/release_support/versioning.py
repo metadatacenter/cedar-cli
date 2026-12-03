@@ -1,5 +1,6 @@
 """CEDAR release versioning."""
 from __future__ import annotations
+from org.metadatacenter.release_support.layout import development_tool
 from pathlib import Path, PurePosixPath
 import datetime as dt
 import json
@@ -289,7 +290,7 @@ class ReleaseVersionPreparer:
 
     @classmethod
     def _refresh_train_audit_baselines(cls, workspace: Path) -> bool:
-        config_path = workspace / "cedar-development" / "ops" / "frontend-train.json"
+        config_path = development_tool(workspace, "build", "frontend-train.json")
         if not config_path.is_file():
             return False
         try:
@@ -396,7 +397,8 @@ class ReleaseVersionPreparer:
                     variant_repositories.append(repository)
             if self._refresh_train_audit_baselines(workspace):
                 stamped_by_repository.setdefault("cedar-development", set()).add(
-                    "ops/frontend-train.json")
+                    development_tool(workspace, "build", "frontend-train.json").relative_to(
+                        workspace / "cedar-development").as_posix())
             for repository in variant_repositories:
                 root = workspace / repository
                 stamped = stamped_by_repository[repository]

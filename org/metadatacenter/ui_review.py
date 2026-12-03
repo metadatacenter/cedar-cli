@@ -101,6 +101,27 @@ def run_coverage(*, captures, output=None):
     return _invoke(command, cwd=root, env=environment)
 
 
+def run_inventory(*, captures=(), output=None):
+    """Offline known-state inventory; missing states remain distinct from missing evidence."""
+    home = Path(Util.cedar_home).resolve()
+    root = home / 'cedar-development/ops/e2e'
+    environment = dict(invocation_environment())
+    environment['CEDAR_HOME'] = str(home)
+    caller = Path(environment.get('CEDAR_CLI_CALLER_DIR', Path.cwd()))
+    def absolute(value):
+        path = Path(value)
+        return (path if path.is_absolute() else caller / path).resolve()
+    command = ['node', str(root / 'ui-review/state-inventory.mjs')]
+    for capture in captures:
+        directory = absolute(capture)
+        if not (directory / 'capture.json').is_file():
+            raise ValueError(f'{directory} holds no capture manifest')
+        command.append('--capture=' + str(directory))
+    if output:
+        command.append('--out=' + str(absolute(output)))
+    return _invoke(command, cwd=root, env=environment)
+
+
 def run_review(*, plan=False, output=None, review=None, seal_review=False, diagnostic=False, app="designer",
                profile="chromium"):
     home = Path(Util.cedar_home).resolve()

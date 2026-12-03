@@ -3,3 +3,9 @@ __pycache__
 /.venv
 /scripts/javascript/node_modules/
 .DS_Store
+
+# Per-invocation structured test evidence
+test-results/
+
+# Structured reports survive browser artifact cleanup
+test-reports/

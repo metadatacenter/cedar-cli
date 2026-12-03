@@ -85,7 +85,7 @@ class JavaDevelopmentInputScopeTest(unittest.TestCase):
     """A Java build reads the profile in cedar-development and none of its frontend inputs.
 
     The guard once narrowed cedar-development to the frontend inputs for every build, so a
-    `build java` failed because ops/frontend-train.json was committed while it ran.
+    `build java` failed because ops/build/frontend-train.json was committed while it ran.
     """
 
     def setUp(self):
@@ -94,7 +94,7 @@ class JavaDevelopmentInputScopeTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
         self.development = self.home / 'cedar-development'
-        for relative in ('bin/templates/cedar-profile-native.sh', 'ops/frontend-train.json',
+        for relative in ('bin/templates/cedar-profile-native.sh', 'ops/build/frontend-train.json',
                          'ops/audit.py'):
             path = self.development / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -126,7 +126,7 @@ class JavaDevelopmentInputScopeTest(unittest.TestCase):
 
     def test_only_a_frontend_capture_covers_the_frontend_inputs(self):
         baseline = {flag: build.capture_build_state(self.home, flag) for flag in (False, True)}
-        self.commit('Frontend inventory work', 'ops/frontend-train.json')
+        self.commit('Frontend inventory work', 'ops/build/frontend-train.json')
         self.assertEqual(baseline[False], build.capture_build_state(self.home, False))
         self.assertNotEqual(baseline[True], build.capture_build_state(self.home, True))
 
@@ -148,7 +148,7 @@ class JavaDevelopmentInputScopeTest(unittest.TestCase):
             return build.execute_build(plan, False, False)
 
     def test_a_frontend_input_committed_during_a_java_build_does_not_fail_it(self):
-        self.assertEqual({}, self.run_build(self.plan({}), 'ops/frontend-train.json'))
+        self.assertEqual({}, self.run_build(self.plan({}), 'ops/build/frontend-train.json'))
 
     def test_a_profile_committed_during_a_java_build_still_fails_it(self):
         with self.assertRaises(SystemExit):
@@ -158,7 +158,7 @@ class JavaDevelopmentInputScopeTest(unittest.TestCase):
         for plan in (self.plan({'in_place_frontend_build': True}),
                      self.plan({}, {'in_place_frontend_build': True})):
             with self.subTest(tasks=len(plan.tasks)), self.assertRaises(SystemExit):
-                self.run_build(plan, 'ops/frontend-train.json')
+                self.run_build(plan, 'ops/build/frontend-train.json')
 
     def test_the_real_planners_classify_java_frontend_and_skipped_builds(self):
         from org.metadatacenter.config.ReposFactory import ReposFactory

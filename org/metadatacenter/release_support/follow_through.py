@@ -20,7 +20,7 @@ from pathlib import Path
 
 from org.metadatacenter.release_support.errors import ReleaseError
 
-BASELINES = "ops/frontend-train.json"
+BASELINES = "ops/build/frontend-train.json"
 
 
 @dataclass(frozen=True)

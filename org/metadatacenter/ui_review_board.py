@@ -12,6 +12,7 @@ an unlinked finding resembles. A design decision and a captured state keep their
 which are already stable.
 """
 from collections import Counter
+import gzip
 import hashlib
 import json
 import math
@@ -31,6 +32,8 @@ DEFAULT_PORT = 47831
 APP_NAMES = {'designer': 'Designer', 'field-designer': 'Field Designer', 'workspace': 'Workspace', 'metadata-editor': 'Metadata Editor', 'openview': 'OpenView'}
 ANSWERS = 'answers.json'
 _BOARD_WRITES = threading.Lock()
+# What a write raises once the browser has closed its end of the connection.
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _ID = re.compile(r'^[\w./:@-]{1,300}$')
 # A suggestion is offered from SUGGEST and called likely from LIKELY. Both were set by scoring every
 # pair of findings across six retained Designer runs: above 0.6 the pairs were the same problem.
@@ -239,6 +242,7 @@ def run_contents(reports, run_id):
                            'images': _images(reports, packet, list(row.get('images', {})))})
         app = report.get('app', 'designer')
         _suggest(answers(reports), items, app)
+        _sharing_notes(reports, items + states)
         return {'run': run_id, 'app': app, 'items': items, 'states': states, 'blockers': report.get('blockers', [])}
     review = read_json(directory / 'review.json')
     capture = _optional(directory / 'capture.json') or {}
@@ -250,6 +254,7 @@ def run_contents(reports, run_id):
               'occurrences': [{**_occurrence(reports, directory, {**f, 'stateIds': []}), 'verifier': 'unverified'}]}
              for f in review.get('findings', [])]
     _suggest(answers(reports), items, app)
+    _sharing_notes(reports, items)
     return {'run': run_id, 'app': app, 'items': items, 'states': [], 'blockers': []}
 
 
@@ -298,10 +303,10 @@ def _capture_image(directory, name):
     return path if path.parent == directory.resolve() and path.suffix.lower() in IMAGE_TYPES and path.is_file() else None
 
 
-def latest_captures(reports):
+def latest_captures(reports, captures=None):
     """Prefer complete, verified-at-capture evidence; never imply it is today's deployment."""
     latest = {}
-    for capture in discover_captures(reports):
+    for capture in discover_captures(reports) if captures is None else captures:
         key = capture['profile'], capture['app']
         previous = latest.get(key)
         if previous is None or previous['status'] != 'complete' and capture['status'] == 'complete':
@@ -463,7 +468,7 @@ def decision_problems(reports, decision):
             if not isinstance(step, dict):
                 problems.append(f'screen {number} is not a step')
                 continue
-            if not (isinstance(step.get('path'), str) and (Path(reports) / step['path']).is_file()):
+            if not (isinstance(step.get('path'), str) and (Path(reports) / step['path']).is_file()) and not isinstance(step.get('screen'), dict):
                 problems.append(f'screen {number} has no screenshot at {step.get("path")!r}')
             if not text(step.get('title')):
                 problems.append(f'screen {number} has no title')
@@ -477,7 +482,61 @@ def decision_problems(reports, decision):
     return problems
 
 
-def decisions(reports):
+def _decision_image(reports, step, captures, manifests):
+    """Resolve a decision's screen, without rewriting its reviewed caption or evidence."""
+    root = Path(reports).resolve()
+    original = root / step.get('path', '')
+    exists = original.is_file() and original.resolve().is_relative_to(root)
+    image = {'src': image_url(reports, original) if exists else None,
+             'label': step.get('title') or original.stem, 'caption': step.get('caption', ''),
+             'originalSrc': image_url(reports, original) if exists else None}
+
+    def manifest(directory):
+        if directory not in manifests:
+            manifests[directory] = _optional(directory / 'capture.json') or {}
+        return manifests[directory]
+
+    old = manifest(original.parent) if exists else {}
+    state = next((s for s in old.get('states', []) if s.get('screenshot') == original.name), None)
+    reference = step.get('screen') or {}
+    identifier = reference.get('state') or (state or {}).get('id')
+    def unavailable(reason):
+        if exists:
+            image['caption'] = 'Historical capture. ' + reason + ' ' + step.get('caption', '')
+        return image if exists else None, image['label'] + ': ' + reason
+    if step.get('followLatest') is False or not identifier:
+        return (image, None) if exists else (unavailable('No matching screenshot on this machine.') if reference else (None, None))
+    app = reference.get('app') or old.get('app') or _app_from_path(str(original.parent))
+    profile = reference.get('profile') or old.get('profile') or 'chromium'
+    latest = next((c for c in captures if c['app'] == app and c['profile'] == profile
+                   and c['status'] == 'complete'), None)
+    if not latest:
+        return (image, None) if exists else unavailable('No complete verified capture on this machine; screenshots are not synchronized.')
+    directory = root / 'ui-review' / latest['id']
+    if not reference and exists:
+        if latest['updated'] < _updated(original.parent / 'capture.json') or directory == original.parent:
+            return image, None
+    current = manifest(directory)
+    selected = next((s for s in current.get('states', []) if s['id'] == identifier), None)
+    shot = _capture_image(directory, selected.get('screenshot')) if selected else None
+    if not shot:
+        return unavailable('latest capture has no matching screen; historical evidence retained')
+    digest = hashlib.sha256(shot.read_bytes()).hexdigest()
+    if current.get('files', {}).get(shot.name) != digest:
+        return unavailable('newer screenshot checksum is missing or invalid')
+    original_digest = reference.get('imageSha256') or (hashlib.sha256(original.read_bytes()).hexdigest() if exists else None)
+    changed = digest != original_digest
+    image.update(src=image_url(reports, shot), capture=latest['id'], state=identifier,
+                 imageSha256=digest, changed=changed)
+    if changed:
+        description = selected.get('note') or selected.get('description') or selected.get('title') or image['label']
+        image['caption'] = f'Capture {latest["updated"]} ({profile}). {description}'
+        return image, ('These screenshots differ from the original review. '
+                       'Check that the question and background still apply. Existing answers are preserved')
+    return image, None
+
+
+def decisions(reports, captures=None):
     """Design decisions put to the person, with their options; kept in the board's own store.
 
     A decision walks through its screens as steps, each a screenshot with a title and a caption
@@ -485,16 +544,47 @@ def decisions(reports):
     and reported as a problem, like any other departure from that form.
     """
     value = _optional(board_dir(reports) / 'decisions.json') or {'decisions': []}
+    captures = discover_captures(reports) if captures is None else captures
+    manifests = {}
+    conflicts = _optional(board_dir(reports) / 'sharing/conflicts.json') or []
     out = []
     for decision in value.get('decisions', []):
         steps = decision.get('steps') or [{'path': path, 'title': Path(path).stem} for path in decision.get('evidence', [])]
         steps = [step for step in steps if isinstance(step, dict)]
-        images = [{'src': image_url(reports, Path(reports) / step['path']), 'label': step.get('title') or Path(step['path']).stem,
-                   'caption': step.get('caption', '')}
-                  for step in steps if isinstance(step.get('path'), str) and (Path(reports) / step['path']).is_file()]
+        images, problems = [], decision_problems(reports, decision)
+        for step in steps:
+            if not isinstance(step.get('path'), str):
+                continue
+            image, problem = _decision_image(reports, step, captures, manifests)
+            if image:
+                images.append(image)
+            if problem and problem not in problems:
+                problems.append(problem)
+        for conflict in conflicts:
+            if conflict['key'] in ('decision/' + decision['slug'], 'answer/decision/' + decision['slug']):
+                problems.append('Concurrent shared edits from ' + ', '.join(conflict['machines']) + '; all revisions retained. Record the intended answer again after reviewing them.')
         out.append({**decision, 'id': 'decision/' + decision['slug'], 'images': images, 'selfIdentified': True,
-                    'problems': decision_problems(reports, decision)})
+                    'problems': problems})
+    _sharing_notes(reports, out)
     return out
+
+
+def _sharing_notes(reports, items):
+    """Use the existing evidence-note area only for actual synchronization limitations."""
+    folder = board_dir(reports)
+    status = _optional(folder / 'sharing/status.json') or {}
+    conflicts = _optional(folder / 'sharing/conflicts.json') or []
+    host = _optional(Path(reports) / 'test-monitor/machine.json') or {}
+    for item in items:
+        identifier = item.get('issue') or item['id']
+        key = identifier if identifier.startswith(('decision/', 'machine/')) else 'machine/' + host.get('id', '') + '/' + identifier
+        notes = []
+        if status.get('error'):
+            notes.append('Review metadata synchronization: ' + status['error'])
+        if any(c['key'] == 'answer/' + key for c in conflicts):
+            notes.append('Concurrent shared answers exist. All revisions are retained; review them and record the intended answer again.')
+        if notes:
+            item['note'] = ' '.join([item.get('note', ''), *notes]).strip()
 
 
 def answers(reports):
@@ -610,6 +700,12 @@ def _drop_orphan(store, issue):
 
 
 def record_answer(reports, body):
+    from org.metadatacenter.review_history_sync import editing
+    with editing(reports, body.get('id') if isinstance(body, dict) else None):
+        return _record_answer(reports, body)
+
+
+def _record_answer(reports, body):
     """Store one answer, link, or clear, and return the whole store.
 
     An answer to an unlinked finding opens an issue for it. A link joins a finding to an issue
@@ -658,18 +754,40 @@ def record_answer(reports, body):
 
 def make_handler(reports):
     reports = Path(reports).resolve()
+    from org.metadatacenter.test_history_view import HistoryView, SnapshotExpired
+    home = reports.parent.parent
+    ci = None if reports == home / '.cedar/reports' else reports / 'local-ci'
+    history = HistoryView(home, reports, ci)
+    # Only the estate's own report root shares history through Nexus; a custom root is isolated.
+    shared = reports == home / '.cedar/reports'
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+    environment = dict(invocation_environment())
 
     class Handler(BaseHTTPRequestHandler):
-        def respond(self, code, body, kind='application/json; charset=utf-8', cache='no-store'):
+        def respond(self, code, body, kind='application/json; charset=utf-8', cache='no-store', encoding=None):
             self.send_response(code)
             self.send_header('Content-Type', kind)
             self.send_header('Cache-Control', cache)
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
-            self.wfile.write(body)
+            self.send_header('Content-Length', str(len(body)))
+            if encoding:
+                self.send_header('Content-Encoding', encoding)
+                self.send_header('Vary', 'Accept-Encoding')
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_GONE:
+                # A browser drops requests it no longer needs, such as the images of an item the
+                # viewer has left. Nothing more can reach it, so the request ends without a response.
+                self.close_connection = True
 
         def fail(self, code, message):
             self.respond(code, json.dumps({'error': message}).encode())
+
+        def history_response(self, body):
+            if any(part.strip().lower() == 'gzip' for part in self.headers.get('Accept-Encoding', '').split(',')):
+                return self.respond(200, gzip.compress(body, compresslevel=1, mtime=0), encoding='gzip')
+            return self.respond(200, body)
 
         def do_GET(self):
             url = urlparse(self.path)
@@ -677,10 +795,27 @@ def make_handler(reports):
             try:
                 if url.path == '/':
                     return self.respond(200, PAGE.read_bytes(), 'text/html; charset=utf-8')
+                if url.path == '/test-monitor.js':
+                    return self.respond(200, (PAGE.parent/'test-monitor.js').read_bytes(), 'text/javascript; charset=utf-8')
+                if url.path == '/api/test-history':
+                    return self.history_response(history.index(query.get('machine', [None])[0], query.get('version', [None])[0]))
+                if url.path == '/api/test-evidence':
+                    result = history.evidence(query.get('version', [''])[0], query.get('id', [''])[0])
+                    return self.history_response(json.dumps(result, separators=(',', ':')).encode())
+                if url.path == '/api/tests':
+                    from org.metadatacenter.test_monitor import inventory, compact_inventory
+                    # A custom report root is isolated from this machine's estate evidence.
+                    home = reports.parent.parent
+                    ci = None if reports == home / '.cedar/reports' else reports / 'local-ci'
+                    result = inventory(home, reports, ci, query.get('machine', [None])[0])
+                    if query.get('compact') == ['1']:
+                        result = compact_inventory(result)
+                    return self.respond(200, json.dumps(result, separators=(',', ':')).encode())
                 if url.path == '/api/index':
-                    latest = latest_captures(reports)
+                    captures = discover_captures(reports)
+                    latest = latest_captures(reports, captures)
                     counts = {profile: sum(c['states'] for (p, _), c in latest.items() if p == profile) for profile in PROFILE_ORDER}
-                    return self.respond(200, json.dumps({'runs': discover_runs(reports), 'decisions': decisions(reports),
+                    return self.respond(200, json.dumps({'runs': discover_runs(reports), 'decisions': decisions(reports, captures),
                                                          'answers': answers(reports), 'screens': counts}).encode())
                 if url.path == '/api/run':
                     return self.respond(200, json.dumps(run_contents(reports, query.get('id', [''])[0])).encode())
@@ -693,17 +828,24 @@ def make_handler(reports):
                         return self.fail(404, 'No such image')
                     return self.respond(200, target.read_bytes(), mimetypes.guess_type(target.name)[0] or 'image/png',
                                         'private, max-age=3600')
+            except SnapshotExpired as error:
+                return self.fail(409, str(error))
             except (OSError, ValueError, KeyError) as error:
                 return self.fail(400, str(error))
             self.fail(404, 'Not found')
 
         def do_POST(self):
             endpoint = urlparse(self.path).path
-            if endpoint not in ('/api/answer', '/api/screen-note'):
+            if endpoint not in ('/api/answer', '/api/screen-note', '/api/test-sync'):
                 return self.fail(404, 'Not found')
             origin = self.headers.get('Origin')
             if origin and urlparse(origin).hostname not in ('127.0.0.1', 'localhost', '::1'):
                 return self.fail(403, 'Answers are accepted from this board only')
+            if endpoint == '/api/test-sync':
+                if not shared:
+                    return self.fail(404, 'This report root does not share history')
+                from org.metadatacenter.test_history_sync import sync_now
+                return self.respond(200, json.dumps(sync_now(home, environment)).encode())
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if length > 20000:
@@ -730,6 +872,9 @@ def serve(reports, port=DEFAULT_PORT, printer=print):
     handler = make_handler(reports)
     primary = ThreadingHTTPServer(('127.0.0.1', port), handler)
     servers = [primary]
+    from org.metadatacenter.test_history_sync import start_worker
+    root = Path(reports).resolve()
+    sync_stop = start_worker(root.parent.parent) if root == root.parent.parent / '.cedar/reports' else None
     try:
         secondary = _V6Server(('::1', primary.server_address[1]), handler)
         servers.append(secondary)
@@ -743,6 +888,8 @@ def serve(reports, port=DEFAULT_PORT, printer=print):
     except KeyboardInterrupt:
         pass
     finally:
+        if sync_stop:
+            sync_stop.set()
         for server in servers[1:]:
             server.shutdown()
         for server in servers:

@@ -18,7 +18,7 @@ from org.metadatacenter.util.Util import Util
 console = Console()
 
 SEVERITIES = ("low", "moderate", "high", "critical")
-CONFIG_PATH = Path("cedar-development") / "ops" / "frontend-train.json"
+CONFIG_PATH = Path("cedar-development") / "ops" / "build" / "frontend-train.json"
 
 
 @dataclass(frozen=True)
@@ -165,7 +165,7 @@ class LockBaselineWorker:
         if stale:
             console.print(
                 "A train would refuse these locks. Review each changed graph, then run "
-                "cedarcli publish baselines --refresh and commit ops/frontend-train.json in "
+                "cedarcli publish baselines --refresh and commit ops/build/frontend-train.json in "
                 "cedar-development.")
             return 1
         console.print("[green]Every reviewed lock matches its baseline.[/green]")

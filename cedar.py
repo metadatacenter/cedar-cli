@@ -27,7 +27,17 @@ class InvocationGroup(TyperGroup):
                 typer.echo(str(error), err=True)
                 raise typer.Exit(1) from error
             ctx.obj = context
-            return super().invoke(ctx)
+            arguments = ctx.meta['cedar_arguments']
+            try:
+                return super().invoke(ctx)
+            finally:
+                # Exchange retained results after successful and failed executions.
+                if arguments and (arguments[0] == 'build' or arguments[:2] == ['ci', 'run'] or
+                                  arguments[:2] in (['test','frontends'], ['test','e2e'], ['test','cee-demos'])):
+                    from org.metadatacenter.test_history_sync import enqueue_sync
+                    from org.metadatacenter.util.InvocationContext import invocation_environment
+                    from org.metadatacenter.util.Util import Util
+                    enqueue_sync(Util.cedar_home, invocation_environment())
 
 
 def create_app():

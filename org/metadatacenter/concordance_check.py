@@ -23,7 +23,7 @@ JAVA_REPOSITORIES = ('cedar-model-validation-library', 'cedar-artifact-library')
 HEAD = 'refs/remotes/origin/develop'
 REMEDY = ('Record each again from the current Java develop head, with '
           '`npm run sync:concordance -- --matrix <name>` in cedar-model-typescript-library or, for the '
-          'instance verdicts, `ops/cedar_corpus_instance_verdicts.py` in cedar-development, and commit '
+          'instance verdicts, `ops/artifacts/cedar_corpus_instance_verdicts.py` in cedar-development, and commit '
           'the fixture and its lock.')
 
 

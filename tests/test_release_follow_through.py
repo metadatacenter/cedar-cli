@@ -15,7 +15,7 @@ from org.metadatacenter.release_support.follow_through import (
 
 REFRESHED = """cedar-workspace:package-lock.json: digest 38b67de173f6 -> 2eac85f37699, counts 0/0/0/0 -> 0/0/0/0
 cedar-template-editor:package-lock.json: digest 1b3e44ef7c22 -> c37c8309c73c, counts 4/13/32/9 -> 4/13/32/9
-Rewrote 2 baseline(s) in ops/frontend-train.json.
+Rewrote 2 baseline(s) in ops/build/frontend-train.json.
 """
 
 

@@ -74,7 +74,8 @@ class Estate:
         (ops / "e2e" / "rest" / "allowed-skips.json").write_text(json.dumps(ALLOWED_SKIPS), encoding="utf-8")
         (ops / "e2e" / "browser-steps.json").write_text(json.dumps(BROWSER_STEPS), encoding="utf-8")
         (ops / "e2e" / "journey-scenarios.json").write_text(json.dumps(JOURNEY_SCENARIOS), encoding="utf-8")
-        (ops / "build-train.json").write_text(json.dumps({"repositories": list(REPOSITORIES)}),
+        (ops / "build/build-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (ops / "build/build-train.json").write_text(json.dumps({"repositories": list(REPOSITORIES)}),
                                               encoding="utf-8")
         for name in REPOSITORIES:
             remote = root / "remotes" / f"{name}.git"
@@ -210,7 +211,7 @@ STATUS_SUGGESTIONS = {
 
 
 class StackStandIn:
-    """Answers the controller and the smoke tiers, and hands every git command to git."""
+    """Answers the controller, the query-cache clear and the smoke tiers, and hands every git command to git."""
 
     def __init__(self, reports: Path):
         self.reports = reports
@@ -218,6 +219,8 @@ class StackStandIn:
     def __call__(self, args, **kwargs):
         if args and str(args[0]).endswith("cedar-services.sh"):
             return SimpleNamespace(returncode=0, stdout=HEALTHY, stderr="")
+        if args and args[0] == "curl":
+            return SimpleNamespace(returncode=0, stdout='{"_shards":{"total":1,"successful":1,"failed":0}}', stderr="")
         if args[:3] == ["npm", "run", "smoke"]:
             return browser_runner()(args, kwargs)
         if args and args[0] == "npm":

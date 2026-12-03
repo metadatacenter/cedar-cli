@@ -1,5 +1,6 @@
 """CEDAR release workspace."""
 from __future__ import annotations
+from org.metadatacenter.release_support.layout import development_tool
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.SubprocessDiagnostics import describe_subprocess_failure
 from pathlib import Path, PurePosixPath
@@ -213,7 +214,7 @@ class ReleaseWorkspacePreparer:
 
         public_cee = manifest["cee"]["public"]
         cee_version = public_cee["version"]
-        helper = workspace / "cedar-development" / "ops" / "propagate-cee-release.mjs"
+        helper = development_tool(workspace, "release", "propagate-cee-release.mjs")
         if not helper.is_file():
             raise ReleaseError(f"train release helper is missing: {helper}")
         command_environment = dict(self.environment)

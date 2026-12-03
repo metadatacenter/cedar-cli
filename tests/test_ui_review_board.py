@@ -290,6 +290,115 @@ class BoardContentTest(unittest.TestCase):
         self.assertEqual([('Before', 'Nothing opened.'), ('After', 'Opened.')],
                          [(i['label'], i['caption']) for i in decision['images']], 'a step whose screen is missing is left out')
 
+    def decision_capture(self, name, content=b'new', profile='chromium', app='designer',
+                         state='empty', complete=True, verified=True, age=0):
+        directory = self.reports / 'ui-review' / name
+        write(directory / 'capture.json', {'app': app, 'profile': profile,
+            'provenance': {'current': verified}, 'servedVerified': verified,
+            'states': [{'id': state, 'screenshot': 'screen.png', 'note': 'The current screen.'}],
+            'files': {'screen.png': hashlib.sha256(content).hexdigest()},
+            'incomplete': [] if complete else ['Interrupted']})
+        write(directory / 'coverage.json', {'scenarios': [{'id': state, 'capture': 'captured'}]})
+        (directory / 'screen.png').write_bytes(content)
+        os.utime(directory / 'capture.json', (time.time() - age, time.time() - age))
+        return directory
+
+    def enable_decision_state(self):
+        original = self.reports / 'ui-review/20261115-designer-pilot/capture.json'
+        write(original, {'app': 'designer', 'profile': 'chromium',
+                         'states': [{'id': 'empty', 'screenshot': 'empty.png'}]})
+        os.utime(original, (time.time() - 2000, time.time() - 2000))
+
+    def test_decisions_follow_verified_state_and_profile_without_changing_history(self):
+        self.enable_decision_state()
+        current = self.decision_capture('current', age=100)
+        self.decision_capture('touch', profile='webkit-touch')
+        self.decision_capture('workspace', app='workspace')
+        self.decision_capture('partial', complete=False)
+        self.decision_capture('unverified', verified=False)
+        board.record_answer(self.reports, {'id': 'decision/icons', 'status': 'option', 'option': '1'})
+        before = {str(p): p.read_bytes() for p in self.reports.rglob('*') if p.is_file()}
+        decision, = board.decisions(self.reports)
+        image, = decision['images']
+        self.assertEqual(board.image_url(self.reports, current / 'screen.png'), image['src'])
+        self.assertIn('The current screen.', image['caption'])
+        self.assertNotIn('icons beside', image['caption'])
+        self.assertIn('Check that the question and background still apply', decision['problems'][0])
+        self.assertTrue(image['originalSrc'].endswith('/empty.png'))
+        self.assertEqual(before, {str(p): p.read_bytes() for p in self.reports.rglob('*') if p.is_file()})
+        self.assertEqual('1', board.answers(self.reports)['issues']['decision/icons']['option'])
+
+    def test_changed_steps_share_one_notice_without_hiding_missing_evidence_or_conflicts(self):
+        self.enable_decision_state()
+        self.decision_capture('current')
+        path = self.reports / 'ui-review-board/decisions.json'
+        stored = read_json(path)
+        steps = stored['decisions'][0]['steps']
+        steps.append({**steps[0], 'title': 'Another view of the same screen'})
+        steps.append({**steps[0], 'title': 'Touch view',
+                      'path': 'ui-review/absent/touch.png',
+                      'screen': {'app': 'designer', 'profile': 'webkit-touch', 'state': 'empty'}})
+        write(path, stored)
+        write(self.reports / 'ui-review-board/sharing/conflicts.json',
+              [{'key': 'decision/icons', 'machines': ['First', 'Second']}])
+        decision, = board.decisions(self.reports)
+        self.assertEqual(2, len(decision['images']))
+        self.assertEqual(3, len(decision['problems']))
+        self.assertEqual(1, sum('These screenshots differ' in p for p in decision['problems']))
+        self.assertIn('Touch view: No complete verified capture', decision['problems'][1])
+        self.assertIn('Concurrent shared edits from First, Second', decision['problems'][2])
+
+    def test_identical_screenshot_keeps_reviewed_caption(self):
+        self.enable_decision_state()
+        self.decision_capture('same', content=b'png')
+        decision, = board.decisions(self.reports)
+        self.assertEqual([], decision['problems'])
+        self.assertEqual('The icons beside the names.', decision['images'][0]['caption'])
+        self.assertIn('/same/screen.png', decision['images'][0]['src'])
+
+    def test_missing_latest_state_does_not_silently_choose_an_older_match(self):
+        self.enable_decision_state()
+        self.decision_capture('older-match', age=100)
+        self.decision_capture('newer-without-state', state='different')
+        decision, = board.decisions(self.reports)
+        self.assertIn('Historical capture.', decision['images'][0]['caption'])
+        self.assertIn('latest capture has no matching screen', decision['problems'][0])
+        self.assertTrue(decision['images'][0]['src'].endswith('/empty.png'))
+
+    def test_corrupt_or_unhashed_new_image_is_not_used(self):
+        self.enable_decision_state()
+        current = self.decision_capture('corrupt')
+        (current / 'screen.png').write_bytes(b'tampered')
+        decision, = board.decisions(self.reports)
+        self.assertTrue(decision['images'][0]['src'].endswith('/empty.png'))
+        self.assertIn('checksum', decision['problems'][0])
+        capture = read_json(current / 'capture.json')
+        capture.pop('files')
+        write(current / 'capture.json', capture)
+        self.assertIn('checksum', board.decisions(self.reports)[0]['problems'][0])
+
+    def test_explicitly_pinned_decision_and_review_stay_historical(self):
+        self.enable_decision_state()
+        self.decision_capture('current')
+        path = self.reports / 'ui-review-board/decisions.json'
+        stored = read_json(path)
+        stored['decisions'][0]['steps'][0]['followLatest'] = False
+        write(path, stored)
+        before = board.run_contents(self.reports, 'single/20261115-designer-pilot')
+        decision, = board.decisions(self.reports)
+        self.assertEqual([], decision['problems'])
+        self.assertTrue(decision['images'][0]['src'].endswith('/empty.png'))
+        self.assertEqual(before, board.run_contents(self.reports, 'single/20261115-designer-pilot'))
+
+    def test_new_capture_is_selected_on_next_read_without_rewriting_decisions(self):
+        self.enable_decision_state()
+        self.decision_capture('first', age=100)
+        first = board.decisions(self.reports)[0]['images'][0]['src']
+        self.decision_capture('second')
+        second = board.decisions(self.reports)[0]['images'][0]['src']
+        self.assertIn('/first/', first)
+        self.assertIn('/second/', second)
+
     def test_answers_are_validated_and_kept_beside_the_reports(self):
         before = tree_digest(self.reports)
         first = 'coordinated/designer-run/A-F1'
@@ -370,6 +479,32 @@ class BoardServerTest(unittest.TestCase):
             call()
         return caught.exception.code
 
+    def test_a_custom_report_root_does_not_exchange_history(self):
+        request = Request(self.base + '/api/test-sync', data=b'', method='POST')
+        self.assertEqual(404, self.status(lambda: urlopen(request)))
+
+    def test_refresh_exchanges_shared_history_and_returns_its_status(self):
+        from unittest.mock import patch
+        home = Path(self.temporary.name) / 'estate'
+        (home / '.cedar/reports').mkdir(parents=True)
+        calls = []
+        def exchange(where, environment):
+            calls.append(where)
+            return {'lastSuccess': '2026-12-02T20:00:00+00:00', 'error': None}
+        with patch('org.metadatacenter.test_history_sync.sync_now', side_effect=exchange):
+            server = ThreadingHTTPServer(('127.0.0.1', 0), board.make_handler(home / '.cedar/reports'))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                base = f'http://127.0.0.1:{server.server_address[1]}'
+                with urlopen(Request(base + '/api/test-sync', data=b'', method='POST')) as response:
+                    self.assertEqual({'lastSuccess': '2026-12-02T20:00:00+00:00', 'error': None}, json.loads(response.read()))
+                foreign = Request(base + '/api/test-sync', data=b'', method='POST', headers={'Origin': 'https://example.test'})
+                self.assertEqual(403, self.status(lambda: urlopen(foreign)))
+            finally:
+                server.shutdown()
+                server.server_close()
+        self.assertEqual([home.resolve()], [Path(c).resolve() for c in calls])
+
     def test_serves_the_page_index_review_and_images(self):
         self.assertIn(b'UI Review Board', self.get('/')[2])
         index = json.loads(self.get('/api/index')[2])
@@ -377,6 +512,47 @@ class BoardServerTest(unittest.TestCase):
         contents = json.loads(self.get('/api/run?id=coordinated/designer-run')[2])
         code, kind, body = self.get(contents['items'][0]['images'][0]['src'])
         self.assertEqual((200, 'image/png', b'png'), (code, kind, body))
+
+    def test_test_history_machine_filter_applies_to_counts_and_observations(self):
+        from org.metadatacenter.test_monitor import make_run
+        directory = self.reports/'test-monitor/runs'
+        directory.mkdir(parents=True)
+        for identifier, label, status, day in [('a','Laptop','failed','01'),('b','Desk','passed','02')]:
+            run = make_run(identifier,'cedar-workspace','2026-11-'+day,
+                           [{'name':'edit','suite':'Vitest','status':status}],
+                           machine={'id':identifier,'label':label},origin='CLI',outcome=status)
+            (directory/(identifier+'.json')).write_text(json.dumps(run))
+        combined = json.loads(self.get('/api/tests')[2])
+        self.assertEqual(2, len(combined['runs']))
+        self.assertEqual(1, combined['categories'][0]['known'])
+        filtered = json.loads(self.get('/api/tests?machine=a')[2])
+        self.assertEqual(1, len(filtered['runs']))
+        self.assertEqual({'failed':1}, filtered['categories'][0]['counts'])
+        self.assertEqual('Laptop', filtered['tests'][0]['latest']['machine']['label'])
+        self.assertEqual(2, len(filtered['machines']))
+        compact = json.loads(self.get('/api/tests?compact=1&machine=a')[2])
+        self.assertEqual('cedar-test-inventory-v1', compact['encoding'])
+        self.assertEqual(filtered['categories'], compact['inventory']['categories'])
+        history = compact['inventory']['tests'][0]['history']
+        observation = dict(zip(compact['schemas'][history[0][0]], history[0][1]))
+        self.assertEqual('Laptop', compact['values'][observation['machine']]['label'])
+        self.assertEqual(len(filtered['tests'][0]['history']), len(history))
+        index = json.loads(self.get('/api/test-history?machine=a')[2])
+        self.assertEqual(filtered['categories'], index['data']['categories'])
+        self.assertEqual(filtered['runs'], index['data']['runs'])
+        self.assertNotIn('history', index['data']['tests'][0])
+        identifier = index['data']['tests'][0]['id']
+        detail = json.loads(self.get('/api/test-evidence?version=' + index['version'] + '&id=' + identifier)[2])
+        self.assertEqual(filtered['tests'][0], detail)
+        unchanged = json.loads(self.get('/api/test-history?machine=a&version=' + index['version'])[2])
+        self.assertTrue(unchanged['unchanged'])
+        self.assertNotIn('data', unchanged)
+        self.assertEqual(409, self.status(lambda: self.get('/api/test-evidence?version=expired&id=' + identifier)))
+        import gzip
+        request = Request(self.base + '/api/test-history?machine=a', headers={'Accept-Encoding': 'gzip'})
+        with urlopen(request) as response:
+            self.assertEqual('gzip', response.headers.get('Content-Encoding'))
+            self.assertEqual(index, json.loads(gzip.decompress(response.read())))
 
     def test_refuses_paths_outside_the_reports_and_non_images(self):
         outside = Path(self.temporary.name) / 'secret.png'
@@ -393,6 +569,36 @@ class BoardServerTest(unittest.TestCase):
         code, stored = self.post({'id': 'decision/icons', 'status': 'deferred'}, self.base)
         self.assertEqual((200, 'deferred'), (code, stored['issues']['decision/icons']['status']))
         self.assertEqual(stored, board.answers(self.reports))
+
+
+class ClosedConnection:
+    """A response stream whose client has gone: every write fails as the socket would."""
+
+    def __init__(self, error):
+        self.error, self.writes = error, 0
+
+    def write(self, data):
+        self.writes += 1
+        raise self.error
+
+    def flush(self):
+        pass
+
+
+class DroppedConnectionTest(unittest.TestCase):
+    def test_a_client_that_has_gone_ends_the_request_without_an_error_response(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            handler_class = board.make_handler(fixture(Path(temporary)))
+            for error in (BrokenPipeError(), ConnectionResetError(), ConnectionAbortedError()):
+                with self.subTest(error=type(error).__name__):
+                    handler = handler_class.__new__(handler_class)
+                    handler.path, handler.request_version = '/api/index', 'HTTP/1.1'
+                    handler.requestline = 'GET /api/index HTTP/1.1'
+                    handler.wfile, handler.close_connection = ClosedConnection(error), False
+                    handler.do_GET()
+                    # One failed write, and no second attempt to send the client an error.
+                    self.assertEqual(1, handler.wfile.writes)
+                    self.assertTrue(handler.close_connection)
 
 
 class BoardCommandTest(unittest.TestCase):

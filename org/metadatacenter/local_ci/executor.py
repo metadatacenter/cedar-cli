@@ -507,6 +507,7 @@ class JobRunner:
         remaining = deadline - self.clock()
         timeout = min(remaining, 60 * float(interpolate(limit, context))) if limit else remaining
         log.write(f"$ ({directory or '.'}) {script.strip()}\n")
+        report_started = time.time()
         process = self.command_runner(command, cwd=cwd if container is None else str(job_root),
                                       env=environment if container is None else launch_environment,
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -521,12 +522,24 @@ class JobRunner:
 
         timer = threading.Timer(max(timeout, 1), expire)
         timer.start()
+        code = None
         try:
             for line in process.stdout:
                 log.write(line)
             code = process.wait()
         finally:
             timer.cancel()
+            try:
+                from org.metadatacenter.test_monitor import collect_reports
+                destination = self.artifacts / 'structured-tests' / job_root.name / output_name
+                count = collect_reports(where.workspace, destination, report_started, container)
+                if count:
+                    (destination/'step.json').write_text(json.dumps({
+                        'startedAt':dt.datetime.fromtimestamp(report_started,dt.timezone.utc).isoformat(),
+                        'name':step.get('name','Shell step'), 'exitCode':code})+'\n')
+                    log.write(f"Retained {count} structured test reports\n")
+            except Exception as error:
+                log.write(f"Structured test report collection failed: {error}\n")
             if variables is not None:
                 variables.unlink(missing_ok=True)
         if remaining <= 0 or (code < 0 and self.clock() >= deadline):

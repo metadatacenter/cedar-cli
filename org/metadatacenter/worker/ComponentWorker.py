@@ -40,10 +40,10 @@ STATE_ICON = {
 }
 
 # Where the component inventories live: the lists that say which pins a publication advances.
-TRAIN_CONFIGURATION = Path("cedar-development") / "ops" / "frontend-train.json"
+TRAIN_CONFIGURATION = Path("cedar-development") / "ops" / "build" / "frontend-train.json"
 
 UNDECLARED_REMEDY = ("declare the host as a consumer of the component in "
-                     "cedar-development/ops/frontend-train.json")
+                     "cedar-development/ops/build/frontend-train.json")
 
 # Where a host keeps the bundles it serves and the record of what it staged.
 STAGED_MANIFEST = Path("app/components/manifest.json")

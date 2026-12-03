@@ -52,14 +52,14 @@ class InstallCommandsTest(unittest.TestCase):
              "npm install --legacy-peer-deps",
              "npm --prefix visual run bundle",
              "npm run dist",
-             'bash "$CEDAR_HOME/ops/build-native-split-frontend.sh" designer'],
+             'bash "$CEDAR_HOME/ops/build/build-native-split-frontend.sh" designer'],
             reactor.install_commands([
                 "npm ci",
                 "npm --prefix visual ci",
                 "npm ci --legacy-peer-deps",
                 "npm --prefix visual run bundle",
                 "npm run dist",
-                'bash "$CEDAR_HOME/ops/build-native-split-frontend.sh" designer']))
+                'bash "$CEDAR_HOME/ops/build/build-native-split-frontend.sh" designer']))
 
     def test_a_script_named_ci_is_not_the_subcommand(self):
         self.assertEqual(["npm run ci"], reactor.install_commands(["npm run ci"]))

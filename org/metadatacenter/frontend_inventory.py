@@ -9,10 +9,10 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 def inventory():
     home = Path(invocation_environment().get('CEDAR_HOME') or Path(__file__).resolve().parents[3])
     ops = home / 'cedar-development' / 'ops'
-    spec = importlib.util.spec_from_file_location('cedar_frontend_inventory', ops / 'frontend_inventory.py')
+    spec = importlib.util.spec_from_file_location('cedar_frontend_inventory', ops / 'build/frontend_inventory.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    config = module.load(ops / 'frontend-train.json')
+    config = module.load(ops / 'build/frontend-train.json')
     return module, config
 
 

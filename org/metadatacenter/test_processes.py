@@ -16,6 +16,51 @@ app = typer.Typer(no_args_is_help=True)
 console = Console()
 
 
+@app.command("review-history")
+def review_history(
+        sync: bool = typer.Option(False, help="Synchronize review decisions and answers with Nexus."),
+        enable: bool = typer.Option(False, help="Enable metadata sharing on this machine; screenshots stay local."),
+        resolve: Optional[str] = typer.Option(None, help="Confirm the local value for this reported conflict key after reviewing its revisions.")):
+    """Show or synchronize shared review metadata, without transferring screenshots."""
+    import json
+    from org.metadatacenter import review_history_sync as sharing
+    from org.metadatacenter.util.Util import Util
+    home = Path(Util.cedar_home)
+    if enable:
+        sharing.enable(home)
+    if resolve:
+        try:
+            sharing.resolve(home, resolve)
+        except ValueError as error:
+            console.print(str(error), markup=False)
+            raise typer.Exit(2) from error
+    status = sharing.synchronize(home) if sync else sharing.transport.read(sharing.root(home) / 'sharing/status.json', {})
+    console.print(json.dumps({'enabled':sharing.enabled(home), **status}, indent=2), markup=False)
+    if status.get('error') or status.get('conflicts'):
+        raise typer.Exit(1)
+
+
+@app.command("history")
+def test_history(
+        sync: bool = typer.Option(False, help="Upload pending results and download other machines' history now."),
+        machine_label: Optional[str] = typer.Option(None, help="Set this machine's friendly label; identity stays unchanged.")):
+    """Show shared test-history status, label this machine, or synchronize with Nexus."""
+    import json
+    from org.metadatacenter import test_history_sync as sharing
+    from org.metadatacenter.util.Util import Util
+    home = Path(Util.cedar_home)
+    try:
+        host = sharing.machine(home, machine_label)
+    except ValueError as error:
+        console.print(str(error), markup=False)
+        raise typer.Exit(2) from error
+    status = sharing.synchronize(home, wait=True) if sync else sharing.read(home/sharing.RELATIVE_ROOT/'sync.json', {})
+    console.print(json.dumps({'machine':host, 'repository':sharing.NEXUS+'/repository/'+sharing.REPOSITORY,
+                             'cache':str(home/sharing.RELATIVE_ROOT), **status}, indent=2), markup=False)
+    if status.get('error') and sync:
+        raise typer.Exit(1)
+
+
 @app.command("ui-review-coordinate")
 def ui_review_coordinate(
         capture: Path = typer.Option(..., help="Existing application capture directory: Designer, Field Designer, Workspace, Metadata Editor or OpenView."),
@@ -91,6 +136,19 @@ def ui_review_coverage(
     from org.metadatacenter.ui_review import run_coverage
     try:
         raise typer.Exit(run_coverage(captures=capture, output=output))
+    except (ValueError, OSError) as error:
+        console.print(str(error), markup=False)
+        raise typer.Exit(2) from error
+
+
+@app.command("ui-review-inventory")
+def ui_review_inventory(
+        capture: list[Path] = typer.Option([], "--capture", help="Optional capture evidence; repeat for each application/profile."),
+        output: Optional[Path] = typer.Option(None, help="Where to write the known-state inventory as JSON.")):
+    """List known visual conditions, missing captures, and areas still needing state discovery."""
+    from org.metadatacenter.ui_review import run_inventory
+    try:
+        raise typer.Exit(run_inventory(captures=capture, output=output))
     except (ValueError, OSError) as error:
         console.print(str(error), markup=False)
         raise typer.Exit(2) from error
@@ -207,14 +265,15 @@ def search(plan: bool = typer.Option(False, help="Print the offline corpus and e
            validate: bool = typer.Option(False, help="Validate artifacts offline using the prebuilt local Java 17 validator/reader."),
            live: bool = typer.Option(False, help="Explicitly create temporary corpus artifacts and exercise the running stack."),
            isolated: bool = typer.Option(False, help="Use unwrapped queries; requires an otherwise isolated test deployment."),
+           maintenance: bool = typer.Option(False, help="Explicitly test local native worker recovery and search-index rebuilding; stops and restores the worker."),
            tier: str = typer.Option("rest", help="rest, journey or all"),
            workers: int = typer.Option(4, min=1, max=4, help="Concurrent independent search reads; permission transitions stay ordered."),
            report: Optional[Path] = typer.Option(None, help="Live evidence/cleanup ledger; defaults under .cedar/reports/search.")):
-    """Prepare or explicitly run the standalone search corpus; never builds or restarts the stack."""
+    """Prepare or run the search corpus; service recovery requires explicit --maintenance."""
     from org.metadatacenter.search_harness import run_search
     try:
         raise typer.Exit(run_search(plan=plan, check=check, validate=validate, live=live,
-                                    isolated=isolated, tier=tier, report=report, workers=workers))
+                                    isolated=isolated, maintenance=maintenance, tier=tier, report=report, workers=workers))
     except ValueError as error:
         console.print(str(error), markup=False)
         raise typer.Exit(2) from error

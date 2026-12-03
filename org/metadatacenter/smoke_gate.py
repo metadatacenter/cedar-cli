@@ -63,8 +63,8 @@ REMEDY = "run cedarcli test e2e against the stack built from this source"
 
 E2E = Path("cedar-development") / "ops" / "e2e"
 REPORTS = E2E / "reports" / "smoke-gate"
-BUILD_TRAIN = Path("cedar-development") / "ops" / "build-train.json"
-CONTROLLER = Path("cedar-development") / "ops" / "cedar-services.sh"
+BUILD_TRAIN = Path("cedar-development") / "ops" / "build" / "build-train.json"
+CONTROLLER = Path("cedar-development") / "ops" / "runtime" / "cedar-services.sh"
 
 HEALTHY = {"healthy"}
 SUMMARY_LIMIT = 5
@@ -75,6 +75,15 @@ SPLIT_TIMEOUT_CAP_RANGE = (60, 7200)
 # The REST tier's wall-clock budget. Its runner stops itself after 1,200 seconds and tears down, and
 # each request it makes times out; this is the backstop for a runner that does neither.
 REST_BUDGET_SECONDS = 1800
+
+
+# OpenSearch's node query cache keeps each query it has cached as a key until it evicts the query by
+# count or by estimated size. Freeing a closed segment's cached results leaves the keys, and Lucene
+# estimates a Boolean query at 1 KB however many wildcard automata it holds. CEDAR's search compiles
+# one for every `*term*`, so across runs the keys can fill the local heap until the circuit breaker
+# refuses every search and all four tiers fail together. Clearing the cache drops the keys as well.
+OPENSEARCH_PORT = 9200
+QUERY_CACHE_CLEAR = "/_cache/clear?query=true"
 
 
 class SmokeGateError(ValueError):
@@ -770,7 +779,7 @@ def frontend_sources(cedar_home, heads: Mapping[str, str]) -> tuple[list[str], l
     return findings + served, sorted(set(dirty) | set(served_dirty)), build
 
 
-FRONTEND_TRAIN = Path("cedar-development") / "ops" / "frontend-train.json"
+FRONTEND_TRAIN = Path("cedar-development") / "ops" / "build" / "frontend-train.json"
 # A host that keeps its own copy of a component's bundle serves that copy, not the installed
 # package, so each copy must equal the file of the package whose stamp is read.
 SERVED_COPIES = {
@@ -1025,6 +1034,8 @@ def run_smoke(
     stack is a reason to stop, not evidence about the source. Every tier runs even when an earlier
     one fails, so one command yields one complete answer. The REST tier runs beside the others and
     writes its output to a file beside its report; the browser, split and search tiers run in turn.
+    OpenSearch's query cache is cleared before they start, so no earlier run's queries can exhaust
+    its heap during this one.
 
     With a train and its verified state, the run speaks for that train instead of for the working
     trees: the stack must be the train's Docker stack, every container running an image whose digest
@@ -1053,6 +1064,28 @@ def run_smoke(
         return _run_tiers(home, rest_workers=rest_workers, split_lanes=split_lanes,
                           split_timeout_cap=split_timeout_cap, runner=runner, clock=clock,
                           environment=environment, sleeper=sleeper, subject=subject)
+
+
+def clear_query_cache(environment, runner=subprocess.run) -> str | None:
+    """Empty OpenSearch's query cache, and say why when it could not be emptied.
+
+    Once clearing an index leaves the node's cache holding no cached results, OpenSearch empties the
+    whole cache, so clearing every index removes the query keys and not just the results.
+    """
+    host = environment.get("CEDAR_OPENSEARCH_HOST") or "localhost"
+    url = f"http://{host}:{OPENSEARCH_PORT}{QUERY_CACHE_CLEAR}"
+    code, output, detail = _capture(runner, ["curl", "-sS", "--max-time", "30", "-X", "POST", url])
+    if code:
+        return (f"OpenSearch's query cache was not cleared: curl exited {code}"
+                + (f": {detail.splitlines()[-1]}" if detail else ""))
+    try:
+        shards = json.loads(output)["_shards"]
+        failed, successful = shards["failed"], shards["successful"]
+    except (ValueError, KeyError, TypeError):
+        return f"OpenSearch's query cache was not cleared: {url} answered {output[:200]!r}"
+    if failed or not successful:
+        return f"OpenSearch's query cache was not cleared on {failed} of {shards.get('total')} shards"
+    return None
 
 
 def ensure_e2e_dependencies(e2e: Path, environment, runner=subprocess.run) -> int:
@@ -1247,6 +1280,12 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
         where = f"  (output in {rest_log})" if tier == "rest" and record["verdict"] != "PASS" else ""
         console.print(f"[{colour}]{tier} smoke: {record['verdict']}[/{colour}]{where}")
         return record
+
+    problem = clear_query_cache(environment, runner)
+    if problem:
+        console.print(f"{problem}. The tiers run anyway.", style="yellow", markup=False)
+    else:
+        console.print("Cleared OpenSearch's query cache")
 
     # The REST tier runs beside the browser, split and search tiers. Its sign-ins and theirs take
     # one machine-wide authentication lock, and its fixtures are its own. Finish its initial

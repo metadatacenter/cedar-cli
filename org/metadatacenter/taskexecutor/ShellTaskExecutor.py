@@ -361,6 +361,7 @@ class ShellTaskExecutor(TaskExecutor):
             job_progress.update(1, advance=1)
 
         started = time.monotonic()
+        test_started = time.time()
         log_path = (environment or {}).get('CEDAR_BUILD_DIAGNOSTIC_LOG')
         with (Path(log_path).open('a', encoding='utf-8') if log_path else nullcontext()) as log:
             if log:
@@ -376,6 +377,11 @@ class ShellTaskExecutor(TaskExecutor):
                 env=environment, on_line=logged_report,
             )
         return_code = stdout_parts.returncode
+        try:
+            from org.metadatacenter.test_monitor import retain_command
+            retain_command(Util.cedar_home, repo.name, (environment or {}).get('CEDAR_BUILD_WORKSPACE_ROOT', cwd), command, stdout_parts, return_code, test_started, source_root=Util.get_wd(repo))
+        except Exception as error:
+            job_progress.print(f"Test history could not be retained: {error}", markup=False)
         record_timing(repo.name, command, started, return_code, stages,
                       summary.lines if summary is not None else ())
         description = describe_subprocess_failure(return_code)

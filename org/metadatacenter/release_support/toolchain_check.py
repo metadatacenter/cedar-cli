@@ -128,13 +128,19 @@ def playwright_image_references(cedar_home: Path) -> dict:
     """Each literal Playwright image a script under CEDAR_HOME names, by file relative to it."""
     found = {}
     pattern = re.compile(r"mcr\.microsoft\.com/playwright:(v[0-9][\w.-]*)")
-    for suffix in ("*.sh", "*.mjs", "*.ts", "*.yml"):
-        for repository in sorted(cedar_home.iterdir()) if cedar_home.is_dir() else ():
-            if not repository.is_dir() or repository.name.startswith("."):
-                continue
-            for path in repository.rglob(suffix):
-                if _SKIPPED_DIRECTORIES.intersection(path.relative_to(cedar_home).parts):
+    suffixes = (".sh", ".mjs", ".ts", ".yml")
+    for repository in sorted(cedar_home.iterdir()) if cedar_home.is_dir() else ():
+        if (not repository.is_dir() or repository.name.startswith(".")
+                or repository.name in _SKIPPED_DIRECTORIES):
+            continue
+        for directory, directories, files in os.walk(repository, followlinks=False):
+            # Prune before descent: filtering rglob's results still visits every
+            # dependency/build directory, once for each filename pattern.
+            directories[:] = sorted(name for name in directories if name not in _SKIPPED_DIRECTORIES)
+            for name in sorted(files):
+                if not name.endswith(suffixes):
                     continue
+                path = Path(directory) / name
                 try:
                     tags = set(pattern.findall(path.read_text(errors="ignore")))
                 except OSError:

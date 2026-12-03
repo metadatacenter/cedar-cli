@@ -1,5 +1,6 @@
 """CEDAR release acceptance."""
 from __future__ import annotations
+from org.metadatacenter.release_support.layout import development_tool
 from org.metadatacenter.util.InvocationContext import invocation_environment, process_environment
 from org.metadatacenter.util.SubprocessDiagnostics import describe_subprocess_failure
 from pathlib import Path, PurePosixPath
@@ -237,8 +238,8 @@ class ReleaseAcceptance:
             .get("nextDevelopment", {})
             .get("workspace", "")
         )
-        script = workspace / "cedar-development" / "ops" / "build_train.py"
-        configuration = workspace / "cedar-development" / "ops"
+        script = development_tool(workspace, "build", "build_train.py")
+        configuration = script.parent
         required = [
             script,
             configuration / "build-train.json",

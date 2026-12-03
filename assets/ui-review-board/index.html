@@ -29,6 +29,9 @@ nav .fold{display:block;border:0;background:none;padding:0;margin:14px 12px 4px;
 #filters button.on{background:var(--sel);border-color:var(--accent)}#filters label{font-size:12px;color:var(--muted);margin-left:auto}
 .row{padding:7px 12px;border-bottom:1px solid var(--line);cursor:pointer}.row.on{background:var(--sel)}
 .row .t{font-weight:500}.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px}
+.row .item-number{color:var(--muted);font-variant-numeric:tabular-nums;margin-right:6px}
+.item-heading{position:sticky;top:-14px;z-index:1;display:flex;align-items:baseline;gap:12px;background:var(--bg);padding:10px 0}
+.item-heading h2{margin:0}.item-position{margin-left:auto;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--muted)}
 .chip{font-size:11px;padding:0 6px;border-radius:9px;background:var(--neutral);color:var(--muted);white-space:nowrap}
 .chip.confirmed,.chip.needs-fix,.chip.provisional{background:var(--bad-bg);color:var(--bad)}
 .chip.decision,.chip.uncertain,.chip.design,.chip.not-verified,.chip.raised{background:var(--warn-bg);color:var(--warn)}
@@ -65,20 +68,24 @@ select,input[type=search]{font:inherit;color:var(--fg);background:var(--bg);bord
 #filters input[type=search]{width:100%}#filters select{max-width:165px;font-size:12px}
 .capture-select{width:100%}.row img{display:block;width:100%;height:140px;object-fit:contain;background:var(--panel);margin-bottom:5px}
 #lightbox .lightbox-tools{position:fixed;top:8px;right:12px;display:flex;gap:8px;background:var(--bg);padding:5px;border-radius:5px}
+#image-position{align-self:center;color:var(--fg);font-variant-numeric:tabular-nums}
 #lightbox.actual{overflow:auto;display:block;padding:60px 20px 30px}#lightbox.actual img{max-width:none;max-height:none;display:block;margin:auto}
 .comparison{display:grid;grid-template-columns:1fr 1fr;gap:12px}.comparison figure{margin:0;min-width:0}.comparison img{max-width:100%}#comparison{max-width:none}
+#test-monitor{grid-column:2/-1;overflow:auto;padding:18px;min-width:0}#test-monitor[hidden]{display:none}.test-controls,.test-heading{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}.test-controls input{flex:1}.test-table{overflow:auto}.test-table table{width:100%;max-width:none}.test-table td{overflow-wrap:anywhere}.test-machine-label{white-space:nowrap}.test-link{border:0;background:none;color:var(--accent);padding:0;text-align:left}.test-selected{background:var(--sel)}.test-detail{margin-top:20px;border-top:1px solid var(--line)}#test-monitor pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;font-size:12px}#test-run-detail{margin-top:20px}@media(max-width:980px){#test-monitor{grid-column:1}}
 </style>
 </head>
 <body>
 <header>
   <h1>UI Review Board</h1><span class="muted" id="summary">Loading…</span>
+  <button id="designButton" class="opt">Design reviews</button><button id="testsButton" class="opt">Tests</button>
   <button id="answersButton" class="opt">My answers</button>
   <span class="keys"><kbd>j</kbd><kbd>k</kbd> next and previous · <kbd>1</kbd>–<kbd>4</kbd> choose · <kbd>x</kbd> fix it · <kbd>a</kbd> leave as is · <kbd>d</kbd> decide later · <kbd>f</kbd> note · <kbd>u</kbd> clear · <kbd>l</kbd> same issue · <kbd>Enter</kbd> enlarge · <kbd>h</kbd> hide answered</span>
 </header>
 <nav id="nav" aria-label="Reviews"></nav>
 <div id="list" aria-label="Items"></div>
 <main id="detail"><div class="empty">Choose a review on the left.</div></main>
-<div id="lightbox" class="overlay"><div class="lightbox-tools"><button id="actual-size">Actual size</button><button id="close-image">Close</button></div><img alt=""><div id="image-caption"></div></div>
+<section id="test-monitor" hidden aria-label="Test monitor"></section>
+<div id="lightbox" class="overlay"><div class="lightbox-tools"><span id="image-position"></span><button id="actual-size">Actual size</button><button id="close-image">Close</button></div><img alt=""><div id="image-caption"></div></div>
 <div id="answers" class="overlay"><div class="box"><b>My answers</b><p class="note">Every answer is also saved on this machine. Copy this text to share it.</p>
 <textarea readonly></textarea><div class="acts"><button id="answersCopy">Copy</button><button id="answersClose">Close</button></div></div></div>
 <script>
@@ -131,6 +138,8 @@ function items(){let list;
   else{const run=RUNS[view.id];if(!run)return[];list=filter==='screens'?run.states:filter==='all'?run.items:run.items.filter(i=>i.status===filter);}
   return hide?list.filter(i=>!V(i)):list;}
 const count=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
+const itemPosition=()=>`${cursor+1}/${items().length}`;
+function itemHeading(i){return `<div class="item-heading"><h2>${esc(i.title)}</h2><span class="item-position" aria-label="Item ${cursor+1} of ${items().length} in current list" title="Position in the current filtered list">${itemPosition()}</span></div>`;}
 function summarise(){$('#summary').textContent=`${count(INDEX.runs.length,'retained review')} · ${count(INDEX.decisions.length,'decision')} · ${count(Object.keys(A().issues).length,'answer')}`;}
 function answered(list){return list.filter(i=>V(i)).length;}
 function nav(){const {current,earlier}=partition();
@@ -157,7 +166,7 @@ async function openScreens(p){
 }
 async function chooseCapture(app,id){captureChoices[app]=id;const query=new URLSearchParams({profile:view.profile});for(const value of Object.values(captureChoices))query.append('capture',value);SCREENS[view.profile]=(await api('/api/screens?'+query)).captures;cursor=0;render();}
 function chips(i){if(i.kind==='screen')return `<span class="chip">${esc(i.area)}</span>${i.group?`<span class="chip">${esc(i.group)}</span>`:''}${i.width?`<span class="chip">${i.width}px</span>`:''}<span class="chip">${esc(i.change)}</span>${i.human?.status?`<span class="chip mine">${esc(i.human.status)}</span>`:''}`;
-  const v=V(i);let s=`<span class="chip ${esc(i.status)}">${LABEL[i.status]||esc(i.status)}</span>`;
+  const v=V(i);let s=i.status==='decision'&&v?'':`<span class="chip ${esc(i.status)}">${LABEL[i.status]||esc(i.status)}</span>`;
   if(i.severity)s+=`<span class="chip sev-${esc(i.severity)}">${esc(i.severity)}</span>`;
   if(i.provisional)s+='<span class="chip provisional">Provisional</span>';
   if((i.problems||[]).length)s+='<span class="chip provisional">Not ready to decide</span>';
@@ -175,7 +184,7 @@ function list(){const all=items();if(cursor>=all.length)cursor=Math.max(0,all.le
   else if(view.kind==='run'){const run=RUNS[view.id];const n=k=>k==='all'?run.items.length:k==='screens'?run.states.length:run.items.filter(i=>i.status===k).length;
     head=FILTERS.filter(([k])=>k==='all'||n(k)).map(([k,l])=>`<button data-filter="${k}" class="${filter===k?'on':''}">${l} ${n(k)}</button>`).join('');}
   $('#list').innerHTML=`<div id="filters">${head}${view.kind==='screens'?'':`<label><input type="checkbox" id="hide" ${hide?'checked':''}> Hide answered</label>`}</div>`+
-    (all.map((i,n)=>`<div class="row ${n===cursor?'on':''}" data-n="${n}">${i.kind==='screen'&&thumbnails&&i.src?`<img loading="lazy" src="${esc(i.src)}" alt="">`:""}<div class="t">${esc(i.title)}</div><div class="chips">${chips(i)}</div></div>`).join('')||'<div class="empty">Nothing here.</div>');
+    (all.map((i,n)=>`<div class="row ${n===cursor?'on':''}" data-n="${n}">${i.kind==='screen'&&thumbnails&&i.src?`<img loading="lazy" src="${esc(i.src)}" alt="">`:""}<div class="t"><span class="item-number">${n+1}.</span>${esc(i.title)}</div><div class="chips">${chips(i)}</div></div>`).join('')||'<div class="empty">Nothing here.</div>');
   $('#list').querySelectorAll('[data-filter]').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;cursor=0;render();});
   if($('#hide'))$('#hide').onchange=e=>{hide=e.target.checked;cursor=0;render();};
   if($('#screen-search'))$('#screen-search').oninput=e=>{screenSearch=e.target.value;const position=e.target.selectionStart;cursor=0;list();detail();$('#screen-search').focus();$('#screen-search').setSelectionRange(position,position);};
@@ -197,7 +206,7 @@ function showCoverage(){const captures=(SCREENS[view.profile]||[]).filter(c=>app
   $('#detail').querySelectorAll('[data-matrix-app]').forEach(b=>b.onclick=()=>{appFilter=b.dataset.matrixApp;groupFilter=b.dataset.matrixGroup;screenSearch='';widthFilter='all';changeFilter='all';humanFilter='all';coverageOverview=false;cursor=0;render();});}
 function detail(){if(view.kind==='screens'&&coverageOverview){showCoverage();return;}rememberScreen();const i=items()[cursor];if(!i){$('#detail').innerHTML='<div class="empty">Nothing selected.</div>';return;}
   if(i.kind==='screen'){const all=items();
-    $('#detail').innerHTML=`<h2>${esc(i.title)}</h2><label>Capture <select id="capture-choice" class="capture-select" aria-label="Capture for this application">${i.capture.choices.map(c=>`<option value="${esc(c.id)}" ${c.id===i.capture.id?'selected':''}>${esc(c.updated)} · ${esc(c.status)} · ${c.states} images · ${esc(c.id)}</option>`).join('')}</select></label><p class="note">${esc(i.capture.status)} at capture · ${i.capture.required} required states · ${i.capture.missing.length} missing · build ${esc(i.capture.build.slice(0,12)||'unknown')}. Historical evidence; current deployment has not been checked.</p>${i.capture.newerAvailable?'<p class="note">A newer capture is available in the selector.</p>':''}${i.capture.problems.length?`<details><summary>Capture limitations (${i.capture.problems.length})</summary><p>${i.capture.problems.map(esc).join('<br>')}</p></details>`:''}${i.diagnostic?'<p class="chip provisional">Diagnostic image: the requested state was not reached.</p>':''}<div class="chips"><span class="chip">${esc(i.area)}</span>${i.group?`<span class="chip">${esc(i.group)}</span>`:''}<span class="chip">captured ${esc(day(i.captured))} ${esc(clock(i.captured))}</span></div>
+    $('#detail').innerHTML=`${itemHeading(i)}<label>Capture <select id="capture-choice" class="capture-select" aria-label="Capture for this application">${i.capture.choices.map(c=>`<option value="${esc(c.id)}" ${c.id===i.capture.id?'selected':''}>${esc(c.updated)} · ${esc(c.status)} · ${c.states} images · ${esc(c.id)}</option>`).join('')}</select></label><p class="note">${esc(i.capture.status)} at capture · ${i.capture.required} required states · ${i.capture.missing.length} missing · build ${esc(i.capture.build.slice(0,12)||'unknown')}. Historical evidence; current deployment has not been checked.</p>${i.capture.newerAvailable?'<p class="note">A newer capture is available in the selector.</p>':''}${i.capture.problems.length?`<details><summary>Capture limitations (${i.capture.problems.length})</summary><p>${i.capture.problems.map(esc).join('<br>')}</p></details>`:''}${i.diagnostic?'<p class="chip provisional">Diagnostic image: the requested state was not reached.</p>':''}<div class="chips"><span class="chip">${esc(i.area)}</span>${i.group?`<span class="chip">${esc(i.group)}</span>`:''}<span class="chip">captured ${esc(day(i.captured))} ${esc(clock(i.captured))}</span></div>
       <p class="note">${esc(i.id)}${i.viewport?` · ${i.viewport.width} × ${i.viewport.height}`:''}</p>${i.description?`<p><strong>Scenario setup:</strong> ${esc(i.description)}</p>`:''}${i.note?`<p>${esc(i.note)}</p>`:''}<p class="note">Screen ${cursor+1} of ${all.length} · <kbd>j</kbd> <kbd>k</kbd> next and previous · <kbd>Enter</kbd> full size</p>
       <p class="note">Image: ${esc(i.change)}${i.capture.previousCapture?` compared with ${esc(day(i.capture.previousCapture.updated))} ${esc(clock(i.capture.previousCapture.updated))} · build ${esc(i.capture.previousCapture.build.slice(0,12))}`:''}. ${i.duplicateOf?`Identical screenshot also shown by ${esc(i.duplicateOf)}.`:''}</p>
       ${i.src?`<div class="acts"><button data-screen-status="inspected">Mark inspected</button><button data-screen-status="attention">Needs attention</button><button data-screen-status="bookmark">Bookmark</button>${i.human?'<button id="clear-screen-note">Clear inspection</button>':''}<span class="note">${esc(i.human?.status||'Not inspected')}</span></div><textarea id="screen-note" aria-label="Screen note" placeholder="Note about this captured state">${esc(i.human?.note||'')}</textarea><p id="screen-note-status" role="status"></p><figure class="screen" data-shot="${cursor}"><img src="${esc(i.src)}" alt="${esc(i.title)}"></figure>`:'<p>No screenshot was captured for this state.</p>'}
@@ -225,7 +234,7 @@ function detail(){if(view.kind==='screens'&&coverageOverview){showCoverage();ret
     ${o.verifierReason?`<dt>Verifier</dt><dd>${esc(o.verifierReason)}</dd>`:''}${o.steps&&o.steps.length?`<dt>Steps</dt><dd>${esc(o.steps.join(' → '))}</dd>`:''}${o.states&&o.states.length?`<dt>States</dt><dd>${esc(o.states.join(', '))}</dd>`:''}</dl></div>`).join('');
   const aspects=i.aspects?`<table>${Object.entries(i.aspects).map(([k,a])=>`<tr><td>${esc(k)}</td><td><span class="chip ${a.status==='acceptable'?'passed':a.status==='not-applicable'?'':'raised'}">${esc(a.status)}</span></td><td>${esc(a.observation)}</td></tr>`).join('')}</table>`:'';
   const decision=i.kind==='decision';
-  $('#detail').innerHTML=`<h2>${esc(i.title)}</h2><div class="chips">${chips(i)}</div><p${decision?' class="question"':''}>${esc(i.summary)}</p>${i.note?`<p class="note">${esc(i.note)}</p>`:''}
+  $('#detail').innerHTML=`${itemHeading(i)}<div class="chips">${chips(i)}</div><p${decision?' class="question"':''}>${esc(i.summary)}</p>${i.note?`<p class="note">${esc(i.note)}</p>`:''}
     ${decision&&(i.problems||[]).length?`<p class="note">Not ready to decide: ${esc(i.problems.join('; '))}.</p>`:''}
     ${decision?`${i.background?`<p>${esc(i.background)}</p>`:''}${steps(i.images||[])}`:''}
     ${matches}${choices}${options?`<div class="opts">${options}</div>`:''}<div class="acts">${acts}</div>${linked}
@@ -257,7 +266,7 @@ function saveScreenNote(i,change){
   });
   return screenNoteWrites;
 }
-function render(){nav();list();detail();}
+function render(){if(typeof testMode!=='undefined'&&testMode)return;nav();list();detail();}
 async function post(body){INDEX.answers=await api('/api/answer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   // Matches depend on every answer, so reviews read before this one are read again when opened.
   const id=view.kind==='run'?view.id:null;RUNS={};if(id)RUNS[id]=await api('/api/run?id='+encodeURIComponent(id));
@@ -269,9 +278,9 @@ async function clear(){const i=items()[cursor];if(!i||i.kind==='screen')return;a
 async function link(issue){const i=items()[cursor];if(!i||!issue)return;try{await post({id:i.id,link:issue});}catch(e){alert('Link not saved: '+e.message);}render();}
 function enlarge(n){
   if(view.kind==='screens'){const all=items();if(!all.length)return;cursor=(n+all.length)%all.length;shot=cursor;list();detail();
-    const s=all[cursor];if(!s.src){close();return;}$('#lightbox img').src=s.src;$('#image-caption').textContent=`${s.area} · ${s.title}${s.note?'. '+s.note:''}  ·  ←/→ to step, Esc to close`;$('#lightbox').classList.add('on');return;}
+    const s=all[cursor];if(!s.src){close();return;}$('#image-position').textContent=itemPosition();$('#lightbox img').src=s.src;$('#image-caption').textContent=`${s.area} · ${s.title}${s.note?'. '+s.note:''}  ·  ←/→ to step, Esc to close`;$('#lightbox').classList.add('on');return;}
   const i=items()[cursor];if(!i||!(i.images||[]).length)return;shot=(n+i.images.length)%i.images.length;
-  $('#lightbox img').src=i.images[shot].src;const s=i.images[shot];$('#image-caption').textContent=(s.caption?`${s.label}. ${s.caption}`:s.label)+'  ·  ←/→ to step, Esc to close';$('#lightbox').classList.add('on');}
+  $('#image-position').textContent=itemPosition();$('#lightbox img').src=i.images[shot].src;const s=i.images[shot];$('#image-caption').textContent=(s.caption?`${s.label}. ${s.caption}`:s.label)+'  ·  ←/→ to step, Esc to close';$('#lightbox').classList.add('on');}
 function close(){$('#lightbox').classList.remove('on');$('#answers').classList.remove('on');shot=-1;}
 function answerText(){
   return Object.entries(A().issues).map(([id,v])=>{const d=INDEX.decisions.find(x=>x.id===id);const n=Object.values(A().links).filter(l=>l.issue===id).length;
@@ -282,6 +291,7 @@ $('#actual-size').onclick=()=>{const actual=$('#lightbox').classList.toggle('act
 $('#answersButton').onclick=()=>{$('#answers textarea').value=answerText();$('#answers').classList.add('on');};
 $('#answersCopy').onclick=async()=>{const t=$('#answers textarea');t.select();try{await navigator.clipboard.writeText(t.value);}catch(e){document.execCommand('copy');}$('#answersCopy').textContent='Copied';};
 document.addEventListener('keydown',e=>{
+  if(typeof testMode!=='undefined'&&testMode)return;
   if($('#answers').classList.contains('on')){if(e.key==='Escape')close();return;}
   if(e.target.tagName==='TEXTAREA'){if(e.key==='Escape')e.target.blur();return;}
   if($('#lightbox').classList.contains('on')){if(['Escape','Enter',' '].includes(e.key))close();else if(e.key==='ArrowRight')enlarge(shot+1);else if(e.key==='ArrowLeft')enlarge(shot-1);e.preventDefault();return;}
@@ -297,5 +307,6 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='h'){hide=!hide;cursor=0;render();}else return;e.preventDefault();});
 load().catch(e=>{$('#summary').textContent='Could not load reviews: '+e.message;});
 </script>
+<script src="/test-monitor.js"></script>
 </body>
 </html>

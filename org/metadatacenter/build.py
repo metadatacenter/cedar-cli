@@ -177,9 +177,9 @@ def build_input_roots(plan):
 JAVA_DEVELOPMENT_INPUTS = ('bin',)
 # A frontend build also reads the frontend inventory and runs the controller and build scripts.
 FRONTEND_DEVELOPMENT_INPUTS = JAVA_DEVELOPMENT_INPUTS + (
-    'ops/frontend-train.json', 'ops/frontend_inventory.py', 'ops/frontend_payload.py',
-    'ops/cedar-services.sh', 'ops/frontend_reactor_runtime.py', 'ops/frontend_ready.py',
-    'ops/build-native-split-frontend.sh', 'ops/write-native-frontend-build-info.mjs',
+    'ops/build/frontend-train.json', 'ops/build/frontend_inventory.py', 'ops/build/frontend_payload.py',
+    'ops/runtime/cedar-services.sh', 'ops/runtime/frontend_reactor_runtime.py', 'ops/runtime/frontend_ready.py',
+    'ops/build/build-native-split-frontend.sh', 'ops/build/write-native-frontend-build-info.mjs',
 )
 
 
@@ -356,14 +356,14 @@ def java(dry_run: bool = typer.Option(False, help="Dry run"),
     require_integration_tags(tests, dry_run, dump_plan)
     GlobalContext.mark_global_task_type(TaskType.BUILD)
     plan = Plan("Build java")
+    if tests:
+        BuildPlanner.require_corpus(plan)
     BuildPlanner.parent(plan)
     try:
         BuildPlanner.libraries_and_project(plan)
     except PlanError as error:
         console.print(str(error), markup=False, soft_wrap=True)
         raise typer.Exit(1) from error
-    if tests:
-        BuildPlanner.corpus_verifiers(plan)
     BuildPlanner.clients(plan)
     execute_java_build(plan, dry_run, dump_plan, coverage_gate=True)
 
@@ -419,12 +419,12 @@ def run_frontends(*, dry_run=False, dump_plan=False, reuse=True, deploy=False, u
             with timing.phase('served bundle verification'):
                 home = Path(Util.cedar_home)
                 record = json.loads((home / '.reactor/builds' / (selection.evidence + '.json')).read_text())
-                config = json.loads((home / 'cedar-development/ops/frontend-train.json').read_text())
+                config = json.loads((home / 'cedar-development/ops/build/frontend-train.json').read_text())
                 applications = {frontend['repository'] for frontend in config['frontends']}
                 for repository in record['repositories']:
                     if Path(repository).parts[0] not in applications:
                         continue
-                    subprocess.run([sys.executable, str(home / 'cedar-development/ops/frontend_reactor_runtime.py'),
+                    subprocess.run([sys.executable, str(home / 'cedar-development/ops/runtime/frontend_reactor_runtime.py'),
                                     'verify', str(home), str(home / repository)], check=True)
             with timing.phase('whole-stack smoke'):
                 code = run_smoke(rest_workers=4 if current_context().settings.build_workers >= 12 else None)
@@ -475,14 +475,14 @@ def build_all(dry_run: bool = typer.Option(False, help="Dry run"),
     require_design_token_adoption(tests, dry_run, dump_plan)
     GlobalContext.mark_global_task_type(TaskType.BUILD)
     plan = Plan("Build all")
+    if tests:
+        BuildPlanner.require_corpus(plan)
     BuildPlanner.parent(plan)
     try:
         BuildPlanner.libraries_and_project(plan)
     except PlanError as error:
         console.print(str(error), markup=False, soft_wrap=True)
         raise typer.Exit(1) from error
-    if tests:
-        BuildPlanner.corpus_verifiers(plan)
     BuildPlanner.clients(plan)
     BuildPlanner.frontends(plan, verification=tests)
     selection = execute_java_build(plan, dry_run, dump_plan, coverage_gate=True)

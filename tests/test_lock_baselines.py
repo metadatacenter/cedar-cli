@@ -34,8 +34,9 @@ class LockBaselineTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
         config = {"registry": "https://nexus.example/npm/", "auditBaselines": baselines}
-        (ops / "frontend-train.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-        return ops / "frontend-train.json"
+        (ops / "build/frontend-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (ops / "build/frontend-train.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        return ops / "build/frontend-train.json"
 
     def _baseline(self, repository, lock, content, **counts):
         values = {"low": 0, "moderate": 0, "high": 0, "critical": 0}

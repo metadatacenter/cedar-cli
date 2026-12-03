@@ -68,7 +68,7 @@ def frontend_sizes(
     from pathlib import Path
     from org.metadatacenter.util.InvocationContext import invocation_environment
     environment = invocation_environment()
-    command = [sys.executable, str(Path(environment['CEDAR_HOME']) / 'cedar-development/ops/frontend_payload.py')]
+    command = [sys.executable, str(Path(environment['CEDAR_HOME']) / 'cedar-development/ops/build/frontend_payload.py')]
     for flag, value in [('--surface', surface), ('--root', root), ('--report', report)]:
         if value:
             command += [flag, value]

@@ -388,7 +388,7 @@ class ModeManager:
 
     @classmethod
     def running_native_services(cls):
-        controller = cls.cedar_home() / "cedar-development" / "ops" / "cedar-services.sh"
+        controller = cls.cedar_home() / "cedar-development" / "ops" / "runtime" / "cedar-services.sh"
         if not controller.is_file():
             return set()
         environment = {
@@ -413,7 +413,7 @@ class ModeManager:
 
     @classmethod
     def host_infrastructure_listeners(cls):
-        controller = cls.cedar_home() / "cedar-development" / "ops" / "cedar-services.sh"
+        controller = cls.cedar_home() / "cedar-development" / "ops" / "runtime" / "cedar-services.sh"
         if not controller.is_file():
             return set()
         environment = {
@@ -498,7 +498,7 @@ class ModeManager:
                 cls.require_profile_invariants(environment, profile or cls.require_profile())
             environments[surface] = environment
 
-        native_controller = cls.cedar_home() / "cedar-development" / "ops" / "cedar-services.sh"
+        native_controller = cls.cedar_home() / "cedar-development" / "ops" / "runtime" / "cedar-services.sh"
         if "native" in surfaces and not native_controller.is_file():
             raise ModeError(f"Native service controller does not exist: {native_controller}")
 
