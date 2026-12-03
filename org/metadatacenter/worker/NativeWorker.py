@@ -1,4 +1,5 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment
+from contextlib import nullcontext
 import os
 import re
 import shlex
@@ -8,6 +9,7 @@ from typing import Iterable
 from rich.console import Console
 
 from org.metadatacenter.util.Util import Util
+from org.metadatacenter.util.local_stack_lock import local_stack
 from org.metadatacenter.worker.ServerWorker import ServerWorker
 from org.metadatacenter.worker.Worker import Worker
 
@@ -33,6 +35,15 @@ class NativeWorker(Worker):
     refresh_stale_dependencies = False
 
     @staticmethod
+    def lifecycle_lock():
+        """Coordinate native mutations with deployment, smoke and capture in other processes.
+
+        Aggregate commands and the reactor can already own this reentrant lock. Read-only
+        controller calls do not take it, so health/status stay available while a holder works.
+        """
+        return local_stack(Util.cedar_home or invocation_environment()["CEDAR_HOME"], console.print)
+
+    @staticmethod
     def controller_path() -> str:
         cedar_home = Util.cedar_home or invocation_environment()["CEDAR_HOME"]
         return os.path.join(cedar_home, "cedar-development", "ops", "runtime", "cedar-services.sh")
@@ -55,10 +66,11 @@ class NativeWorker(Worker):
             command = f"CEDAR_FRONTEND_READY_ORIGIN=public {command}"
         if refresh_dependencies or cls.refresh_stale_dependencies:
             command = f"CEDAR_REFRESH_STALE_DEPENDENCIES=1 {command}"
-        return Worker.execute_generic_shell_commands(
-            [command], title=title or f"Native CEDAR: {action}",
-            show_command=show_command, echo_streams=echo_streams,
-            show_title=show_title)
+        with cls.lifecycle_lock() if action in {'start', 'stop', 'restart', 'run-one'} else nullcontext():
+            return Worker.execute_generic_shell_commands(
+                [command], title=title or f"Native CEDAR: {action}",
+                show_command=show_command, echo_streams=echo_streams,
+                show_title=show_title)
 
     @classmethod
     def infrastructure_ports(cls) -> dict:

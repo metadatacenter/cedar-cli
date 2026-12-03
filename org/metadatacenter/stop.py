@@ -33,14 +33,16 @@ app.add_typer(stop_microservice.app, name="microservice")
 
 @app.command("all")
 def all_all():
-    exit_on_failure(NativeWorker.stop())
-    exit_on_failure(StopInfrastructureWorker.all())
+    with NativeWorker.lifecycle_lock():
+        exit_on_failure(NativeWorker.stop())
+        exit_on_failure(StopInfrastructureWorker.all())
 
 
 @app.command("backends")
 def backend_all():
-    exit_on_failure(StopMicroserviceWorker.all())
-    exit_on_failure(StopInfrastructureWorker.all())
+    with NativeWorker.lifecycle_lock():
+        exit_on_failure(StopMicroserviceWorker.all())
+        exit_on_failure(StopInfrastructureWorker.all())
 
 
 @app.command("infra")

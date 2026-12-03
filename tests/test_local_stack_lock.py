@@ -40,7 +40,7 @@ class LocalStackLockTest(unittest.TestCase):
                 with local_stack(home, reports.append):
                     # The holder keeps it for 1.5 s after saying so, and this waited that out.
                     self.assertGreater(time.monotonic() - asked, 1.0)
-                self.assertEqual([f"Waiting for PID {holder.pid} to finish its local deployment or smoke."],
+                self.assertEqual([f"Waiting for PID {holder.pid} to finish its local stack operation."],
                                  reports)
             finally:
                 holder.kill()
