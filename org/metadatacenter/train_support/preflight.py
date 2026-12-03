@@ -32,9 +32,9 @@ def _configuration_summary():
         raise ValueError('CEDAR_HOME is not set')
     ops = Path(cedar_home) / 'cedar-development' / 'ops'
     try:
-        build = json.loads((ops / 'build-train.json').read_text(encoding='utf-8'))
-        frontend = json.loads((ops / 'frontend-train.json').read_text(encoding='utf-8'))
-        docker = json.loads((ops / 'docker-train.json').read_text(encoding='utf-8'))
+        build = json.loads((ops / 'build/build-train.json').read_text(encoding='utf-8'))
+        frontend = json.loads((ops / 'build/frontend-train.json').read_text(encoding='utf-8'))
+        docker = json.loads((ops / 'build/docker-train.json').read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f'cannot read build-train configuration: {error}') from error
 
@@ -148,7 +148,7 @@ def _publication_targets_preflight():
             'Nexus credentials are unavailable; set BMIR_NEXUS_USERNAME and '
             'BMIR_NEXUS_PASSWORD or configure server bmir-nexus-releases in '
             '~/.m2/settings.xml')
-    controller = Path(cedar_home) / 'cedar-development' / 'ops' / 'build_train.py'
+    controller = Path(cedar_home) / 'cedar-development' / 'ops' / 'build' / 'build_train.py'
     if not controller.is_file():
         raise ValueError(f'build-train controller is missing: {controller}')
     try:
@@ -273,7 +273,7 @@ def _anonymous_source_readability_preflight(source=None, max_workers=12):
         raise ValueError('CEDAR_HOME is not set')
     ops = Path(cedar_home) / 'cedar-development' / 'ops'
     try:
-        build = json.loads((ops / 'build-train.json').read_text(encoding='utf-8'))
+        build = json.loads((ops / 'build/build-train.json').read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f'cannot read build-train configuration: {error}') from error
     organization = build.get('organization')
@@ -320,7 +320,7 @@ def _local_configuration_preflight():
     cedar_home = Util.cedar_home or invocation_environment().get('CEDAR_HOME')
     if not cedar_home:
         raise ValueError('CEDAR_HOME is not set')
-    controller = Path(cedar_home) / 'cedar-development' / 'ops' / 'build_train.py'
+    controller = Path(cedar_home) / 'cedar-development' / 'ops' / 'build' / 'build_train.py'
     try:
         result = subprocess.run(
             [sys.executable, str(controller), 'validate-local',

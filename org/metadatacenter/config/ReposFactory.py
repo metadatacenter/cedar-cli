@@ -118,7 +118,7 @@ class ReposFactory:
                             is_frontend=True,
                             build_command_list=['npm ci'],
                             server_build_command_list=[
-                                'bash "$CEDAR_HOME/cedar-development/ops/build-native-split-frontend.sh" editor']))
+                                'bash "$CEDAR_HOME/cedar-development/ops/build/build-native-split-frontend.sh" editor']))
 
         # The split frontends use the ordinary platform release and Nexus publication path. Their
         # native static-payload build remains explicit because nginx serves these repositories
@@ -128,12 +128,12 @@ class ReposFactory:
                             build_command_list=['npm ci', 'npm run build'],
                             publish_command_list=[NPM_PUBLISH],
                             server_build_command_list=[
-                                'bash "$CEDAR_HOME/cedar-development/ops/build-native-split-frontend.sh" workspace']))
+                                'bash "$CEDAR_HOME/cedar-development/ops/build/build-native-split-frontend.sh" workspace']))
         repos.add_repo(Repo("cedar-template-designer", RepoType.ANGULAR_JS, [V.PACKAGE_OWN],
                             is_frontend=True,
                             build_command_list=['npm ci'],
                             server_build_command_list=[
-                                'bash "$CEDAR_HOME/cedar-development/ops/build-native-split-frontend.sh" designer']))
+                                'bash "$CEDAR_HOME/cedar-development/ops/build/build-native-split-frontend.sh" designer']))
 
         monitoring_multi = Repo("cedar-monitoring", RepoType.MULTI, [], is_frontend=True)
         monitoring_src = Repo("cedar-monitoring-src", RepoType.ANGULAR,

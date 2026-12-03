@@ -74,7 +74,8 @@ class Estate:
         (ops / "e2e" / "rest" / "allowed-skips.json").write_text(json.dumps(ALLOWED_SKIPS), encoding="utf-8")
         (ops / "e2e" / "browser-steps.json").write_text(json.dumps(BROWSER_STEPS), encoding="utf-8")
         (ops / "e2e" / "journey-scenarios.json").write_text(json.dumps(JOURNEY_SCENARIOS), encoding="utf-8")
-        (ops / "build-train.json").write_text(json.dumps({"repositories": list(REPOSITORIES)}),
+        (ops / "build/build-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (ops / "build/build-train.json").write_text(json.dumps({"repositories": list(REPOSITORIES)}),
                                               encoding="utf-8")
         for name in REPOSITORIES:
             remote = root / "remotes" / f"{name}.git"

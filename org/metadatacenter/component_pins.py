@@ -45,7 +45,7 @@ from org.metadatacenter.util.Util import Util
 
 console = Console()
 
-CONFIG = Path("cedar-development") / "ops" / "frontend-train.json"
+CONFIG = Path("cedar-development") / "ops" / "build" / "frontend-train.json"
 
 # A component's version is either a plain base version or that base with a development suffix
 # naming the day and the commit it was built from.

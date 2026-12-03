@@ -54,7 +54,7 @@ class ArtifactServiceKeyTest(unittest.TestCase):
                     self.assertNotIn(supplied, result.output)
 
     def test_native_processes_receive_only_the_credentials_they_need(self):
-        controller = Path(__file__).resolve().parents[2] / 'cedar-development/ops/cedar-services.sh'
+        controller = Path(__file__).resolve().parents[2] / 'cedar-development/ops/runtime/cedar-services.sh'
         with tempfile.TemporaryDirectory() as directory:
             environment = {'PATH': '/usr/bin:/bin', 'CEDAR_HOME': directory,
                            'CEDAR_SERVICES_INSPECT_ONLY': 'true', 'CEDAR_SERVICES_LIBRARY_ONLY': 'true',

@@ -66,9 +66,13 @@ class ReleasePlanner:
             raise ReleaseError("train source manifest has no cedar-development revision")
         url = (
             "https://raw.githubusercontent.com/metadatacenter/cedar-development/"
-            f"{revision}/ops/{filename}"
+            f"{revision}/ops/build/{filename}"
         )
-        result = self.http.read_json(url)
+        result = self.http.read_json(url, missing_ok=True)
+        if result is None:
+            # Immutable trains captured before the ops reorganization retain the old layout.
+            url = url.replace(f"/ops/build/{filename}", f"/ops/{filename}")
+            result = self.http.read_json(url)
         assert result is not None
         config, content = result
         return config, url, _sha256(content)

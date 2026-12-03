@@ -112,8 +112,10 @@ def fake_home(directory, repositories=HEADS):
     (ops / "e2e" / "rest" / "allowed-skips.json").write_text(json.dumps(ALLOWED_SKIPS), encoding="utf-8")
     (ops / "e2e" / "browser-steps.json").write_text(json.dumps(BROWSER_STEPS), encoding="utf-8")
     (ops / "e2e" / "journey-scenarios.json").write_text(json.dumps(JOURNEY_SCENARIOS), encoding="utf-8")
-    (ops / "cedar-services.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-    (ops / "build-train.json").write_text(json.dumps({
+    (ops / "runtime/cedar-services.sh").parent.mkdir(parents=True, exist_ok=True)
+    (ops / "runtime/cedar-services.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (ops / "build/build-train.json").parent.mkdir(parents=True, exist_ok=True)
+    (ops / "build/build-train.json").write_text(json.dumps({
         "organization": "metadatacenter",
         "sourceBranch": "develop",
         "repositories": list(repositories),
@@ -152,7 +154,7 @@ def write_frontend_build(home, sources, dirty=(), packages=(), applications=()):
     (store / "builds" / f"{build}.json").write_text(json.dumps({"schemaVersion": 1, "packages": selected, "repositories": {
         repository: {"source": {"revision": head, "dirty": repository in dirty, "sourceSha256": "0" * 64}}
         for repository, head in dict(sources).items()}}), encoding="utf-8")
-    inventory = Path(home) / "cedar-development" / "ops" / "frontend-train.json"
+    inventory = Path(home) / "cedar-development" / "ops" / "build" / "frontend-train.json"
     inventory.parent.mkdir(parents=True, exist_ok=True)
     inventory.write_text(json.dumps({"frontends": [{"repository": name} for name in applications]}),
                          encoding="utf-8")
@@ -344,7 +346,7 @@ def search_runner(payload=None, exit_code=0):
 
 def runner_for(home, *, tsv=HEALTHY_TSV, heads=HEADS, dirty=(), rest=None, browser=None,
                split=None, search=None, cleared=None):
-    controller = str(home / "cedar-development" / "ops" / "cedar-services.sh")
+    controller = str(home / "cedar-development" / "ops" / "runtime" / "cedar-services.sh")
 
     def status(_args, kwargs):
         repository = Path(kwargs["cwd"]).name
@@ -1644,7 +1646,7 @@ class ChangesDuringRunTest(unittest.TestCase):
         restarted = HEALTHY_TSV.replace("resource\t101", "resource\t999")
 
         def change(home, runner):
-            controller = str(home / "cedar-development" / "ops" / "cedar-services.sh")
+            controller = str(home / "cedar-development" / "ops" / "runtime" / "cedar-services.sh")
             runner.answers.insert(0, ((controller, "status-tsv"), self._after_tiers(
                 runner, FakeResult(stdout=HEALTHY_TSV), FakeResult(stdout=restarted))))
         with tempfile.TemporaryDirectory() as directory:
@@ -1892,7 +1894,7 @@ class ServedBundleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             self._workspace(home)
-            (home / "cedar-development" / "ops" / "frontend-train.json").unlink()
+            (home / "cedar-development" / "ops" / "build" / "frontend-train.json").unlink()
             self.assertIn("frontend inventory cannot be read", self._findings(home)[0][0])
 
 
@@ -2057,7 +2059,7 @@ class TrainRunTest(unittest.TestCase):
             self.assertEqual(["cedar-infra-keycloak", "cedar-server-resource", "cedar-frontend-workspace"],
                              [image["image"] for image in report["subject"]["images"]])
             self.assertEqual([], train_findings_for(report, home, state))
-            self.assertEqual([], runner.commands(str(home / "cedar-development" / "ops" / "cedar-services.sh")))
+            self.assertEqual([], runner.commands(str(home / "cedar-development" / "ops" / "runtime" / "cedar-services.sh")))
             browser = next(kwargs for args, kwargs in runner.calls if args == ["npm", "run", "smoke"])
             self.assertEqual("2.0.40-dev.20261122.gabc.t1200", browser["env"]["CEDAR_EXPECT_CEE_VERSION"])
 

@@ -154,7 +154,8 @@ class WorkspaceTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         config = self.root / "cedar-development" / "ops"
         config.mkdir(parents=True)
-        (config / "frontend-train.json").write_text(json.dumps(CONFIG))
+        (config / "build/frontend-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (config / "build/frontend-train.json").write_text(json.dumps(CONFIG))
 
         self.component = self._repo("cedar-embeddable-designer", {
             "name": "cedar-embeddable-designer", "version": "0.1.0-dev.20260916.aaaaaaaa"})
@@ -273,7 +274,7 @@ class WorkspaceTest(unittest.TestCase):
         (self.host / 'package.json').rename(nested / 'package.json')
         subprocess.run(['git', '-C', str(self.host), 'add', '.'], check=True)
         subprocess.run(['git', '-C', str(self.host), 'commit', '-qm', 'Nest frontend'], check=True)
-        config_path = self.root / 'cedar-development/ops/frontend-train.json'
+        config_path = self.root / 'cedar-development/ops/build/frontend-train.json'
         config = json.loads(config_path.read_text())
         consumer = config['components'][0]['consumers'][0]
         consumer['manifest'] = 'frontend-src/package.json'
@@ -345,7 +346,7 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIn("Commit those changes first", str(refused.exception))
 
     def test_a_workspace_with_no_declared_components_is_refused(self):
-        (self.root / "cedar-development" / "ops" / "frontend-train.json").write_text("{}")
+        (self.root / "cedar-development" / "ops" / "build" / "frontend-train.json").write_text("{}")
 
         with self.assertRaises(ComponentPinError):
             declared(str(self.root))
@@ -524,7 +525,8 @@ class FollowedComponentTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         config = self.root / "cedar-development" / "ops"
         config.mkdir(parents=True)
-        (config / "frontend-train.json").write_text(json.dumps(FOLLOWED))
+        (config / "build/frontend-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (config / "build/frontend-train.json").write_text(json.dumps(FOLLOWED))
         WorkspaceTest._repo(self, "cedar-model-typescript-library", {
             "name": "cedar-model-typescript-library", "version": "1.0.13-dev.20260915.5cbf9da"})
         WorkspaceTest._repo(self, "cedar-embeddable-editor", {
@@ -565,7 +567,7 @@ class FollowedComponentTest(unittest.TestCase):
             ["dependencies"]["cedar-model-typescript-library"])
 
     def test_a_followed_component_needs_a_reference_rather_than_a_package_to_build(self):
-        config = self.root / "cedar-development" / "ops" / "frontend-train.json"
+        config = self.root / "cedar-development" / "ops" / "build" / "frontend-train.json"
         payload = json.loads(config.read_text())
         del payload["components"][0]["reference"]
         config.write_text(json.dumps(payload))
@@ -643,7 +645,8 @@ class CiPublishedComponentTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         config = self.root / "cedar-development" / "ops"
         config.mkdir(parents=True)
-        (config / "frontend-train.json").write_text(json.dumps(CI_PUBLISHED))
+        (config / "build/frontend-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (config / "build/frontend-train.json").write_text(json.dumps(CI_PUBLISHED))
         self.tokens = WorkspaceTest._repo(self, "cedar-design-tokens", {
             "name": "@org.metadatacenter/cedar-design-tokens", "version": "0.1.0-dev.20261001.aaaaaaaa"})
         self.cee = WorkspaceTest._repo(self, "cedar-embeddable-editor", {
@@ -815,7 +818,8 @@ class ChainedComponentTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         config = self.root / "cedar-development" / "ops"
         config.mkdir(parents=True)
-        (config / "frontend-train.json").write_text(json.dumps(TWO_COMPONENTS))
+        (config / "build/frontend-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (config / "build/frontend-train.json").write_text(json.dumps(TWO_COMPONENTS))
         for name, package in (
                 ("cedar-design-tokens", {"name": "@org.metadatacenter/cedar-design-tokens",
                                          "version": "0.1.0-dev.20261001.aaaaaaaa"}),
@@ -883,7 +887,8 @@ class ModelFollowsItsHeadTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         config = self.root / "cedar-development" / "ops"
         config.mkdir(parents=True)
-        (config / "frontend-train.json").write_text(json.dumps(MODEL_FOLLOWS_HEAD))
+        (config / "build/frontend-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (config / "build/frontend-train.json").write_text(json.dumps(MODEL_FOLLOWS_HEAD))
         self.model = WorkspaceTest._repo(self, "cedar-model-typescript-library", {
             "name": "cedar-model-typescript-library", "version": "1.0.16-dev.20260926.aafcfc6"})
         self.cee = WorkspaceTest._repo(self, "cedar-embeddable-editor", {

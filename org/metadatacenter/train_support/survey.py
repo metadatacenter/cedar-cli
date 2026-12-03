@@ -44,7 +44,7 @@ def _open_work():
         raise ValueError('CEDAR_HOME is not set')
     ops = Path(cedar_home) / 'cedar-development' / 'ops'
     try:
-        build = json.loads((ops / 'build-train.json').read_text(encoding='utf-8'))
+        build = json.loads((ops / 'build/build-train.json').read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f'cannot read build-train configuration: {error}') from error
 
@@ -84,7 +84,7 @@ def _source_alignment(max_workers=12):
         raise ValueError('CEDAR_HOME is not set')
     ops = Path(cedar_home) / 'cedar-development' / 'ops'
     try:
-        build = json.loads((ops / 'build-train.json').read_text(encoding='utf-8'))
+        build = json.loads((ops / 'build/build-train.json').read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f'cannot read build-train configuration: {error}') from error
 
@@ -236,7 +236,7 @@ def source_ci_survey(source=None, reporter=None):
         raise ValueError('CEDAR_HOME is not set')
     ops = Path(cedar_home) / 'cedar-development' / 'ops'
     try:
-        build = json.loads((ops / 'build-train.json').read_text(encoding='utf-8'))
+        build = json.loads((ops / 'build/build-train.json').read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f'cannot read build-train configuration: {error}') from error
     recorded = source.get('repositories', {}) if isinstance(source, dict) else {}
@@ -346,7 +346,7 @@ def main_ahead_survey(repositories=None):
     if repositories is None:
         ops = Path(cedar_home) / 'cedar-development' / 'ops'
         try:
-            build = json.loads((ops / 'build-train.json').read_text(encoding='utf-8'))
+            build = json.loads((ops / 'build/build-train.json').read_text(encoding='utf-8'))
         except (OSError, json.JSONDecodeError) as error:
             raise ValueError(f'cannot read build-train configuration: {error}') from error
         repositories = build.get('repositories', [])

@@ -730,7 +730,7 @@ def test_the_baseline_refresh_commits_only_its_file_and_waits_for_a_platform_rel
     git(development, "config", "user.email", "release@example.org")
     git(development, "config", "user.name", "Release")
     git(development, "checkout", "-b", "develop")
-    _write_json(development / "ops/frontend-train.json", {"auditBaselines": []})
+    _write_json(development / "ops/build/frontend-train.json", {"auditBaselines": []})
     (development / "other.md").write_text("one\n")
     git(development, "add", "-A")
     git(development, "commit", "-m", "Initial")
@@ -743,7 +743,7 @@ def test_the_baseline_refresh_commits_only_its_file_and_waits_for_a_platform_rel
     active = {"value": True}
 
     def refresh(repositories):
-        _write_json(development / "ops/frontend-train.json", {"auditBaselines": repositories})
+        _write_json(development / "ops/build/frontend-train.json", {"auditBaselines": repositories})
         return 0
 
     route = _route(world, state, baseline_refresher=refresh, platform_release_active=lambda: active["value"])
@@ -754,7 +754,7 @@ def test_the_baseline_refresh_commits_only_its_file_and_waits_for_a_platform_rel
     finished = route.drive(waiting)
 
     assert finished["evidence"]["baselines"]["changed"]
-    assert json.loads(git(origin, "show", "develop:ops/frontend-train.json")) == {
+    assert json.loads(git(origin, "show", "develop:ops/build/frontend-train.json")) == {
         "auditBaselines": ["cedar-model-typescript-library"]}
     assert git(origin, "show", "develop:other.md") == "one"
     assert (development / "other.md").read_text() == "another session's edit\n"

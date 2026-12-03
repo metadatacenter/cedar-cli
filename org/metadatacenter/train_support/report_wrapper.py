@@ -42,7 +42,7 @@ def wrapper_findings(cedar_home, run=subprocess.run) -> list[str]:
                             "cannot be rehearsed there; remove it")
             continue
         try:
-            written = run([sys.executable, "-c", WRITE_WRAPPER, str(ops), str(directory), REPORT],
+            written = run([sys.executable, "-c", WRITE_WRAPPER, str(ops / "build"), str(directory), REPORT],
                           capture_output=True, text=True, check=False)
             if written.returncode:
                 findings.append(f"the train cannot write its Playwright report wrapper for "

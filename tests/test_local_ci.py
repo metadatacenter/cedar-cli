@@ -196,7 +196,8 @@ def home(tmp_path, monkeypatch):
     git(repository, "fetch", "-q", "origin")
     ops = home / "cedar-development" / "ops"
     ops.mkdir(parents=True)
-    (ops / "local-ci.json").write_text(json.dumps(REGISTRY))
+    (ops / "checks/local-ci.json").parent.mkdir(parents=True, exist_ok=True)
+    (ops / "checks/local-ci.json").write_text(json.dumps(REGISTRY))
     monkeypatch.setenv("CEDAR_LOCAL_CI_DIR", str(tmp_path / "local-ci"))
     return home
 
@@ -275,7 +276,7 @@ def test_legs_that_differ_only_past_a_long_label_run_in_workspaces_of_their_own(
     (repository / ".github" / "workflows" / "ci.yml").write_text(SHARDED)
     git(repository, "commit", "-qam", "Shard the build")
     registry = {**REGISTRY, "repositories": {"cedar-sample": {"jobs": {"ci.yml:build": {}}}}}
-    (home / "cedar-development" / "ops" / "local-ci.json").write_text(json.dumps(registry))
+    (home / "cedar-development" / "ops" / "checks" / "local-ci.json").write_text(json.dumps(registry))
 
     [outcome] = run(home, ["cedar-sample"], post=False, reporter=lambda line: None,
                     revisions={"cedar-sample": "HEAD"}, source_environment=_environment(tmp_path))
@@ -332,7 +333,7 @@ def test_the_registry_must_give_reasons():
 
 
 def test_an_uncovered_repository_is_not_run_and_says_why(home, tmp_path):
-    registry = home / "cedar-development" / "ops" / "local-ci.json"
+    registry = home / "cedar-development" / "ops" / "checks" / "local-ci.json"
     registry.write_text(json.dumps({**REGISTRY, "repositories": {"cedar-sample": {"jobs": {
         "ci.yml:build": {"uncovered": "needs Linux"}, "ci.yml:check": {}}}}}))
     [outcome] = run(home, ["cedar-sample"], post=False, reporter=lambda line: None,
@@ -545,6 +546,7 @@ def test_an_exclusion_holds_against_another_process(tmp_path):
 def test_only_the_opensearch_jobs_run_one_at_a_time():
     """Java test servers and embedded stores take OS-assigned ports; the OpenSearch container does not."""
     registry = json.loads((Path(__file__).resolve().parents[2] / "cedar-development" / "ops" /
+                           "checks" /
                            "local-ci.json").read_text())
     exclusions = {name: profile.get("exclusive") for name, profile in registry["profiles"].items()}
 
@@ -589,7 +591,7 @@ def test_a_repository_under_mcp_runs_its_main_head_as_a_push_to_main(home, tmp_p
     git(repository, "remote", "add", "origin", str(origin))
     registry = {**REGISTRY, "repositories": {"mcp/cedar-sample-mcp": {
         "branch": "main", "jobs": {"ci.yml:test": {}}}}}
-    (home / "cedar-development" / "ops" / "local-ci.json").write_text(json.dumps(registry))
+    (home / "cedar-development" / "ops" / "checks" / "local-ci.json").write_text(json.dumps(registry))
 
     assert Registry(registry).branch("mcp/cedar-sample-mcp") == "main"
     assert Registry(REGISTRY).branch("cedar-sample") == "develop"

@@ -63,8 +63,8 @@ REMEDY = "run cedarcli test e2e against the stack built from this source"
 
 E2E = Path("cedar-development") / "ops" / "e2e"
 REPORTS = E2E / "reports" / "smoke-gate"
-BUILD_TRAIN = Path("cedar-development") / "ops" / "build-train.json"
-CONTROLLER = Path("cedar-development") / "ops" / "cedar-services.sh"
+BUILD_TRAIN = Path("cedar-development") / "ops" / "build" / "build-train.json"
+CONTROLLER = Path("cedar-development") / "ops" / "runtime" / "cedar-services.sh"
 
 HEALTHY = {"healthy"}
 SUMMARY_LIMIT = 5
@@ -779,7 +779,7 @@ def frontend_sources(cedar_home, heads: Mapping[str, str]) -> tuple[list[str], l
     return findings + served, sorted(set(dirty) | set(served_dirty)), build
 
 
-FRONTEND_TRAIN = Path("cedar-development") / "ops" / "frontend-train.json"
+FRONTEND_TRAIN = Path("cedar-development") / "ops" / "build" / "frontend-train.json"
 # A host that keeps its own copy of a component's bundle serves that copy, not the installed
 # package, so each copy must equal the file of the package whose stamp is read.
 SERVED_COPIES = {

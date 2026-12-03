@@ -110,7 +110,7 @@ def _render_next_steps(run: dict) -> None:
     if any(record["package"] == "cee" for record in run["packages"]):
         version = next(record["version"] for record in run["packages"] if record["package"] == "cee")
         _say("Publishing is not deployment. Pin the public CEE in its consumers with:")
-        _say(f"  node $CEDAR_HOME/cedar-development/ops/propagate-cee-release.mjs --apply {version}")
+        _say(f"  node $CEDAR_HOME/cedar-development/ops/release/propagate-cee-release.mjs --apply {version}")
     for record in run["packages"]:
         if record["package"] in ("ced", "cetp"):
             _say(f"Name {PACKAGES[record['package']].title} {record['version']} in the next platform "

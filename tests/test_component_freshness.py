@@ -310,7 +310,8 @@ class ComponentWorkerTest(unittest.TestCase):
     def _train_configuration(self, configuration):
         ops = self.root / "cedar-development" / "ops"
         ops.mkdir(parents=True, exist_ok=True)
-        (ops / "frontend-train.json").write_text(json.dumps(configuration), encoding="utf-8")
+        (ops / "build/frontend-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (ops / "build/frontend-train.json").write_text(json.dumps(configuration), encoding="utf-8")
 
     def test_a_host_pinning_a_component_no_inventory_names_is_a_failure(self):
         """Publishing advances the pins an inventory names, so an omitted host rots in silence.

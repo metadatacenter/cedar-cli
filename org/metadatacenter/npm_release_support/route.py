@@ -886,7 +886,7 @@ class NpmReleaseRoute:
                 "a platform release is active, and committing to cedar-development would move a "
                 "repository its train captured; resume once that release is accepted")
         development = self.home / "cedar-development"
-        path = "ops/frontend-train.json"
+        path = "ops/build/frontend-train.json"
         if self.tools.git(development, "rev-parse", "--abbrev-ref", "HEAD") != "develop":
             raise NpmReleaseError("cedar-development is not on develop")
         if self.tools.git(development, "status", "--porcelain=v1", "--", path):

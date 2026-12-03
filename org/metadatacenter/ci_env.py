@@ -1,7 +1,7 @@
 """The CI environment block each Java repository copies, and whether the copies still agree.
 
 Every Java repository's ci.yml carries a copy of one block of CEDAR_ entries,
-`cedar-development/ops/ci-env-block.yml`, and `ops/check_ci_env.py` compares each copy against it.
+`cedar-development/ops/checks/ci-env-block.yml`, and `ops/checks/check_ci_env.py` compares each copy against it.
 The block holds only what a CI step reads from the process environment. Tests configure CEDAR from
 cedar-test-support-library's baseline, which ignores the process environment, so the block no
 longer restates every variable the servers declare. The script still asks the code which variables
@@ -22,7 +22,7 @@ import sys
 
 console = Console()
 
-SCRIPT = Path("cedar-development") / "ops" / "check_ci_env.py"
+SCRIPT = Path("cedar-development") / "ops" / "checks" / "check_ci_env.py"
 
 
 def _script(cedar_home=None) -> Path:

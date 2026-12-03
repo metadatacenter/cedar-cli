@@ -35,7 +35,7 @@ class NativeWorker(Worker):
     @staticmethod
     def controller_path() -> str:
         cedar_home = Util.cedar_home or invocation_environment()["CEDAR_HOME"]
-        return os.path.join(cedar_home, "cedar-development", "ops", "cedar-services.sh")
+        return os.path.join(cedar_home, "cedar-development", "ops", "runtime", "cedar-services.sh")
 
     @classmethod
     def execute(cls, action: str, services: Iterable[str] = (), title: str = None,

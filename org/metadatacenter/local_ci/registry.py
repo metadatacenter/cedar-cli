@@ -1,6 +1,6 @@
 """The local CI registry: which workflow jobs local CI answers for, and how.
 
-The registry lives beside the train configuration, in `cedar-development/ops/local-ci.json`. It
+The registry lives in `cedar-development/ops/checks/local-ci.json`. It
 never restates a command a workflow runs. For each job it covers it records only what must differ
 on this machine, with a reason for each difference: a step skipped because it publishes or installs
 Linux packages, a step substituted because its port collides with the local stack, extra
@@ -17,7 +17,7 @@ from pathlib import Path
 
 from org.metadatacenter.local_ci.errors import LocalCIError
 
-REGISTRY = Path("cedar-development") / "ops" / "local-ci.json"
+REGISTRY = Path("cedar-development") / "ops" / "checks" / "local-ci.json"
 SCHEMA_VERSION = 1
 DEFAULT_STATUS_CONTEXT = "cedar/local-ci"
 

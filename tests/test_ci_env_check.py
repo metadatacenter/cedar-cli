@@ -86,7 +86,7 @@ def _present():
             return True
 
         def __str__(self):
-            return "/cedar/cedar-development/ops/check_ci_env.py"
+            return "/cedar/cedar-development/ops/checks/check_ci_env.py"
     return Present()
 
 
@@ -96,7 +96,7 @@ def _absent():
             return False
 
         def __str__(self):
-            return "/cedar/cedar-development/ops/check_ci_env.py"
+            return "/cedar/cedar-development/ops/checks/check_ci_env.py"
     return Absent()
 
 

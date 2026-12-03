@@ -367,9 +367,9 @@ class FakeHttp:
         return self.contents[url]
 
     def read_json(self, url, *, missing_ok=False):
-        if url.endswith("/ops/frontend-train.json"):
+        if url.endswith("/ops/build/frontend-train.json"):
             value = self.frontend_config
-        elif url.endswith("/ops/build-train.json"):
+        elif url.endswith("/ops/build/build-train.json"):
             value = self.build_config
         elif "/cedar-embeddable-editor/" in url and url.endswith("/package.json"):
             value = self.cee_source_package
@@ -2113,7 +2113,7 @@ class ReleaseWorkspaceTest(unittest.TestCase):
                 if consumer["repository"] == repository:
                     consumer["revision"] = revisions[repository]
         development = cedar_home / "cedar-development"
-        helper = development / "ops" / "propagate-cee-release.mjs"
+        helper = development / "ops" / "release" / "propagate-cee-release.mjs"
         helper.parent.mkdir(parents=True)
         helper.write_text("// exact train helper\n", encoding="utf-8")
         revisions["cedar-development"] = self._commit_repository(development)
@@ -2297,7 +2297,7 @@ class ReleaseVersionPreparationTest(unittest.TestCase):
             lock = workspace / "frontend" / "package-lock.json"
             lock.parent.mkdir()
             lock.write_text('{"version":"2.9.7-SNAPSHOT"}\n', encoding="utf-8")
-            config = workspace / "cedar-development" / "ops" / "frontend-train.json"
+            config = workspace / "cedar-development" / "ops" / "build" / "frontend-train.json"
             config.parent.mkdir(parents=True)
             config.write_text(json.dumps({"auditBaselines": [{
                 "repository": "frontend", "lock": "package-lock.json",
@@ -6089,12 +6089,12 @@ class ReleaseAcceptanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory) / "next-workspace"
             ops = workspace / "cedar-development" / "ops"
-            ops.mkdir(parents=True)
+            (ops / "build").mkdir(parents=True)
             for name in (
                 "build_train.py", "build-train.json", "frontend-train.json",
                 "docker-train.json",
             ):
-                (ops / name).write_text("{}\n", encoding="utf-8")
+                (ops / "build" / name).write_text("{}\n", encoding="utf-8")
             manifest = manifest_fixture()
             manifest["versionPreparation"] = {
                 "nextDevelopment": {"workspace": str(workspace)},
@@ -6112,7 +6112,7 @@ class ReleaseAcceptanceTest(unittest.TestCase):
                 detail = acceptance._run_development_validator(manifest)
 
         command = run.call_args.args[0]
-        self.assertIn(str(ops / "build-train.json"), command)
+        self.assertIn(str(ops / "build/build-train.json"), command)
         self.assertIn("--expected-source-version", command)
         self.assertIn("2.9.4-SNAPSHOT", command)
         self.assertEqual("true", run.call_args.kwargs["env"]["CI"])
@@ -6877,8 +6877,10 @@ class ReleaseReadinessTest(unittest.TestCase):
         return root, ops
 
     def _write(self, ops, frontend=None, build=None):
-        (ops / "frontend-train.json").write_text(json.dumps(frontend or {}), encoding="utf-8")
-        (ops / "build-train.json").write_text(json.dumps(build or {}), encoding="utf-8")
+        (ops / "build/frontend-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (ops / "build/frontend-train.json").write_text(json.dumps(frontend or {}), encoding="utf-8")
+        (ops / "build/build-train.json").parent.mkdir(parents=True, exist_ok=True)
+        (ops / "build/build-train.json").write_text(json.dumps(build or {}), encoding="utf-8")
 
     def test_a_cee_consumer_manifest_absent_from_the_checkout_is_a_finding(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -6888,7 +6890,7 @@ class ReleaseReadinessTest(unittest.TestCase):
                 "repository": "cedar-workspace",
                 "ceeConsumer": {"manifest": "package.json", "lock": "package-lock.json"},
             }]})
-            frontend = json.loads((ops / "frontend-train.json").read_text())
+            frontend = json.loads((ops / "build/frontend-train.json").read_text())
 
             findings = cee_consumer_findings(root, frontend)
 
@@ -6901,7 +6903,7 @@ class ReleaseReadinessTest(unittest.TestCase):
             entry = {"repository": "cedar-component-demo", "manifest": "a/package.json",
                      "lock": "a/package-lock.json"}
             self._write(ops, frontend={"additionalCeeConsumers": [entry, dict(entry)]})
-            frontend = json.loads((ops / "frontend-train.json").read_text())
+            frontend = json.loads((ops / "build/frontend-train.json").read_text())
 
             findings = cee_consumer_findings(root, frontend)
 

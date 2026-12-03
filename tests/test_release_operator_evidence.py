@@ -18,7 +18,7 @@ class OperatorEvidenceTest(unittest.TestCase):
     def test_intent_runs_remote_survey_and_preserves_remedy(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            config = home / 'cedar-development/ops/build-train.json'
+            config = home / 'cedar-development/ops/build/build-train.json'
             config.parent.mkdir(parents=True)
             config.write_text('{"repositories": ["repo"]}')
             called = []

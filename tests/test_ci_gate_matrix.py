@@ -80,7 +80,8 @@ class CIGateMatrixTest(unittest.TestCase):
     def _home(directory):
         ops = Path(directory) / 'cedar-development' / 'ops'
         ops.mkdir(parents=True)
-        (ops / 'build-train.json').write_text(json.dumps({
+        (ops / 'build/build-train.json').parent.mkdir(parents=True, exist_ok=True)
+        (ops / 'build/build-train.json').write_text(json.dumps({
             'organization': 'metadatacenter', 'sourceBranch': 'develop', 'repositories': ['cedar-a'],
         }), encoding='utf-8')
         folder = Path(directory) / 'cedar-a' / '.github' / 'workflows'

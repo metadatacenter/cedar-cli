@@ -35,7 +35,7 @@ def preflight(intent, *, source=None, environment=None, runner=None, preflight_f
     environment = dict(invocation_environment() if environment is None else environment)
     runner = runner or subprocess.run
     home = Path(environment['CEDAR_HOME'])
-    config = json.loads((home / 'cedar-development/ops/build-train.json').read_text())
+    config = json.loads((home / 'cedar-development/ops/build/build-train.json').read_text())
     revisions = dict((source or {}).get('repositories', {}))
     if not revisions:
         for repository in config['repositories']:

@@ -307,7 +307,8 @@ class BuildTrainTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(Util, 'cedar_home', directory):
             ops = Path(directory) / 'cedar-development' / 'ops'
             ops.mkdir(parents=True)
-            (ops / 'build-train.json').write_text(json.dumps({
+            (ops / 'build/build-train.json').parent.mkdir(parents=True, exist_ok=True)
+            (ops / 'build/build-train.json').write_text(json.dumps({
                 'organization': 'metadatacenter',
                 'sourceBranch': 'develop',
                 'repositories': ['model', 'cee', 'frontend', 'demo'],
@@ -315,7 +316,8 @@ class BuildTrainTest(unittest.TestCase):
                 'phases': [{'name': 'model', 'repository': 'model'}],
                 'requiredArtifacts': ['model'],
             }), encoding='utf-8')
-            (ops / 'frontend-train.json').write_text(json.dumps({
+            (ops / 'build/frontend-train.json').parent.mkdir(parents=True, exist_ok=True)
+            (ops / 'build/frontend-train.json').write_text(json.dumps({
                 'model': {'repository': 'model'},
                 'cee': {'repository': 'cee'},
                 'frontends': [{
@@ -324,7 +326,8 @@ class BuildTrainTest(unittest.TestCase):
                 }],
                 'additionalCeeConsumers': [{'repository': 'demo'}],
             }), encoding='utf-8')
-            (ops / 'docker-train.json').write_text(json.dumps({
+            (ops / 'build/docker-train.json').parent.mkdir(parents=True, exist_ok=True)
+            (ops / 'build/docker-train.json').write_text(json.dumps({
                 'groups': {
                     'javaBase': ['java'],
                     'microserviceBase': ['microservice'],
@@ -460,7 +463,7 @@ class BuildTrainTest(unittest.TestCase):
                 encoding='utf-8',
             )
             cedar_home = Path(directory) / 'CEDAR'
-            controller = cedar_home / 'cedar-development' / 'ops' / 'build_train.py'
+            controller = cedar_home / 'cedar-development' / 'ops' / 'build' / 'build_train.py'
             controller.parent.mkdir(parents=True)
             controller.write_text('# controller\n', encoding='utf-8')
             completed = type('Completed', (), {
@@ -597,7 +600,8 @@ class OpenWorkRefusalTest(unittest.TestCase):
     def _home(self, directory, repositories):
         ops = Path(directory) / 'cedar-development' / 'ops'
         ops.mkdir(parents=True)
-        (ops / 'build-train.json').write_text(json.dumps({
+        (ops / 'build/build-train.json').parent.mkdir(parents=True, exist_ok=True)
+        (ops / 'build/build-train.json').write_text(json.dumps({
             'organization': 'metadatacenter',
             'sourceBranch': 'develop',
             'repositories': repositories,
@@ -648,7 +652,8 @@ class OpenWorkRefusalTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             ops = Path(directory) / 'cedar-development' / 'ops'
             ops.mkdir(parents=True)
-            (ops / 'build-train.json').write_text(json.dumps({
+            (ops / 'build/build-train.json').parent.mkdir(parents=True, exist_ok=True)
+            (ops / 'build/build-train.json').write_text(json.dumps({
                 'organization': 'metadatacenter',
                 'sourceBranch': 'develop',
                 'repositories': ['cedar-not-cloned'],
@@ -797,7 +802,8 @@ class PreflightReportTest(unittest.TestCase):
     def _home(directory, repositories, workflows=()):
         ops = Path(directory) / 'cedar-development' / 'ops'
         ops.mkdir(parents=True)
-        (ops / 'build-train.json').write_text(json.dumps({
+        (ops / 'build/build-train.json').parent.mkdir(parents=True, exist_ok=True)
+        (ops / 'build/build-train.json').write_text(json.dumps({
             'organization': 'metadatacenter',
             'sourceBranch': 'develop',
             'repositories': repositories,
@@ -1350,7 +1356,8 @@ class AnonymousSourceReadabilityTest(unittest.TestCase):
     def _home(self, directory, configuration=None):
         ops = Path(directory) / 'cedar-development' / 'ops'
         ops.mkdir(parents=True)
-        (ops / 'build-train.json').write_text(
+        (ops / 'build/build-train.json').parent.mkdir(parents=True, exist_ok=True)
+        (ops / 'build/build-train.json').write_text(
             json.dumps(self.CONFIGURATION if configuration is None else configuration),
             encoding='utf-8',
         )
@@ -1485,7 +1492,8 @@ class MainAheadSurveyTest(unittest.TestCase):
     def _home(directory, repositories):
         ops = Path(directory) / 'cedar-development' / 'ops'
         ops.mkdir(parents=True, exist_ok=True)
-        (ops / 'build-train.json').write_text(json.dumps({
+        (ops / 'build/build-train.json').parent.mkdir(parents=True, exist_ok=True)
+        (ops / 'build/build-train.json').write_text(json.dumps({
             'organization': 'metadatacenter',
             'sourceBranch': 'develop',
             'repositories': repositories,
