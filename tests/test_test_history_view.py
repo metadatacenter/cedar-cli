@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -171,6 +172,77 @@ def test_new_bundles_reuse_local_evidence_and_keep_old_details_consistent(tmp_pa
         bundle.write_bytes(b'corrupted')
         assert json.loads(view.index())['warnings']
         assert decode.call_count == 3
+
+
+def test_an_upload_moving_a_bundle_into_the_shared_folder_rebuilds_nothing(tmp_path):
+    reports = tmp_path / '.cedar/reports'
+    root = tmp_path / s.RELATIVE_ROOT
+    local = s.machine(tmp_path, 'Laptop')
+    retain(reports, machine=local['id'])
+    s.queue_runs(root, m.load_runs(tmp_path, reports, tmp_path / 'ci')[0], local)
+    queued = list((root / 'outbox').glob('v1/*/*.json.gz'))
+    assert len(queued) == 1
+    view = HistoryView(tmp_path, reports, tmp_path / 'ci')
+    first = json.loads(view.index())
+    # What a synchronization does after Nexus accepts the bundle.
+    s.atomic(root / 'shared' / queued[0].relative_to(root / 'outbox'), queued[0].read_bytes())
+    queued[0].unlink()
+    with patch.object(m, 'load_runs', side_effect=AssertionError('reparsed sources')), \
+         patch.object(m, 'summarize', side_effect=AssertionError('rebuilt the index')), \
+         patch.object(s, 'decode_bundle', side_effect=AssertionError('decoded a known bundle')):
+        assert json.loads(view.index()) == first
+        assert json.loads(HistoryView(tmp_path, reports, tmp_path / 'ci').index()) == first
+
+
+def test_restart_shows_the_cached_index_at_once_and_publishes_changes_in_the_background(tmp_path):
+    reports, ci, view = fixture(tmp_path)
+    retain(reports, status='passed')
+    before = json.loads(view.index())
+    retain(reports, 'new', name='new test')
+    restarted = HistoryView(tmp_path, reports, ci)
+    release, load = threading.Event(), m.load_runs
+
+    def slow(*arguments):
+        assert release.wait(10)
+        return load(*arguments)
+    with patch.object(m, 'load_runs', side_effect=slow):
+        assert json.loads(restarted.index(current=False)) == before
+        assert restarted.build_lock.locked(), 'the changed evidence is derived in the background'
+        assert json.loads(restarted.index(current=False))['version'] == before['version']
+        release.set()
+        with restarted.build_lock:
+            pass
+    after = json.loads(restarted.index(current=False))
+    assert after['version'] != before['version']
+    assert after['data'] == browser_index(m.inventory(tmp_path, reports, ci))
+    assert json.loads(restarted.index()) == after
+
+
+def test_current_requests_wait_for_the_evidence_as_it_stands(tmp_path):
+    reports, ci, view = fixture(tmp_path)
+    retain(reports, status='passed')
+    before = json.loads(view.index(current=False))
+    retain(reports, 'new', name='new test')
+    assert json.loads(view.index(current=False))['version'] == before['version']
+    with view.build_lock:
+        pass
+    retain(reports, 'newer', name='newer test')
+    assert json.loads(view.index())['data'] == browser_index(m.inventory(tmp_path, reports, ci))
+
+
+def test_a_failed_background_update_is_reported_by_the_next_request(tmp_path):
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    view.index()
+    retain(reports, 'new', name='new test')
+    restarted = HistoryView(tmp_path, reports, ci)
+    with patch.object(m, 'load_runs', side_effect=OSError('unreadable evidence')):
+        restarted.index(current=False)
+        with restarted.build_lock:
+            pass
+        with pytest.raises(OSError):
+            restarted.index(current=False)
+    assert len(json.loads(restarted.index(current=False))['data']['tests']) == 2
 
 
 def test_sync_status_changes_without_rebuilding_content_and_expired_snapshots_fail(tmp_path):

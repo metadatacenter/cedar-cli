@@ -23,14 +23,14 @@ async function loadTestEvidence(data,test){
  return testEvidence.get(key);
 }
 function leaveTests(){testMode=false;testRender++;$('#test-monitor').hidden=true;$('#list').hidden=false;$('#detail').hidden=false;render();}
-async function openTests(refresh=false,quiet=false){if(quiet&&testPending)return;testMode=true;if(!quiet)testRender++;$('#list').hidden=true;$('#detail').hidden=true;$('#test-monitor').hidden=false;
+async function openTests(refresh=false,quiet=false,current=false){if(quiet&&testPending)return;testMode=true;if(!quiet)testRender++;$('#list').hidden=true;$('#detail').hidden=true;$('#test-monitor').hidden=false;
  if(!quiet){
   $('#nav').innerHTML='<h2>Test monitor</h2>'+Object.entries(testTitles).map(([k,v])=>`<button class="entry ${testView===k?'on':''}" data-test-view="${k}">${v}</button>`).join('');
   $('#nav').querySelectorAll('[data-test-view]').forEach(b=>b.onclick=()=>{testView=b.dataset.testView;testSelected=null;testPage=0;openTests();});
  }
  let changed=true;
  if(!testData||refresh){if(!quiet)$('#test-monitor').textContent='Loading retained test results…';testPending++;try{
-  const query=new URLSearchParams();if(testMachine)query.set('machine',testMachine);if(testData?.machineFilter===testMachine)query.set('version',testData.version);
+  const query=new URLSearchParams();if(testMachine)query.set('machine',testMachine);if(testData?.machineFilter===testMachine)query.set('version',testData.version);if(current)query.set('current','1');
   const request=++testLoad,payload=await api('/api/test-history?'+query);if(request!==testLoad)return;
   changed=!payload.unchanged||JSON.stringify(testData?.warnings)!==JSON.stringify(payload.warnings);
   if(!payload.unchanged)testData={...payload.data,version:payload.version,machineFilter:testMachine};
@@ -39,12 +39,13 @@ async function openTests(refresh=false,quiet=false){if(quiet&&testPending)return
  if(quiet&&!changed){const sync=$('#test-sync-status');if(sync&&testData.sync?.lastSuccess)sync.textContent=`Shared history last synchronized ${new Date(testData.sync.lastSuccess).toLocaleString()}. ${testData.sync.pending||0} bundles awaiting upload.`;return;}
   const inspecting=$('#test-monitor details[open]')||$('#test-run-detail')?.textContent.trim();
   if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))await renderTests();}
-// Refresh records first exchanges history with Nexus, then rereads it. The minute's quiet refresh
+// Refresh records first exchanges history with Nexus, then waits for an index of the evidence as it
+// now stands; every other read shows the last index while it is updated. The minute's quiet refresh
 // waits while the exchange holds testPending, so it cannot redraw the page underneath it.
 async function syncTests(){
  testPending++;$('#test-monitor').textContent='Synchronizing test history with Nexus…';
  try{await fetch('/api/test-sync',{method:'POST'});}catch(e){}finally{testPending--;}
- await openTests(true);
+ await openTests(true,false,true);
 }
 function testResultKind(test){
  if(test.supersededBy)return 'retired';

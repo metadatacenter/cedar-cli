@@ -547,6 +547,7 @@ class BoardServerTest(unittest.TestCase):
         unchanged = json.loads(self.get('/api/test-history?machine=a&version=' + index['version'])[2])
         self.assertTrue(unchanged['unchanged'])
         self.assertNotIn('data', unchanged)
+        self.assertEqual(index, json.loads(self.get('/api/test-history?machine=a&current=1')[2]))
         self.assertEqual(409, self.status(lambda: self.get('/api/test-evidence?version=expired&id=' + identifier)))
         import gzip
         request = Request(self.base + '/api/test-history?machine=a', headers={'Accept-Encoding': 'gzip'})
