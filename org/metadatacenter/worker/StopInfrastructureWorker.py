@@ -1,5 +1,6 @@
 from org.metadatacenter.util.Util import Util
 from org.metadatacenter.worker.Worker import Worker
+from org.metadatacenter.worker.NativeWorker import NativeWorker
 
 
 class StopInfrastructureWorker(Worker):
@@ -9,14 +10,16 @@ class StopInfrastructureWorker(Worker):
 
     @staticmethod
     def all():
-        return Worker.execute_generic_shell_commands(
-            ["source " + Util.get_bash_script_path('stop-infrastructure-all.sh')],
-            title="Stopping native infrastructure services",
-        )
+        with NativeWorker.lifecycle_lock():
+            return Worker.execute_generic_shell_commands(
+                ["source " + Util.get_bash_script_path('stop-infrastructure-all.sh')],
+                title="Stopping native infrastructure services",
+            )
 
     @staticmethod
     def keycloak():
-        return Worker.execute_generic_shell_commands(
-            ["source " + Util.get_bash_script_path('stop-infrastructure-keycloak.sh')],
-            title="Stopping native Keycloak service",
-        )
+        with NativeWorker.lifecycle_lock():
+            return Worker.execute_generic_shell_commands(
+                ["source " + Util.get_bash_script_path('stop-infrastructure-keycloak.sh')],
+                title="Stopping native Keycloak service",
+            )

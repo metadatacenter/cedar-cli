@@ -115,19 +115,22 @@ def _await_infrastructure(timeout_seconds: int = 180, interval_seconds: int = 2)
 
 @app.command("all")
 def all_all():
-    _start_infrastructure_once()
-    exit_on_failure(NativeWorker.start())
+    with NativeWorker.lifecycle_lock():
+        _start_infrastructure_once()
+        exit_on_failure(NativeWorker.start())
 
 
 @app.command("backends")
 def backend_all():
-    _start_infrastructure_once()
-    exit_on_failure(StartMicroserviceWorker.all())
+    with NativeWorker.lifecycle_lock():
+        _start_infrastructure_once()
+        exit_on_failure(StartMicroserviceWorker.all())
 
 
 @app.command("infra")
 def infra_all():
-    _start_infrastructure_once()
+    with NativeWorker.lifecycle_lock():
+        _start_infrastructure_once()
 
 
 @app.command("microservices")

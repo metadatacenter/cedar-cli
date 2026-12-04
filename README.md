@@ -189,6 +189,12 @@ selects Workspace and Designer. `restart all` restarts all managed applications 
 infrastructure running; bare `restart` retains that behavior. The old flat syntax, such as
 `restart repo ui-openview`, remains supported. Hybrid mode permits only frontend targets.
 
+Native start, stop and restart share the local-stack lock with frontend deployment, whole-stack
+smoke and UI capture. A conflicting command reports the holder's PID and waits before changing
+services. Infrastructure commands participate too, and aggregate start/stop holds the lock across
+both infrastructure and applications. Reactor calls can reacquire their own lock; status, health,
+watch and logs remain available while another process owns it.
+
 ### Design-token adoption
 
 `cedarcli check design-tokens` reports shared-style debt and token dependency pins

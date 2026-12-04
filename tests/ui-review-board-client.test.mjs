@@ -121,6 +121,16 @@ test('unchanged refresh retains loaded rows and only updates synchronization sta
   assert.equal(renders,1);assert.match(sync.textContent,/2 bundles awaiting upload/);
   assert.equal(runInNewContext('testData.runs[0]',context),'kept');
 });
+test('only Refresh records waits for an index of the evidence as it now stands',async()=>{
+  const element={hidden:false,textContent:'',querySelectorAll:()=>[]},urls=[];
+  const context={URLSearchParams,document:{hidden:false,activeElement:null},
+    $:selector=>selector==='#test-monitor details[open]'?null:selector==='#test-run-detail'?{textContent:''}:element,
+    setInterval:()=>{},fetch:async()=>({}),
+    api:async url=>{urls.push(url);return {version:'one',data:{runs:[]},warnings:[],sync:null};}};
+  runInNewContext(monitor,context);context.renderTests=()=>{};
+  await context.openTests();await context.openTests(true,true);await context.syncTests();
+  assert.deepEqual(urls.map(url=>new URLSearchParams(url.split('?')[1]).get('current')),[null,null,'1']);
+});
 test('detail requests are coalesced, versioned, and failures remain retryable',async()=>{
   const element={},responses=[];let calls=0;
   const context={$:()=>element,setInterval:()=>{},fetch:async url=>{

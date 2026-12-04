@@ -59,17 +59,16 @@ class ReadinessReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError, 'integrity'):
             report.model('1.0.15')
 
-    def test_cee_declared_model_must_match_bundle_and_requested_model(self):
+    def test_cee_declared_model_must_match_requested_model_without_claiming_executable_proof(self):
         report = ReadinessReport('/unused')
         files = {'CHANGELOG.md': b'## [2.0.18] - 2026-09-27\nUses cedar-model-typescript-library@1.0.15\n',
-                 'editor.js': b'{"cedar-model-typescript-library":"1.0.15"}'}
+                 'editor.js': b'(()=>{const a=1;})();'}
         with patch.object(report, 'package', return_value=files):
-            self.assertIn('embeds model pin 1.0.15', report.cee('2.0.18', '1.0.15'))
+            detail = report.cee('2.0.18', '1.0.15')
+            self.assertIn('declares model 1.0.15', detail)
+            self.assertIn('executable equivalence still requires a train', detail)
             with self.assertRaisesRegex(ReleaseError, 'expected'):
                 report.cee('2.0.18', '1.0.16')
-            files['editor.js'] = b'{"cedar-model-typescript-library":"1.0.14"}'
-            with self.assertRaisesRegex(ReleaseError, 'provenance'):
-                report.cee('2.0.18', '1.0.15')
 
     def test_failures_accumulate_and_unknowns_are_not_passes(self):
         report = ReadinessReport('/unused')

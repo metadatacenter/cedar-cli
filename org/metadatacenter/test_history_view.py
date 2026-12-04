@@ -93,13 +93,21 @@ class HistoryView:
         self.ci = (Path(ci_root) if ci_root is not None else Path.home() / '.cedar/local-ci').resolve()
         self.shared = self.reports == self.home / '.cedar/reports'
         self.inputs = None
+        # The lock guards what requests read: the published generation and its snapshots. The
+        # build lock admits one thread at a time to derive a new generation, which takes most of
+        # a minute over a large history, so a request that may show the last generation never
+        # waits for it.
         self.lock = threading.Lock()
+        self.build_lock = threading.Lock()
+        self.published = None
+        self.invalidated = False
         self.local_key = self.key = None
         self.local = []
         self.local_warnings = []
         self.attributed_key = None
         self.attributed = []
-        self.bundles = {}
+        self.verified = {}
+        self.records = {}
         self.runs = []
         self.warnings = []
         self.machines = []
@@ -136,22 +144,62 @@ class HistoryView:
             inputs = EvidenceInputs()
             inputs.paths = {Path(path): tuple(identity) if identity is not None else None
                             for path, identity in state['inputs']}
-            if not inputs.unchanged():
-                return
             # Validate every small index before adopting this generation. Complete
             # histories are checksummed and decoded only when selected.
             indexes = {machine: disk.get('indexes', machine) for machine in state['filters']}
-            self.inputs, self.local_key = inputs, state['local_key']
+            # The next update reads again any evidence that changed after this generation was
+            # written. Until it finishes, a request that need not wait is shown this generation.
+            self.inputs = inputs if inputs.unchanged() else None
+            self.local_key = state['local_key']
             self.local_warnings = state['local_warnings']
             self.key, self.archive = state['key'], state['archive']
             self.warnings, self.machines = state['warnings'], state['machines']
             self.indexes, self.tests = indexes, disk
             self.disk, self.local_on_disk = disk, True
+            self._publish()
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, zlib.error):
             pass  # A disposable cache can always be rebuilt from retained evidence.
         finally:
             if disk is not None and self.disk is not disk:
                 disk.connection.close()
+
+    def _load_local(self):
+        inputs = EvidenceInputs()
+        token = monitor._input_tracker.set(inputs)
+        try:
+            self.local, self.local_warnings = monitor.load_runs(self.home, self.reports, self.ci)
+        finally:
+            monitor._input_tracker.reset(token)
+        self.inputs = inputs if inputs.unchanged() else None
+        self.local_key = uuid.uuid4().hex
+        self.local_on_disk = False
+
+    def _bundles(self, files):
+        """Each shared bundle by its content address, with whether its bytes still match it.
+
+        A bundle's name is the checksum of its bytes, so the same name always holds the same
+        records. A bundle present in both folders, as one is midway through an upload, counts once.
+        """
+        verified, bundles = {}, {}
+        for path, identity in files:
+            known = self.verified.get(path)
+            if known is not None and known[0] == identity:
+                valid = known[1]
+            else:
+                try:
+                    valid = hashlib.sha256(path.read_bytes()).hexdigest() == path.name.split('.')[0]
+                except OSError:
+                    valid = False
+            verified[path] = identity, valid
+            asset = '/'.join(path.parts[-3:])
+            if asset not in bundles or (valid and not bundles[asset][1]):
+                bundles[asset] = path, valid
+        self.verified = verified
+        return bundles
+
+    def _key(self, host, bundles):
+        contents = sorted((asset, valid) for asset, (_, valid) in bundles.items())
+        return hashlib.sha256(repr((self.local_key, sharing.encoded(host), contents)).encode()).hexdigest()
 
     def _refresh(self):
         if not self.restore_attempted:
@@ -160,48 +208,40 @@ class HistoryView:
         archive = sharing.encoded((host, [(str(path), identity) for path, identity in files])).decode()
         if self.inputs is not None and self.inputs.unchanged() and archive == self.archive:
             return
-        if self.local_on_disk:
-            if self.inputs is not None and self.inputs.unchanged():
-                try:
-                    self.local = json.loads(self.disk.get('local', 'runs'))
-                except (sqlite3.Error, ValueError, KeyError, TypeError, zlib.error):
-                    self.inputs = None
-            self.local_on_disk = False
         if self.inputs is None or not self.inputs.unchanged():
-            inputs = EvidenceInputs()
-            token = monitor._input_tracker.set(inputs)
-            try:
-                self.local, self.local_warnings = monitor.load_runs(self.home, self.reports, self.ci)
-            finally:
-                monitor._input_tracker.reset(token)
-            self.inputs = inputs if inputs.unchanged() else None
-            self.local_key = uuid.uuid4().hex
-        local_key = self.local_key
-        key = hashlib.sha256(repr((local_key, sharing.encoded(host), files)).encode()).hexdigest()
+            self._load_local()
+        bundles = self._bundles(files)
+        key = self._key(host, bundles)
         if key == self.key:
+            # Only bundle paths changed, as they do when an upload moves a bundle from the outbox
+            # to the shared folder. The history is the same, so nothing is rebuilt.
+            self.archive = archive
             return
+        if self.local_on_disk:
+            # A restored generation keeps its parsed local runs on disk until a rebuild needs them.
+            self.local_on_disk = False
+            try:
+                self.local = json.loads(self.disk.get('local', 'runs'))
+            except (sqlite3.Error, ValueError, KeyError, TypeError, zlib.error):
+                self._load_local()
+                key = self._key(host, bundles)
         warnings = list(self.local_warnings)
-        latest, bundles = {}, {}
-        for path, identity in files:
-            cached = self.bundles.get(path)
-            if cached is not None and cached[0] == identity:
-                records, issue = cached[1:]
-            else:
+        latest, records = {}, {}
+        for asset, (path, valid) in bundles.items():
+            cached = self.records.get(asset) if valid else None
+            if cached is None:
                 try:
-                    asset = '/'.join(path.parts[-3:])
-                    records = sharing.decode_bundle(path.read_bytes(), asset)
-                    issue = None
+                    cached = sharing.decode_bundle(path.read_bytes(), asset)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError):
-                    records, issue = [], 'Unreadable shared history bundle: ' + path.name
-            bundles[path] = identity, records, issue
-            if issue:
-                warnings.append(issue)
-            for record in records:
+                    warnings.append('Unreadable shared history bundle: ' + path.name)
+                    continue
+            records[asset] = cached
+            for record in cached:
                 identifier = record['run']['id']
                 if identifier not in latest or (record['observedAt'], record['revision']) > (
                         latest[identifier]['observedAt'], latest[identifier]['revision']):
                     latest[identifier] = record
-        self.bundles = bundles
+        self.records = records
         if self.shared:
             combined = {identifier: record['run'] for identifier, record in latest.items()}
             attributed_key = (self.local_key, sharing.encoded(host))
@@ -241,17 +281,56 @@ class HistoryView:
             except (OSError, sqlite3.Error):
                 pass  # Read-only/full disks must not make evidence unavailable.
 
-    def _snapshot(self, machine):
-        version = hashlib.sha256((str(self.key) + ':' + (machine or '')).encode()).hexdigest()
+    def _publish(self):
+        generation = {'key': self.key, 'indexes': self.indexes, 'tests': self.tests,
+                      'machines': self.machines, 'warnings': list(self.warnings)}
+        with self.lock:
+            # A detail found damaged during the build discards the generation, and the next
+            # request rebuilds.
+            if not self.invalidated:
+                self.published = generation
+        return generation
+
+    def _update(self):
+        """Derive a generation that matches the evidence and publish it. Hold the build lock."""
+        if self.invalidated:
+            with self.lock:
+                self.invalidated = False
+            self.inputs = None
+        self._refresh()
+        if self.indexes is None:
+            self._build_indexes()
+        return self._publish()
+
+    def _update_in_background(self):
+        if not self.build_lock.acquire(blocking=False):
+            return  # An update is already running and publishes what it derives.
+
+        def update():
+            try:
+                self._update()
+            except Exception:
+                # The next request derives in the foreground, so it reports the failure as before.
+                with self.lock:
+                    self.published = None
+            finally:
+                self.build_lock.release()
+        try:
+            threading.Thread(target=update, name='test-history-index', daemon=True).start()
+        except BaseException:
+            self.build_lock.release()
+            raise
+
+    def _snapshot(self, generation, machine):
+        version = hashlib.sha256((str(generation['key']) + ':' + (machine or '')).encode()).hexdigest()
         snapshot = self.snapshots.get(version)
         if snapshot is None:
-            if self.indexes is None:
-                self._build_indexes()
-            index = self.indexes.get(machine or '')
+            tests = generation['tests']
+            index = generation['indexes'].get(machine or '')
             if index is None:
-                index = json.dumps({**browser_index(monitor.summarize([])), 'machines': self.machines},
+                index = json.dumps({**browser_index(monitor.summarize([])), 'machines': generation['machines']},
                                    separators=(',', ':')).encode()
-            snapshot = {'version': version, 'tests': MachineTests(self.tests, machine, index) if machine else self.tests,
+            snapshot = {'version': version, 'tests': MachineTests(tests, machine, index) if machine else tests,
                         'index': index}
             snapshots = OrderedDict(self.snapshots)
             snapshots[version] = snapshot
@@ -262,12 +341,29 @@ class HistoryView:
             self.snapshots = snapshots
         return snapshot
 
-    def index(self, machine=None, known_version=None):
+    def index(self, machine=None, known_version=None, current=True):
+        """The index of one machine's tests, or of all machines' tests.
+
+        With current, the index matches the evidence as it stands, deriving it first when the
+        evidence has changed. Without it, the request returns the last published index at once,
+        which after a restart is the disk cache's, and an update runs in the background. Only
+        when there is nothing to show yet does such a request wait for a derivation.
+        """
+        generation = self.published
+        if current or generation is None:
+            with self.build_lock:
+                if not current and not self.restore_attempted:
+                    self._restore()
+                generation = self.published
+                if current or generation is None:
+                    generation = self._update()
+                    current = True
+        if not current:
+            self._update_in_background()
         with self.lock:
-            self._refresh()
-            snapshot = self._snapshot(machine)
+            snapshot = self._snapshot(generation, machine)
             sync = sharing.read(self.home / sharing.RELATIVE_ROOT / 'sync.json', {}) if self.shared else None
-            warnings = list(self.warnings)
+            warnings = list(generation['warnings'])
             if sync and sync.get('error'):
                 warnings.append(sync['error'])
             metadata = json.dumps({'version': snapshot['version'], 'sync': sync, 'warnings': warnings,
@@ -284,6 +380,7 @@ class HistoryView:
             # Fail closed on a damaged derived detail. The next index request
             # rebuilds, while immutable source evidence is never touched.
             with self.lock:
-                self.inputs = None
+                self.invalidated = True
+                self.published = None
                 self.snapshots = OrderedDict()
             raise SnapshotExpired('History cache changed; refresh records.')

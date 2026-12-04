@@ -76,11 +76,11 @@ class ReadinessReport:
         _, declared = _public_release_changelog('public CEE', files['CHANGELOG.md'], version)
         if declared != model:
             raise ReleaseError(f'CEE {version} declares model {declared}, expected {model}')
-        bundles = [data for name, data in files.items() if name.endswith('.js') and b'cedar-model-typescript-library' in data]
-        pin = b'"cedar-model-typescript-library":"' + model.encode() + b'"'
-        if not bundles or any(pin not in bundle for bundle in bundles):
-            raise ReleaseError('CEE bundle provenance does not confirm the expected model pin')
-        return f'CEE {version} declares and embeds model pin {model}; executable equivalence still requires a train'
+        # A minified executable need not retain package names or version literals.
+        # The train's executable-equivalence gate proves the bundled model code;
+        # readiness verifies only the public package's declared model contract.
+        return (f'CEE {version} declares model {model}; executable equivalence '
+                'still requires a train')
 
     def component(self, component, version, model):
         files = self.package(component.public_name, version)

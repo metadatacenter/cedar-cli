@@ -798,7 +798,10 @@ def make_handler(reports):
                 if url.path == '/test-monitor.js':
                     return self.respond(200, (PAGE.parent/'test-monitor.js').read_bytes(), 'text/javascript; charset=utf-8')
                 if url.path == '/api/test-history':
-                    return self.history_response(history.index(query.get('machine', [None])[0], query.get('version', [None])[0]))
+                    # Only Refresh records asks for current evidence. Opening Tests, choosing a
+                    # machine and the minute's refresh show the last index while it is updated.
+                    return self.history_response(history.index(query.get('machine', [None])[0], query.get('version', [None])[0],
+                                                               current=query.get('current') == ['1']))
                 if url.path == '/api/test-evidence':
                     result = history.evidence(query.get('version', [''])[0], query.get('id', [''])[0])
                     return self.history_response(json.dumps(result, separators=(',', ':')).encode())

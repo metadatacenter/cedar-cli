@@ -1,11 +1,13 @@
-"""One deployment or whole-stack smoke at a time on the local stack.
+"""One lifecycle mutation, deployment, smoke or capture at a time on the local stack.
 
 Builds verify in isolated copies, so two can check sources at once. The local frontends and the
 stack a smoke drives are shared. On 2026-10-27 a second reactor redeployed the frontends while a
 first was verifying, and two smokes at once would each clean up the other's folders. A reactor holds
 this lock from its deployment to the end of its smoke, `cedarcli test e2e` holds it for its smoke,
-and a second holder waits. The lock is re-entrant within a process, because the reactor's smoke is
-the same smoke `test e2e` runs.
+and a second holder waits. Native lifecycle operations hold it through the controller's return,
+including the infrastructure/application handoff of aggregate start and stop commands. The lock
+is re-entrant within a process, so the reactor can restart applications and run smoke while it
+already owns the stack. Read-only status and health calls do not acquire it.
 """
 from __future__ import annotations
 from contextlib import contextmanager
@@ -43,7 +45,7 @@ def local_stack(cedar_home, report=print, *, wait=True):
             holder = os.pread(descriptor, 64, 0).decode(errors='replace').strip() or 'another process'
             if not wait:
                 raise LocalStackBusy(f'{holder} is using the local stack.')
-            report(f'Waiting for {holder} to finish its local deployment or smoke.')
+            report(f'Waiting for {holder} to finish its local stack operation.')
             fcntl.flock(descriptor, fcntl.LOCK_EX)
         os.ftruncate(descriptor, 0)
         os.pwrite(descriptor, f'PID {os.getpid()}'.encode(), 0)
