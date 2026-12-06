@@ -279,6 +279,52 @@ def search(plan: bool = typer.Option(False, help="Print the offline corpus and e
         raise typer.Exit(2) from error
 
 
+@app.command("mutate")
+def mutate(
+        repo: str = typer.Argument(..., help="Repository name under $CEDAR_HOME (or absolute path) to mutate in a scratch archive."),
+        since: Optional[str] = typer.Option(None, "--since", help="Mutate production classes/files changed between this git ref and --rev."),
+        target: Optional[list[str]] = typer.Option(None, "--target", help="Explicit Java class/glob or TypeScript source path/glob; repeatable."),
+        module: Optional[list[str]] = typer.Option(None, "--module", help="Maven submodule(s) to target in a multi-module Java repository; repeatable."),
+        rev: str = typer.Option("HEAD", "--rev", help="Git commit/ref to archive into the scratch copy."),
+        mutators: str = typer.Option("DEFAULTS", "--mutators", help="PIT mutator group for Java: DEFAULTS, STRONGER, or ALL."),
+        threads: Optional[int] = typer.Option(None, "--threads", min=1, max=32, help="Worker threads (PIT) or runner concurrency (Stryker)."),
+        output: Optional[Path] = typer.Option(None, "--output", help="Report output directory; defaults under $CEDAR_HOME/.cedar/reports/mutation/."),
+        plan_only: bool = typer.Option(False, "--plan", help="Print the resolved mutation plan as JSON without executing."),
+        keep_scratch: bool = typer.Option(False, "--keep-scratch", help="Keep the temporary scratch archive directory after completion.")):
+    """Run targeted or diff-scoped PIT (Java) or Stryker (TypeScript) mutation testing in a scratch copy."""
+    import json
+    from org.metadatacenter.mutation_testing import build_plan, run_mutation
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+    from org.metadatacenter.util.Util import Util
+
+    home = Path(Util.cedar_home)
+    caller = Path(invocation_environment().get("CEDAR_CLI_CALLER_DIR", Path.cwd()))
+    resolved_output = None if output is None else (output if output.is_absolute() else caller / output)
+    say = lambda message: console.print(message, markup=False, soft_wrap=True, highlight=False)
+    try:
+        mutation_plan = build_plan(
+            home,
+            repo,
+            revision=rev,
+            since=since,
+            targets=target,
+            modules=module,
+            mutators=mutators,
+            threads=threads,
+            output_dir=resolved_output,
+        )
+    except ValueError as error:
+        say(str(error))
+        raise typer.Exit(2) from error
+
+    if plan_only:
+        say(json.dumps(mutation_plan.to_dict(), indent=2))
+        return
+
+    code = run_mutation(mutation_plan, cedar_home=home, keep_scratch=keep_scratch, printer=say)
+    raise typer.Exit(code)
+
+
 @app.command("status")
 def status():
     """List embedded MongoDB processes, saying which are orphaned and which a running test owns."""
