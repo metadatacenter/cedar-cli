@@ -11,8 +11,14 @@ import subprocess
 import sys
 
 from org.metadatacenter import reactor, reactor_evidence, task_cache
+from org.metadatacenter.util.BuildSafety import build_state_root
 
 CONFIG = 'CEDAR_TASK_CACHE_CONFIG'
+
+
+def unstable_marker(environment):
+    """The file that marks a build that passed only after a retry, so that none of its results is kept."""
+    return build_state_root(environment) / 'cache-unstable'
 
 
 def definitions(repo):
@@ -90,7 +96,7 @@ def configure(environment, repo, result, home, source, build_root):
     tasks = definitions(repo)
     if result is None or not tasks:
         return None
-    source, root = Path(source), Path(build_root)
+    source, root, state = Path(source), Path(build_root), build_state_root(environment)
     checkout = Path(subprocess.check_output(['git', '-C', str(source), 'rev-parse', '--show-toplevel'], text=True).strip())
     files = {}
     for raw in reactor_evidence.source_paths(checkout):
@@ -106,11 +112,11 @@ def configure(environment, repo, result, home, source, build_root):
     base = {k: v for k, v in result[1].items() if k not in {'source', 'commands', 'packageReadyAfter'}}
     locks = [path for path in files if Path(path).name == 'package-lock.json']
     config = {'root': str(root), 'directory': str(reactor.store_root(home) / 'task-results'),
-              'writeDirectory': str(root / '.cedar-task-cache-pending'),
+              'writeDirectory': str(state / 'task-cache-pending'),
               'base': base, 'tasks': tasks, 'locks': locks,
-              'uncacheable': str(root / '.cedar-cache-unstable'),
+              'uncacheable': str(unstable_marker(environment)),
               'python': sys.executable, 'engine': str(Path(task_cache.__file__).resolve())}
-    path = root / '.cedar-task-cache.json'
+    path = state / 'task-cache.json'
     path.write_text(json.dumps(config))
     environment[CONFIG] = str(path)
     environment['CEDAR_STAGE_CACHE_MODULE'] = (

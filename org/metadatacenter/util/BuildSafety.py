@@ -453,6 +453,15 @@ def frontend_runtime_collisions(source: Path) -> list[tuple[int, str]]:
     return collisions
 
 
+# A sibling of the copy, which takes the checkout's name, and of the scratch `tmp` and `npm-logs`.
+BUILD_STATE_DIRECTORY = "build-state"
+
+
+def build_state_root(environment) -> Path:
+    """Where the CLI keeps its own files for one isolated frontend build, outside the copy."""
+    return Path(environment["CEDAR_BUILD_STATE_ROOT"])
+
+
 def frontend_npm_cache(environment, workspace: Path) -> Path:
     """The npm download cache that isolated frontend builds share, kept under CEDAR_HOME.
 
@@ -477,6 +486,10 @@ def isolated_frontend_workspace(source: Path, *, manifests_only=False):
     npm's download cache is shared between builds; see `frontend_npm_cache`.
     Nested applications retain their repository layout so sibling browser suites and
     root-level surface registries are available in the isolated copy.
+
+    The CLI's own files for the build, such as the command log and the task cache's configuration,
+    go in `CEDAR_BUILD_STATE_ROOT`, which lies beside the copy in the same disposable workspace. A
+    check that reads the whole copy, such as `prettier --check .`, therefore reads only the repository.
     """
     source = source.resolve()
     before_root = repository_root(source)
@@ -487,6 +500,8 @@ def isolated_frontend_workspace(source: Path, *, manifests_only=False):
             checkout = before_root or source
             copy_root = temporary_root / checkout.name
             build_root = copy_root / source.relative_to(checkout)
+            state_root = temporary_root / BUILD_STATE_DIRECTORY
+            state_root.mkdir(mode=0o700)
 
             if manifests_only:
                 copy_root.mkdir(parents=True)
@@ -509,6 +524,7 @@ def isolated_frontend_workspace(source: Path, *, manifests_only=False):
                 "NG_CLI_ANALYTICS": "false",
                 # Failure reports may live beside a nested app, in its browser package.
                 "CEDAR_BUILD_WORKSPACE_ROOT": str(copy_root),
+                "CEDAR_BUILD_STATE_ROOT": str(state_root),
                 "npm_config_cache": str(frontend_npm_cache(environment, temporary_root)),
                 # The cache is shared, but each build keeps its own debug logs, which are how the
                 # executor tells this build's installs apart from a concurrent one's.

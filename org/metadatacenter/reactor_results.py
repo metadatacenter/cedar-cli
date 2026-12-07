@@ -184,8 +184,8 @@ def environment_inputs():
     # count and seed from CARRY_*, the term picker's guards read CETP_*, and CED's browser suite
     # selects its picker specs by PICKER_BUNDLE. A shell that weakens one of them must not record
     # a pass that a default run would later reuse.
-    excluded = {'CEDAR_HOME', 'CEDAR_CLI_CALLER_DIR', 'CEDAR_BUILD_WORKSPACE_ROOT', 'CEDAR_BUILD_DIAGNOSTIC_LOG',
-                'CEDAR_BUILD_TMPDIR', 'CEDAR_TEST_WORKERS', 'CEDAR_WORKER_POOL',
+    excluded = {'CEDAR_HOME', 'CEDAR_CLI_CALLER_DIR', 'CEDAR_BUILD_WORKSPACE_ROOT', 'CEDAR_BUILD_STATE_ROOT',
+                'CEDAR_BUILD_DIAGNOSTIC_LOG', 'CEDAR_BUILD_TMPDIR', 'CEDAR_TEST_WORKERS', 'CEDAR_WORKER_POOL',
                 'CEDAR_TASK_CACHE_CONFIG', 'CEDAR_STAGE_CACHE', 'CEDAR_STAGE_CACHE_MODULE',
                 'NG_BUILD_MAX_WORKERS', 'VITEST_MAX_WORKERS', 'npm_config_cache', 'npm_config_logs_dir'}
     return {key: hashlib.sha256(value.encode()).hexdigest()

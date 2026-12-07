@@ -487,8 +487,9 @@ class BuildPolicyTest(unittest.TestCase):
             stack.enter_context(patch(module + ".reactor_evidence.require_copy"))
             stack.enter_context(patch(module + ".reactor.resolve", return_value=[]))
             stack.enter_context(patch(module + ".reactor.prepare_checks", return_value=[]))
+            state = stack.enter_context(tempfile.TemporaryDirectory())
             stack.enter_context(patch(module + ".isolated_frontend_workspace", return_value=
-                nullcontext((Path("/tmp/copy"), {"VITEST_MAX_WORKERS": "99"}, []))))
+                nullcontext((Path("/tmp/copy"), {"VITEST_MAX_WORKERS": "99", "CEDAR_BUILD_STATE_ROOT": state}, []))))
             execute = stack.enter_context(patch.object(executor, "_execute_commands", return_value=1))
             self.assertEqual(1, executor.execute_shell_command_list(task, Mock(), dry_run=False))
         environment = execute.call_args.args[-1]
@@ -527,7 +528,9 @@ class BuildPolicyTest(unittest.TestCase):
             report = copy / 'browser/test-results/failure.txt'
             report.parent.mkdir(parents=True)
             report.write_text('browser failure')
-            environment = {'CEDAR_BUILD_WORKSPACE_ROOT': str(copy), 'TMPDIR': str(home / 'tmp')}
+            (home / 'build-state').mkdir()
+            environment = {'CEDAR_BUILD_WORKSPACE_ROOT': str(copy), 'CEDAR_BUILD_STATE_ROOT': str(home / 'build-state'),
+                           'TMPDIR': str(home / 'tmp')}
             stack.enter_context(use_context(InvocationContext(environment={**os.environ, 'CEDAR_HOME': directory})))
             stack.enter_context(patch(module + '.Util.get_wd', return_value='/tmp/source/frontend-src'))
             stack.enter_context(patch(module + '.is_frontend_build', return_value=False))

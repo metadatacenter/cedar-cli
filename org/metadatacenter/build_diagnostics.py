@@ -11,8 +11,8 @@ REPORT_DIRECTORIES = {'test-reports', 'test-results', 'playwright-report', 'sure
                       'failsafe-reports', 'coverage'}
 SKIP_DIRECTORIES = {'node_modules', '.git', '.angular', 'npm-cache'}
 COMMAND_LOG = '.cedar-build-commands.log'
-# Where a bundle keeps npm's debug logs. A workspace file is retained only at the workspace root or
-# inside a report directory, so none can land at the same path.
+# Where a bundle keeps npm's debug logs. A workspace file is retained only inside a report
+# directory, so none can land at the same path, or at the command log's.
 NPM_LOGS = 'npm-logs'
 MAX_BYTES = 250 * 1024 * 1024
 
@@ -36,8 +36,6 @@ def _within(path, scope):
 
 def _evidence_priority(relative):
     """Keep named failures before scratch recordings from every completed browser test."""
-    if relative == Path(COMMAND_LOG):
-        return 0
     if any(part.startswith('.playwright-artifacts-') for part in relative.parts):
         return 4
     if {'test-results', 'surefire-reports', 'failsafe-reports'}.intersection(relative.parts):
@@ -47,12 +45,15 @@ def _evidence_priority(relative):
     return 2
 
 
-def retain_failure(workspace, cedar_home, *, limit=MAX_BYTES, npm_logs=None, scope=None):
+def retain_failure(workspace, cedar_home, *, limit=MAX_BYTES, npm_logs=None, command_log=None, scope=None):
     """Copy a failed build's evidence out of its workspace before the workspace is deleted.
 
     `npm_logs` is the directory npm writes its debug logs to. It lies outside the workspace, in
     the build's npm cache, and its logs are the only record of what an install did. They are small
     and come first, so a large test report cannot crowd them out of the budget.
+
+    `command_log` is the file the build's commands write their output to. It also lies outside the
+    workspace, and comes next, as the bundle's COMMAND_LOG.
 
     `scope` is the private temporary directory the build was given. The workspace is swept only
     when it lies inside it: a workspace anywhere else, such as /tmp, holds other sessions' reports
@@ -80,6 +81,8 @@ def retain_failure(workspace, cedar_home, *, limit=MAX_BYTES, npm_logs=None, sco
 
     for source in _npm_debug_logs(npm_logs):
         keep(source, Path(NPM_LOGS) / source.name)
+    if command_log is not None and Path(command_log).is_file() and not Path(command_log).is_symlink():
+        keep(Path(command_log), Path(COMMAND_LOG))
     candidates = []
     for directory, children, files in os.walk(workspace, followlinks=False) if swept else ():
         root = Path(directory)
@@ -90,8 +93,7 @@ def retain_failure(workspace, cedar_home, *, limit=MAX_BYTES, npm_logs=None, sco
             source = root / name
             if source.is_symlink():
                 continue
-            if not (REPORT_DIRECTORIES.intersection(relative.parts)
-                    or (relative == Path('.') and name == COMMAND_LOG)):
+            if not REPORT_DIRECTORIES.intersection(relative.parts):
                 continue
             candidates.append(source.relative_to(workspace))
     # Playwright scratch directories sort before the named failing-test directories.
@@ -108,7 +110,7 @@ def retain_failure(workspace, cedar_home, *, limit=MAX_BYTES, npm_logs=None, sco
 
 
 @contextmanager
-def failure_diagnostics(workspace, cedar_home, report, *, npm_logs=None, scope=None):
+def failure_diagnostics(workspace, cedar_home, report, *, npm_logs=None, command_log=None, scope=None):
     outcome = {'exitCode': None}
     try:
         yield outcome
@@ -116,7 +118,8 @@ def failure_diagnostics(workspace, cedar_home, report, *, npm_logs=None, scope=N
         # None also covers exceptions/interruptions before a command returned.
         if outcome['exitCode'] != 0:
             try:
-                path = retain_failure(workspace, cedar_home, npm_logs=npm_logs, scope=scope)
+                path = retain_failure(workspace, cedar_home, npm_logs=npm_logs,
+                                      command_log=command_log, scope=scope)
                 report(f'Failed build diagnostics: {path}', markup=False)
             except (OSError, TypeError, ValueError) as error:
                 report(f'Could not retain failed build diagnostics: {error}', markup=False)

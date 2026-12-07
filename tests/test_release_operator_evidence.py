@@ -92,12 +92,16 @@ class OperatorEvidenceTest(unittest.TestCase):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text('evidence')
                 (work / 'browser/test-results/link').symlink_to(work / '.npmrc')
-                (work / COMMAND_LOG).write_text('failed command')
+                (work / COMMAND_LOG).write_text('a repository file of that name')
+                log = home / 'build-state' / COMMAND_LOG
+                log.parent.mkdir()
+                log.write_text('failed command')
                 reports = []
                 with failure_diagnostics(work, home, lambda line, **kw: reports.append(line),
-                                         scope=work) as outcome:
+                                         command_log=log, scope=work) as outcome:
                     outcome['exitCode'] = 1
                 retained = next((home / '.cedar/build-reports/failures').iterdir())
+            self.assertEqual('failed command', (retained / COMMAND_LOG).read_text())
             self.assertTrue((retained / 'browser/test-results/trace.zip').exists())
             self.assertTrue((retained / 'target/surefire-reports/test.xml').exists())
             self.assertFalse((retained / 'browser/test-results/link').exists())
@@ -137,11 +141,14 @@ class OperatorEvidenceTest(unittest.TestCase):
             def isolated(_source, *, manifests_only=False):
                 self.assertTrue(manifests_only)
                 with tempfile.TemporaryDirectory() as temporary:
-                    yield Path(temporary), {'TMPDIR': str(Path(temporary) / 'tmp')}, []
+                    copy, state = Path(temporary) / 'copy', Path(temporary) / 'build-state'
+                    copy.mkdir(), state.mkdir()
+                    yield copy, {'TMPDIR': str(Path(temporary) / 'tmp'), 'CEDAR_BUILD_STATE_ROOT': str(state)}, []
             task = SimpleNamespace(node_id=1, repo=SimpleNamespace(name='example', repo_type='TYPESCRIPT'),
                 command_list=['failing test'], get_parameter=lambda name: name == 'isolated_frontend_build')
             def fail(task, repo, commands, cwd, progress, environment):
                 log = Path(environment['CEDAR_BUILD_DIAGNOSTIC_LOG'])
+                self.assertFalse(log.is_relative_to(cwd), 'the command log stays out of the copy')
                 log.write_text('actual command failure')
                 (Path(cwd) / 'test-results').mkdir()
                 (Path(cwd) / 'test-results/failure.txt').write_text('failure detail')
