@@ -3,7 +3,7 @@
 Keycloak imports a realm seed only when it creates the realm, so a change to the seed reaches a
 realm that already exists only through the admin API. This module applies the part of the seed that
 decides who may sign in and how: the code and token lifetimes, the client the test scripts sign in
-through, and the grants CEDAR's web client accepts. Everything else in the realm is left alone.
+through, and the grants CEDAR's browser clients accept. Everything else in the realm is left alone.
 """
 import json
 import urllib.error
@@ -28,6 +28,10 @@ TEST_CLIENT_FIELDS = ('enabled', 'publicClient', 'standardFlowEnabled', 'implici
 WEB_CLIENT = 'cedar-angular-app'
 WEB_CLIENT_FIELDS = ('standardFlowEnabled', 'implicitFlowEnabled', 'directAccessGrantsEnabled')
 WEB_CLIENT_ATTRIBUTES = ('pkce.code.challenge.method',)
+# Bridging and Monitoring sign in through the browser alone. Their keycloak-js 21 adapter sends no
+# PKCE challenge unless asked to, so the seed requires one only of the web client.
+FRONTEND_CLIENTS = ('cedar-frontend-bridging', 'cedar-frontend-monitoring')
+FRONTEND_CLIENT_FIELDS = ('directAccessGrantsEnabled',)
 
 
 class KeycloakRealmError(ValueError):
@@ -62,13 +66,14 @@ def _update(live, wanted, fields, attributes):
     return changed, merged
 
 
-def plan(seed, realm, test_client, web_client, scope_ids=None):
+def plan(seed, realm, test_client, web_client, scope_ids=None, frontend_clients=None):
     """The changes that bring the live realm to the seed, as (summary, method, path, body) tuples.
 
     The test client takes its default client scopes from the live web client rather than from the
     seed, so the scripts receive the claims a browser sign-in receives. A seed older than Keycloak 25
     lacks the basic scope, which carries `sub`, and Keycloak adds it only to the clients it migrates.
-    ``scope_ids`` identifies each live client scope by name.
+    ``scope_ids`` identifies each live client scope by name, and ``frontend_clients`` maps each of
+    `FRONTEND_CLIENTS` to its live client.
     """
     if web_client is None:
         raise KeycloakRealmError(f'The realm has no client {WEB_CLIENT}')
@@ -104,6 +109,13 @@ def plan(seed, realm, test_client, web_client, scope_ids=None):
     if changed:
         changes.append((f'Update {WEB_CLIENT}: {", ".join(changed)}', 'PUT',
                         f'/admin/realms/{REALM}/clients/{web_client["id"]}', merged))
+    for client_id, live in (frontend_clients or {}).items():
+        if live is None:
+            raise KeycloakRealmError(f'The realm has no client {client_id}')
+        changed, merged = _update(live, seed_client(seed, client_id), FRONTEND_CLIENT_FIELDS, ())
+        if changed:
+            changes.append((f'Update {client_id}: {", ".join(changed)}', 'PUT',
+                            f'/admin/realms/{REALM}/clients/{live["id"]}', merged))
     return changes
 
 
@@ -145,7 +157,7 @@ def apply(api, seed, check=False):
     """Plan the changes against the live realm and, unless only checking, make them. Returns the plan."""
     scope_ids = {scope['name']: scope['id'] for scope in api.call('GET', f'/admin/realms/{REALM}/client-scopes')}
     changes = plan(seed, api.call('GET', f'/admin/realms/{REALM}'), api.client(TEST_CLIENT), api.client(WEB_CLIENT),
-                   scope_ids)
+                   scope_ids, {client_id: api.client(client_id) for client_id in FRONTEND_CLIENTS})
     if not check:
         for _, method, path, body in changes:
             api.call(method, path, body)

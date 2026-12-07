@@ -29,6 +29,15 @@ def live_realm_before_hardening():
     return realm, None, web
 
 
+def frontends(realm, password=False):
+    """Bridging's and Monitoring's clients from a realm, accepting password sign-in when asked."""
+    clients = {client['clientId']: copy.deepcopy(client) for client in realm['clients']}
+    found = {client_id: clients[client_id] for client_id in KeycloakRealm.FRONTEND_CLIENTS}
+    for client in found.values():
+        client['directAccessGrantsEnabled'] = password
+    return found
+
+
 @unittest.skipUnless((CEDAR_HOME / KeycloakRealm.SEED).is_file(), 'needs the cedar-development checkout')
 class KeycloakRealmPlanTest(unittest.TestCase):
 
@@ -107,6 +116,35 @@ class KeycloakRealmPlanTest(unittest.TestCase):
         with self.assertRaises(KeycloakRealmError):
             plan(current, current, clients['cedar-e2e'], clients['cedar-angular-app'], {})
 
+    def test_bridging_and_monitoring_stop_accepting_password_sign_in(self):
+        current = seed()
+        clients = {client['clientId']: client for client in current['clients']}
+        live = frontends(current, password=True)
+
+        changes = plan(current, current, clients['cedar-e2e'], clients['cedar-angular-app'], None, live)
+
+        self.assertEqual([f'/admin/realms/CEDAR/clients/{live[name]["id"]}' for name in KeycloakRealm.FRONTEND_CLIENTS],
+                         [path for _, _, path, _ in changes])
+        for (_, method, _, body), name in zip(changes, KeycloakRealm.FRONTEND_CLIENTS):
+            self.assertEqual('PUT', method)
+            self.assertFalse(body['directAccessGrantsEnabled'])
+            self.assertEqual(live[name]['redirectUris'], body['redirectUris'], 'Everything else on the client stays')
+            self.assertNotIn('pkce.code.challenge.method', body['attributes'],
+                             'keycloak-js 21 sends no PKCE challenge unless asked to')
+
+    def test_frontend_clients_that_match_the_seed_need_nothing(self):
+        current = seed()
+        clients = {client['clientId']: client for client in current['clients']}
+        self.assertEqual([], plan(current, current, clients['cedar-e2e'], clients['cedar-angular-app'], None,
+                                  frontends(current)))
+
+    def test_a_realm_without_a_frontend_client_is_refused(self):
+        current = seed()
+        clients = {client['clientId']: client for client in current['clients']}
+        with self.assertRaises(KeycloakRealmError):
+            plan(current, current, clients['cedar-e2e'], clients['cedar-angular-app'], None,
+                 {'cedar-frontend-bridging': None})
+
     def test_a_realm_without_the_web_client_is_refused(self):
         current = seed()
         with self.assertRaises(KeycloakRealmError):
@@ -134,20 +172,20 @@ class KeycloakRealmApplyTest(unittest.TestCase):
 
     def test_check_reports_without_writing(self):
         realm, _, web = live_realm_before_hardening()
-        api = FakeAdminApi(realm, {'cedar-angular-app': web})
+        api = FakeAdminApi(realm, {'cedar-angular-app': web, **frontends(realm, password=True)})
 
         changes = KeycloakRealm.apply(api, seed(), check=True)
 
-        self.assertEqual(4, len(changes))
+        self.assertEqual(6, len(changes))
         self.assertEqual([('GET', '/admin/realms/CEDAR/client-scopes'), ('GET', '/admin/realms/CEDAR')], api.calls)
 
     def test_apply_writes_each_change(self):
         realm, _, web = live_realm_before_hardening()
-        api = FakeAdminApi(realm, {'cedar-angular-app': web})
+        api = FakeAdminApi(realm, {'cedar-angular-app': web, **frontends(realm, password=True)})
 
         KeycloakRealm.apply(api, seed())
 
-        self.assertEqual(['GET', 'GET', 'PUT', 'POST', 'PUT', 'PUT'], [method for method, _ in api.calls])
+        self.assertEqual(['GET', 'GET', 'PUT', 'POST', 'PUT', 'PUT', 'PUT', 'PUT'], [method for method, _ in api.calls])
 
 
 class KeycloakRealmCommandTest(unittest.TestCase):

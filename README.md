@@ -138,7 +138,8 @@ listener it has.
 running realm. Keycloak imports the seed only when it creates the realm, so a realm that already
 exists gets a seed change only this way. The command sets the code and token lifetimes, adds
 `cedar-e2e`, the client the test scripts sign in through with a password, and limits
-`cedar-angular-app` to the authorization-code flow with PKCE. `--check` reports the differences and
+`cedar-angular-app` to the authorization-code flow with PKCE. It also refuses password sign-in on
+`cedar-frontend-bridging` and `cedar-frontend-monitoring`. `--check` reports the differences and
 changes nothing. The command refuses any profile but `develop`, and any Keycloak not on this
 machine.
 
