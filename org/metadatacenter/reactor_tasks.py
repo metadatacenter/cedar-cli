@@ -37,7 +37,7 @@ def definitions(repo):
     if name == 'cedar-embeddable-designer':
         return {
             'dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
-            'unit': task('unit'), 'lint': task('all'), 'types': task('all'),
+            'unit': task('unit'), 'lint': task('all'), 'format': task('all'), 'types': task('all'),
             'boundaries': task('all'), 'packaging': task('all'), 'conformance': task('all'),
             'browser': task('browser', reads=['dist-bundle/cedar-embeddable-designer.js']),
             'visual': task('browser', reads=['dist-bundle/cedar-embeddable-designer.js']),

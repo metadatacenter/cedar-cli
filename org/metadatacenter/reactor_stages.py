@@ -11,7 +11,7 @@ from org.metadatacenter import reactor
 
 STAGES = {
     'cedar-embeddable-editor': ['domain', 'unit', 'lint', 'types', 'coordinator', 'visual'],
-    'cedar-embeddable-designer': ['unit', 'lint', 'types', 'boundaries', 'packaging',
+    'cedar-embeddable-designer': ['unit', 'lint', 'format', 'types', 'boundaries', 'packaging',
                                   'conformance', 'browser', 'visual'],
     'cedar-model-typescript-library': ['coverage', 'lint', 'types', 'yaml', 'json', 'browser'],
 }
