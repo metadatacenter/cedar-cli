@@ -532,12 +532,12 @@ await_ready {name}
              "/build/side.js"},
             set(server.requested))
 
-    def test_the_workspace_is_ready_only_when_the_build_its_bootstrap_loads_is(self):
-        bootstrap = _page("<script>fetch('/workspace-build/index.html')</script>")
-        build = _page('<script src="/workspace-build/main.js" type="module"></script>')
+    def test_the_workspace_is_ready_only_when_the_scripts_its_entry_names_are(self):
+        # Workspace serves its build's entry document at every route and in the build's directory.
+        entry = _page('<script src="/workspace-build/main.js" type="module"></script>')
         cases = {
-            "missing build": ({"/": bootstrap}, 1),
-            "served build": ({"/": bootstrap, "/workspace-build/index.html": build,
+            "missing build": ({"/": entry, "/workspace-build/index.html": entry}, 1),
+            "served build": ({"/": entry, "/workspace-build/index.html": entry,
                               "/workspace-build/main.js": _script()}, 0),
         }
         for case, (routes, expected) in cases.items():
@@ -548,7 +548,7 @@ await_ready {name}
 
                 self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
                 if expected:
-                    self.assertIn("/workspace-build/index.html answered 404", result.stderr)
+                    self.assertIn("/workspace-build/main.js answered 404", result.stderr)
                 else:
                     self.assertIn("ready ui-workspace", result.stdout)
 

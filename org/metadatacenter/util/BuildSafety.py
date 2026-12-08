@@ -606,12 +606,13 @@ def copy_frontend_source(checkout: Path, copy_root: Path, *, versioned=True) -> 
 def frontend_copy_ignore(checkout):
     def ignore(directory, names):
         excluded = set(names) & {'.git', 'node_modules', '.angular'}
-        # Workspace stages hashed assets without deleting old ones in the live checkout.
-        # A disposable build starts with no staged assets and writes/restores a complete output.
+        # Workspace staging keeps the live checkout's previous build beside its current one, and
+        # publishes the entry document as app/index.html. A disposable build starts with neither
+        # and writes/restores a complete output.
         if checkout.name == 'cedar-workspace':
             if Path(directory) == checkout:
                 excluded.add('.workspace-build')
             elif Path(directory) == checkout / 'app':
-                excluded.add('workspace-build')
+                excluded.update({'workspace-build', 'index.html'} & set(names))
         return excluded
     return ignore

@@ -191,10 +191,12 @@ class BuildSafetyTest(unittest.TestCase):
                 path = workspace_repo / output
                 path.mkdir(parents=True)
                 (path / 'stale.js').write_text('old bundle')
+            (workspace_repo / 'app/index.html').write_text('staged entry')
             with patch('org.metadatacenter.util.BuildSafety.frontend_runtime_collisions', return_value=[]):
                 with isolated_frontend_workspace(workspace_repo) as (workspace, _, _collisions):
                     self.assertFalse((workspace / '.workspace-build').exists())
                     self.assertFalse((workspace / 'app/workspace-build').exists())
+                    self.assertFalse((workspace / 'app/index.html').exists())
             self.assertTrue((workspace_repo / 'app/workspace-build/stale.js').exists())
 
     def test_estate_snapshot_detects_only_changes_after_the_baseline(self):

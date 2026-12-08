@@ -58,7 +58,7 @@ def definitions(repo):
         }
     if name == 'cedar-workspace':
         return {'npm test': task('unit'),
-                'npm run build': task('build', ['.workspace-build', 'app/workspace-build']),
+                'npm run build': task('build', ['.workspace-build', 'app/workspace-build', 'app/index.html']),
                 'npm run test:visual': task('browser', reads=['.workspace-build'])}
     if name in {'cedar-monitoring-src', 'cedar-bridging-src', 'cedar-openview-src'}:
         return {'npm test -- --watch=false': task('unit'),
