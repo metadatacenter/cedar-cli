@@ -49,7 +49,7 @@ import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Iterable, Mapping, NamedTuple
 
 from rich.console import Console
 
@@ -452,7 +452,7 @@ def keycloak_listener_findings(cedar_home, runner=subprocess.run) -> list[str]:
     remedy = "; run cedarcli build java, cedarcli dev copy-keycloak-listener and restart Keycloak"
     findings = [finding + remedy for finding in stamp_findings(
         "keycloak's event listener", jar, KEYCLOAK_LISTENER,
-        lambda repository: head if repository == KEYCLOAK_LISTENER else None)]
+        lambda repository: (head, "develop") if repository == KEYCLOAK_LISTENER else None)]
     started = keycloak_started(runner)
     if started is not None and started < jar.stat().st_mtime:
         findings.append(f"keycloak started before its {jar.name} was installed, so it runs an earlier listener; "
@@ -468,8 +468,27 @@ JAVA_LIBRARIES = ("cedar-artifact-library", "cedar-config-library", "cedar-core-
 JAVA_PARENT = "cedar-parent"
 
 
-def head_arrival(cedar_home, repository: str, runner=subprocess.run) -> tuple[float, str] | None:
-    """When the local develop branch took its current commit, and that commit, or None.
+class Head(NamedTuple):
+    """When a branch took its current commit here, that commit, and the branch's name."""
+
+    arrived: float
+    revision: str
+    branch: str
+
+
+def checked_out_branch(root: Path, runner=subprocess.run) -> str:
+    """The branch a checkout has checked out, or HEAD when it has none checked out."""
+    code, branch, _detail = _capture(runner, ["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=root)
+    return branch if code == 0 and branch else "HEAD"
+
+
+def head_arrival(cedar_home, repository: str, runner=subprocess.run,
+                 branch: str | None = "develop") -> Head | None:
+    """When a local branch took its current commit, and that commit, or None.
+
+    ``branch`` is the branch to read, by default develop, whose heads a smoke run records. None
+    reads the branch the checkout has checked out, which is the source a host that deploys
+    another branch builds from: staging and production build released main.
 
     A commit's own date says when it was made, which can be long before it reached this machine: a
     commit made elsewhere before a build and pulled after it would pass a comparison with that date.
@@ -479,8 +498,10 @@ def head_arrival(cedar_home, repository: str, runner=subprocess.run) -> tuple[fl
     root = _home(cedar_home) / repository
     if not (root / ".git").exists():
         return None
+    name = branch if branch is not None else checked_out_branch(root, runner)
+    ref = "HEAD" if name == "HEAD" else f"refs/heads/{name}"
     code, head, _detail = _capture(
-        runner, ["git", "log", "-1", "--format=%ct %H", "refs/heads/develop"], cwd=root)
+        runner, ["git", "log", "-1", "--format=%ct %H", ref], cwd=root)
     if code != 0 or not head.strip():
         return None
     committed, _, revision = head.strip().partition(" ")
@@ -489,11 +510,11 @@ def head_arrival(cedar_home, repository: str, runner=subprocess.run) -> tuple[fl
     except ValueError:
         return None
     code, moved, _detail = _capture(
-        runner, ["git", "reflog", "show", "-1", "--date=unix", "--format=%gd", "refs/heads/develop"], cwd=root)
+        runner, ["git", "reflog", "show", "-1", "--date=unix", "--format=%gd", ref], cwd=root)
     stamp = moved.strip().rpartition("@{")[2].rstrip("}") if code == 0 else ""
     if stamp.isdigit():
         arrived = max(arrived, float(stamp))
-    return arrived, revision
+    return Head(arrived, revision, name)
 
 
 def _library_jars(root: Path, version: str | None) -> list[Path]:
@@ -549,12 +570,13 @@ def stamp_source(properties: Mapping[str, str]) -> tuple[str | None, str | None]
     return repository or None, commit
 
 
-def stamp_findings(name: str, jar: Path, own: str, head_of) -> list[str]:
-    """Why a jar's stamps do not show it was built from the develop heads, or nothing when they do.
+def stamp_findings(name: str, jar: Path, own: str,
+                   head_of: Callable[[str], tuple[str, str] | None]) -> list[str]:
+    """Why a jar's stamps do not show it was built from the heads checked out here, or nothing when they do.
 
-    ``own`` is the repository the jar must carry a stamp of, and ``head_of`` answers the develop head
-    of a repository checked out here, or None. Every stamp of a repository checked out here must name
-    its head.
+    ``own`` is the repository the jar must carry a stamp of, and ``head_of`` answers the head of a
+    repository checked out here, as its commit and the branch it is the head of, or None. Every stamp
+    of a repository checked out here must name its head.
     """
     try:
         stamps = jar_stamps(jar)
@@ -568,8 +590,8 @@ def stamp_findings(name: str, jar: Path, own: str, head_of) -> list[str]:
             continue
         sources.add(repository)
         head = head_of(repository)
-        if head is not None and commit != head:
-            findings.append(f"{name} was built from {repository} {commit[:8]}, not develop {head[:8]}")
+        if head is not None and commit != head[0]:
+            findings.append(f"{name} was built from {repository} {commit[:8]}, not {head[1]} {head[0][:8]}")
     if own not in sources:
         findings.append(f"{name} was built without a stamp of {own}, so nothing says which commit it holds; "
                         "rebuild it with the current cedar-parent")
@@ -594,7 +616,7 @@ def stamped_dirty(cedar_home, services) -> list[str]:
     return sorted(dirty)
 
 
-def library_builds(cedar_home, arrival) -> tuple[dict[str, dict[str, int]], list[str]]:
+def library_builds(cedar_home, arrival: Callable[[str], Head | None]) -> tuple[dict[str, dict[str, int]], list[str]]:
     """The classes of each Java library's latest local build, and why any cannot stand for its head.
 
     ``arrival`` answers ``head_arrival`` for a repository. A library whose build predates its head
@@ -612,10 +634,12 @@ def library_builds(cedar_home, arrival) -> tuple[dict[str, dict[str, int]], list
         jars = _library_jars(home / library, version)
         if not jars:
             findings.append(f"{library} was built nowhere on this machine, so nothing shows the servers "
-                            f"embed develop {head[1][:8]}")
+                            f"embed {head.branch} {head.revision[:8]}")
             continue
         behind = [finding for jar in jars
-                  for finding in stamp_findings(library, jar, library, lambda repository: head[1] if repository == library else None)]
+                  for finding in stamp_findings(library, jar, library,
+                                                lambda repository: (head.revision, head.branch)
+                                                if repository == library else None)]
         if behind:
             findings.append(behind[0])
             continue
@@ -675,7 +699,8 @@ def application_jar(cedar_home, service: str) -> Path | None:
     return max(jars, key=lambda path: path.stat().st_mtime) if jars else None
 
 
-def source_currency_findings(cedar_home, services, runner=subprocess.run) -> list[str]:
+def source_currency_findings(cedar_home, services, runner=subprocess.run,
+                             branch: str | None = "develop") -> list[str]:
     """Which deployed jars were written before the source the record will say they covered.
 
     The controller's `current` column compares a process with its jar, which answers whether a
@@ -685,13 +710,20 @@ def source_currency_findings(cedar_home, services, runner=subprocess.run) -> lis
     parent whose versions the servers build against and for every library whose classes they
     embed. A library is held to its head through its own build, and each server jar must embed
     that build's classes unchanged.
-    """
-    arrivals: dict[str, tuple[float, str] | None] = {}
 
-    def arrival(repository):
+    ``branch`` selects the heads, as ``head_arrival`` reads it: develop for a smoke run, or None
+    for the branch each repository has checked out.
+    """
+    arrivals: dict[str, Head | None] = {}
+
+    def arrival(repository: str) -> Head | None:
         if repository not in arrivals:
-            arrivals[repository] = head_arrival(cedar_home, repository, runner)
+            arrivals[repository] = head_arrival(cedar_home, repository, runner, branch)
         return arrivals[repository]
+
+    def head_of(repository: str) -> tuple[str, str] | None:
+        head = arrival(repository)
+        return (head.revision, head.branch) if head is not None else None
 
     jars = {}
     for service in services:
@@ -707,11 +739,10 @@ def source_currency_findings(cedar_home, services, runner=subprocess.run) -> lis
     for service, jar in jars.items():
         repository = f"cedar-{service}-server"
         built = jar.stat().st_mtime
-        findings.extend(stamp_findings(service, jar, repository,
-                                       lambda source: (arrival(source) or (None, None))[1]))
-        if parent is not None and built < parent[0]:
-            findings.append(f"{service} was built before {JAVA_PARENT} develop {parent[1][:8]}, which "
-                            "sets the versions it builds against")
+        findings.extend(stamp_findings(service, jar, repository, head_of))
+        if parent is not None and built < parent.arrived:
+            findings.append(f"{service} was built before {JAVA_PARENT} {parent.branch} {parent.revision[:8]}, "
+                            "which sets the versions it builds against")
         if libraries:
             findings.extend(embedded_library_findings(service, jar, libraries))
     return findings

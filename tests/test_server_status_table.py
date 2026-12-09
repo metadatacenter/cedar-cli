@@ -104,6 +104,35 @@ class SourceCurrencyWarningTest(unittest.TestCase):
         self.assertIn("built before their source: resource", summary)
         self.assertIn("rebuild and restart", summary)
 
+    def test_a_service_is_named_once_however_many_stamps_report_it(self):
+        # A server jar carries the stamp of every library it embeds, and each can name another commit.
+        summary = self._summary([
+            "resource was built from cedar-core-library aaaaaaaa, not main bbbbbbbb",
+            "resource was built from cedar-model-library cccccccc, not main dddddddd",
+            "artifact was built from cedar-core-library aaaaaaaa, not main bbbbbbbb",
+        ])
+
+        self.assertIn("built before their source: resource, artifact; rebuild and restart", summary)
+
+    def test_status_holds_each_jar_to_the_branch_its_repository_has_checked_out(self):
+        captured = {}
+
+        def record(_home, _services, **kwargs):
+            captured.update(kwargs)
+            return []
+
+        output = StringIO()
+        with (
+            patch.object(Util, "get_servers", return_value=[]),
+            patch("org.metadatacenter.smoke_gate.source_currency_findings", side_effect=record),
+            patch.object(Util, "cedar_home", "/tmp/CEDAR"),
+            patch("org.metadatacenter.worker.ServerWorker.console",
+                  Console(file=output, width=200, color_system=None)),
+        ):
+            ServerWorker.status(list(self.STATUS))
+
+        self.assertIsNone(captured["branch"])
+
     def test_current_binaries_leave_the_summary_quiet(self):
         self.assertNotIn("built before their source", self._summary([]))
 
