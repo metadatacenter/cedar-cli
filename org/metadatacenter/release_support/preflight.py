@@ -49,11 +49,13 @@ from org.metadatacenter.release_support.output import (
 from org.metadatacenter.release_support.packages import (
     _verify_integrity,
     compare_cee_packages,
+    compare_component_packages,
     load_model_runtime,
 )
 from org.metadatacenter.release_support.policy import (
     DEV_CEE_NAME,
     PUBLIC_CEE_NAME,
+    PUBLIC_COMPONENTS,
     PUBLIC_NPM_REGISTRY,
     NPM_RELEASE_SURFACES,
     CHECKOUT_BYTES_PER_REPOSITORY,
@@ -884,6 +886,82 @@ class ReleasePreflight:
                 check, "warn",
                 f"the rehearsal passed, but CEE pins {', '.join(stale)} behind the train's source")]
         return []
+
+    def check_component_promotion_rehearsal(self) -> list[PreflightFinding]:
+        """Rehearse CED and CETP promotion proofs before dispatching a release-intended train."""
+        revisions = self.manifest.get("sourceRepositories", {})
+        findings: list[PreflightFinding] = []
+        for component in PUBLIC_COMPONENTS:
+            public_version = self.manifest.get(f"{component.id}Version")
+            revision = revisions.get(component.repository)
+            if not isinstance(public_version, str) or not isinstance(revision, str):
+                continue
+            check = f"{component.id}-promotion"
+            public_identity = f"{component.public_name}@{public_version}"
+            try:
+                public = self.http.read_json(
+                    f"{PUBLIC_NPM_REGISTRY}{component.public_name}/"
+                    f"{urllib.parse.quote(public_version)}",
+                    missing_ok=True)
+                if public is None:
+                    findings.append(PreflightFinding(
+                        check, "warn",
+                        f"{public_identity} is not on npmjs yet, so the promotion proof waits for "
+                        f"release plan; publish {component.label} before the train to rehearse it now"))
+                    continue
+                development = self._scoped_package_metadata(component.development_name)
+            except ReleaseError as error:
+                findings.append(PreflightFinding(check, "fail", str(error)))
+                continue
+            built = sorted(
+                (version for version, record in development.get("versions", {}).items()
+                 if isinstance(record, dict) and record.get("gitHead") == revision),
+                key=lambda version: (re.search(r"\.t\d+$", version) is None,
+                                     development.get("time", {}).get(version, "")))
+            if not built:
+                findings.append(PreflightFinding(
+                    check, "warn",
+                    f"no {component.development_name} development package records "
+                    f"{component.label} develop {revision[:12]}; proof will run after the train"))
+                continue
+            dev_version = built[-1]
+            package = self._source_json(component.repository, "package.json") or {}
+            stale = self._cee_pins_behind_train(package, revisions)
+            try:
+                dev_record = development["versions"][dev_version]
+                dev_tarball = self.http.read(dev_record["dist"]["tarball"])
+                _verify_integrity(f"{component.development_name}@{dev_version}", dev_tarball,
+                                  dev_record["dist"]["integrity"])
+                public_tarball = self.http.read(public[0]["dist"]["tarball"])
+                _verify_integrity(public_identity, public_tarball, public[0]["dist"]["integrity"])
+                compare_component_packages(
+                    component, dev_tarball, dev_version, public_tarball, public_version,
+                    model_runtime_loader=lambda version: load_model_runtime(self.http, version),
+                )
+            except (ReleaseError, KeyError, TypeError) as error:
+                if stale:
+                    findings.append(PreflightFinding(
+                        check, "warn",
+                        f"{component.development_name}@{dev_version} is not a promotion of "
+                        f"{public_identity} ({error}), but {component.label} pins "
+                        f"{', '.join(stale)} behind the train's source"))
+                else:
+                    findings.append(PreflightFinding(
+                        check, "fail",
+                        f"{component.development_name}@{dev_version}, built from {component.label} "
+                        f"develop {revision[:12]}, is not a promotion of {public_identity}: {error}",
+                        f"release plan would refuse this train's {component.label} the same way; "
+                        f"re-release {component.label} or fix the difference before dispatching"))
+                continue
+            console.print(
+                f"{component.label} promotion rehearsal: {dev_version} -> {public_version}, "
+                "bundles verified equivalent", markup=False)
+            if stale:
+                findings.append(PreflightFinding(
+                    check, "warn",
+                    f"the rehearsal passed, but {component.label} pins {', '.join(stale)} "
+                    "behind the train's source"))
+        return findings
 
     def _scoped_package_metadata(self, name: str) -> dict:
         url = NEXUS_NPM_REGISTRY.rstrip("/") + "/" + urllib.parse.quote(name, safe="")

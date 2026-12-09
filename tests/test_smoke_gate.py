@@ -1331,6 +1331,47 @@ class SourceCurrencyTest(unittest.TestCase):
             self.assertEqual(
                 [], smoke_gate.source_currency_findings(home, ["resource"], runner=runner))
 
+    @staticmethod
+    def _branches(checked_out, heads):
+        """Answer `git symbolic-ref` with the checked-out branch and `git log` with each ref's head."""
+        def log(args, _kwargs):
+            commit = heads.get(args[-1])
+            return FakeResult(stdout=f"2000 {commit}\n") if commit else FakeResult(128)
+        symbolic = FakeResult(stdout=checked_out) if checked_out else FakeResult(1)
+        return FakeRunner(answers=[(["git", "symbolic-ref"], symbolic), (["git", "log"], log)])
+
+    def test_a_release_host_is_held_to_the_branch_it_has_checked_out(self):
+        # Staging and production build released main; their develop branch has not moved in years.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self._service(home, "resource", jar_epoch=3_000, head_epoch=2_000, stamp="m" * 40)
+            runner = self._branches("main", {"refs/heads/main": "m" * 40, "refs/heads/develop": "d" * 40})
+
+            self.assertEqual(
+                [], smoke_gate.source_currency_findings(home, ["resource"], runner=runner, branch=None))
+            self.assertEqual(["resource was built from cedar-resource-server mmmmmmmm, not develop dddddddd"],
+                             smoke_gate.source_currency_findings(home, ["resource"], runner=runner))
+
+    def test_a_jar_behind_the_checked_out_branch_names_that_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self._service(home, "resource", jar_epoch=3_000, head_epoch=2_000, stamp="b" * 40)
+            runner = self._branches("main", {"refs/heads/main": "m" * 40})
+
+            findings = smoke_gate.source_currency_findings(home, ["resource"], runner=runner, branch=None)
+
+        self.assertEqual(["resource was built from cedar-resource-server bbbbbbbb, not main mmmmmmmm"], findings)
+
+    def test_a_detached_checkout_is_held_to_its_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self._service(home, "resource", jar_epoch=3_000, head_epoch=2_000, stamp="b" * 40)
+            runner = self._branches(None, {"HEAD": "h" * 40})
+
+            findings = smoke_gate.source_currency_findings(home, ["resource"], runner=runner, branch=None)
+
+        self.assertEqual(["resource was built from cedar-resource-server bbbbbbbb, not HEAD hhhhhhhh"], findings)
+
     def test_a_service_with_no_jar_is_not_an_accusation(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

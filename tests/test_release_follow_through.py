@@ -77,8 +77,15 @@ class FollowThroughTest(unittest.TestCase):
 
     def test_the_reactor_takes_the_jobs_and_workers_given(self):
         frontends = follow_through_steps(3, 12)[-1]
-        self.assertEqual(("build", "--jobs", "3", "--workers", "12", "frontends"), frontends.arguments)
-        self.assertEqual(("build", "frontends"), follow_through_steps()[-1].arguments)
+        self.assertEqual(
+            ("build", "--jobs", "3", "--workers", "12", "frontends", "--no-ui-review"),
+            frontends.arguments,
+        )
+        self.assertEqual(("build", "frontends", "--no-ui-review"), follow_through_steps()[-1].arguments)
+        self.assertEqual(
+            ("build", "--jobs", "3", "--workers", "12", "frontends"),
+            follow_through_steps(3, 12, ui_review=True)[-1].arguments,
+        )
 
     def test_a_failed_step_stops_the_rest_and_names_where_to_resume(self):
         recorder = Recorder(codes={"native": 1})

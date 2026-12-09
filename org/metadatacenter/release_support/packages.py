@@ -715,7 +715,8 @@ def compare_component_packages(
     the train's, as one quoted literal. The proof is directional: replacing that one literal in the
     train's bundle with the public version must reproduce the public bundle. A short public
     version such as 0.1.0 also occurs inside unrelated strings, so the proof never searches the
-    public bundle for it. A bundle that reports no version, as CETP's does not, must be identical.
+    public bundle for it. Both CED and CETP bundles report their version (`cedarEmbeddableDesignerVersion`
+    / `cedarEmbeddableTermPickerVersion`); any bundle carrying no version literal must be identical.
     """
 
     label = component.label

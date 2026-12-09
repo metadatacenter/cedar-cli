@@ -30,9 +30,11 @@ def _resume_command(selected, fallback):
             '--repo', _policy_component.REPOSITORY]
 
 
-def _dry_run(selected, resume, command):
+def _dry_run(selected, resume, command, *, skip_local_smoke=False):
     try:
-        summary, _source = _preflight_component._preflight(selected, resume, rehearsal=True)
+        preflight_kwargs = {'skip_local_smoke': True} if skip_local_smoke else {}
+        summary, _source = _preflight_component._preflight(
+            selected, resume, rehearsal=True, **preflight_kwargs)
     except ValueError as error:
         _output_component.console.print(f'[red]{error}[/red]')
         return 1
@@ -111,10 +113,15 @@ def _activate_release_toolchain():
         _output_component.console.print(f'Toolchain: {note}', markup=False)
 
 
-def dispatch(resume=None, dry_run=False, release_version=None, next_version=None, cee_version=None, accept_main_only=None):
+def dispatch(resume=None, dry_run=False, release_version=None, next_version=None, cee_version=None,
+             accept_main_only=None, ced_version=None, cetp_version=None,
+             skip_local_smoke=False, full_verify=False):
     from org.metadatacenter.train_support.release_intent import validate_intent, preflight
     try:
-        intent = validate_intent(release_version, next_version, cee_version)
+        intent = validate_intent(
+            release_version, next_version, cee_version,
+            ced_version=ced_version, cetp_version=cetp_version,
+        )
         if accept_main_only and not intent:
             raise ValueError('--accept-main-only requires a release-intended train')
     except ValueError as error:
@@ -128,7 +135,10 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
 
     if intent:
         try:
-            validate_intent(release_version, next_version, cee_version, selected)
+            validate_intent(
+                release_version, next_version, cee_version, selected,
+                ced_version=ced_version, cetp_version=cetp_version,
+            )
             source = BuildTrain._read(f'trains/{selected}.json') if resume else None
             _activate_release_toolchain()
             findings = preflight(intent, source=source, accepted_main_only=set(accept_main_only or []))
@@ -151,11 +161,18 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
         '--field', f'version={selected}',
         '--field', f'resume={"true" if resume else "false"}',
     ]
+    if full_verify:
+        command.extend(['--field', 'full_verify=true'])
     if dry_run:
+        if skip_local_smoke:
+            return _dry_run(selected, resume, command, skip_local_smoke=True)
         return _dry_run(selected, resume, command)
 
     try:
-        _preflight_component._preflight(selected, resume)
+        if skip_local_smoke:
+            _preflight_component._preflight(selected, resume, skip_local_smoke=True)
+        else:
+            _preflight_component._preflight(selected, resume)
         command = _resume_command(selected, command) if resume else command
     except ValueError as error:
         _output_component.console.print(f'[red]Build-train preflight failed: {error}[/red]')

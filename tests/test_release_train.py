@@ -2719,17 +2719,21 @@ class ReleaseBuildValidationTest(unittest.TestCase):
                     (root / "package.json").write_text("{}")
                     (root / "package-lock.json").write_text("{}")
             tasks = ReleaseBuildValidator(ReleaseState(root=Path(directory) / "state")).tasks(manifest)
-            for variant in ("release", "nextDevelopment"):
-                selected = [task for task in tasks if task["variant"] == variant]
-                self.assertEqual("maven", selected[-1]["kind"])
-                for demo in ("angular", "ember", "react"):
-                    group = [task for task in selected if f":cee-demo-{demo}:" in task["id"]]
-                    self.assertEqual(["npm-install", "frontend-verification",
-                                      "frontend-verification", "frontend-build"],
-                                     [task["kind"] for task in group])
-                    self.assertTrue(group[2]["tests"])
-                    self.assertEqual("test:ember" if demo == "ember" else "test",
-                                     group[2]["command"][-1])
+            release_selected = [task for task in tasks if task["variant"] == "release"]
+            self.assertEqual("maven", release_selected[-1]["kind"])
+            for demo in ("angular", "ember", "react"):
+                group = [task for task in release_selected if f":cee-demo-{demo}:" in task["id"]]
+                self.assertEqual(["npm-install", "frontend-verification",
+                                  "frontend-verification", "frontend-build"],
+                                 [task["kind"] for task in group])
+                self.assertTrue(group[2]["tests"])
+                self.assertEqual("test:ember" if demo == "ember" else "test",
+                                 group[2]["command"][-1])
+            next_selected = [task for task in tasks if task["variant"] == "nextDevelopment"]
+            self.assertEqual("maven", next_selected[-1]["kind"])
+            for demo in ("angular", "ember", "react"):
+                group = [task for task in next_selected if f":cee-demo-{demo}:" in task["id"]]
+                self.assertEqual(["npm-install", "frontend-build"], [task["kind"] for task in group])
 
     def test_resume_uses_the_recorded_frontend_recipe(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2738,8 +2742,9 @@ class ReleaseBuildValidationTest(unittest.TestCase):
                 directory='.', install=[], build=[], verify=[['npm','run','recorded-check']])]
             tasks = ReleaseBuildValidator(ReleaseState(root=Path(directory) / 'state')).tasks(manifest)
             checks = [task for task in tasks if task['kind']=='frontend-verification']
-            self.assertEqual(2, len(checks))
-            self.assertTrue(all(task['command']==['npm','run','recorded-check'] for task in checks))
+            self.assertEqual(1, len(checks))
+            self.assertEqual('release', checks[0]['variant'])
+            self.assertEqual(['npm','run','recorded-check'], checks[0]['command'])
 
     def test_a_staged_build_runs_last_and_records_the_bytes_it_staged(self):
         # The Designer's image serves components the package must carry, and Git ignores them.
@@ -2764,11 +2769,14 @@ class ReleaseBuildValidationTest(unittest.TestCase):
             validator = ReleaseBuildValidator(
                 ReleaseState(root=Path(directory) / 'state'), executor=stage)
             tasks = validator.tasks(manifest)
-            for variant in ('release', 'nextDevelopment'):
-                designer = [task['id'].rsplit(':', 1)[-1] for task in tasks
-                            if task['variant'] == variant and ':designer:' in task['id']]
-                self.assertEqual(['install', 'verify-0', 'verify-1', 'stage'], designer)
+            release_designer = [task['id'].rsplit(':', 1)[-1] for task in tasks
+                                if task['variant'] == 'release' and ':designer:' in task['id']]
+            self.assertEqual(['install', 'verify-0', 'verify-1', 'stage'], release_designer)
+            next_designer = [task['id'].rsplit(':', 1)[-1] for task in tasks
+                             if task['variant'] == 'nextDevelopment' and ':designer:' in task['id']]
+            self.assertEqual(['install', 'stage'], next_designer)
             task = next(task for task in tasks if task['id'] == 'release:npm:designer:stage')
+            self.assertTrue(task.get('reuseVerifiedOutput'))
             self.assertEqual(['npm', 'run', 'prepare:components'], task['command'])
             workspace = Path(manifest['versionPreparation']['release']['workspace'])
             self.assertEqual(
@@ -2803,14 +2811,17 @@ class ReleaseBuildValidationTest(unittest.TestCase):
                      setup=[['npm', 'ci', '--legacy-peer-deps']], verify=[]),
             ]
             tasks = ReleaseBuildValidator(ReleaseState(root=Path(directory) / 'state')).tasks(manifest)
+            host = [task for task in tasks
+                    if task['variant'] == 'release' and ':host:' in task['id']]
+            self.assertEqual(
+                [['npm', 'ci'], browser_install, browsers, ['npm', 'run', 'test:browser']],
+                [task['command'] for task in host])
+            self.assertEqual(['install', 'setup-0', 'setup-1', 'verify-0'],
+                             [task['id'].rsplit(':', 1)[-1] for task in host])
+            next_host = [task for task in tasks
+                         if task['variant'] == 'nextDevelopment' and ':host:' in task['id']]
+            self.assertEqual([['npm', 'ci']], [task['command'] for task in next_host])
             for variant in ('release', 'nextDevelopment'):
-                host = [task for task in tasks
-                        if task['variant'] == variant and ':host:' in task['id']]
-                self.assertEqual(
-                    [['npm', 'ci'], browser_install, browsers, ['npm', 'run', 'test:browser']],
-                    [task['command'] for task in host])
-                self.assertEqual(['install', 'setup-0', 'setup-1', 'verify-0'],
-                                 [task['id'].rsplit(':', 1)[-1] for task in host])
                 legacy = [task['command'] for task in tasks
                           if task['variant'] == variant and ':legacy:' in task['id']]
                 self.assertEqual([['npm', 'ci', '--legacy-peer-deps']], legacy)

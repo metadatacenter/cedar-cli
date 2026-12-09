@@ -239,11 +239,13 @@ class ServerWorker(Worker):
 
     @staticmethod
     def source_currency_warnings(native_rows):
-        """Which services run a jar written before their repository's develop head.
+        """Which services run a jar built from other source than their repository's checked-out head.
 
         The BINARY column compares a process with its jar. This compares the jar with the source
-        it is taken to serve, which is the question a redeploy is meant to settle and the one a
-        smoke run is recorded against.
+        it is taken to serve, which is the question a redeploy is meant to settle. That source is
+        the branch each repository has checked out: develop on a workstation, released main on
+        staging and production. Comparing with develop everywhere reported every jar on a release
+        host, whose develop branch nothing moves. A smoke run makes its own comparison with develop.
         """
         services = [
             row["service"] for row in native_rows
@@ -259,16 +261,15 @@ class ServerWorker(Worker):
         # not import at all if each named the other at module level.
         from org.metadatacenter import smoke_gate
         try:
-            findings = smoke_gate.source_currency_findings(cedar_home, services)
+            findings = smoke_gate.source_currency_findings(cedar_home, services, branch=None)
         except OSError:
             return []
-        behind = [finding.split(" was built", 1)[0] for finding in findings]
+        # A jar reports once for each module stamp that names another commit, and a server jar
+        # embeds the stamps of every library it carries, so one service can account for many.
+        behind = list(dict.fromkeys(finding.split(" was built", 1)[0] for finding in findings))
         if not behind:
             return []
-        return [
-            f"built before their source: {', '.join(behind)}; rebuild and restart, or a smoke "
-            f"run records heads these binaries do not carry"
-        ]
+        return [f"built before their source: {', '.join(behind)}; rebuild and restart"]
 
     # A probe answers or it does not, and the table is worth no wait beyond that. Without a bound,
     # `requests` waits forever and a server that accepts a connection and then hangs stalls every

@@ -159,6 +159,12 @@ def start(
     development_model_version: str = typer.Option(None, "--dev-model-version", help=DEV_MODEL_HELP),
     notes: list[str] = typer.Option(None, "--notes", help=NOTES_HELP),
     defer_baselines: bool = typer.Option(False, "--defer-baselines", help=DEFER_HELP),
+    full_development_checks: bool = typer.Option(
+        False, "--full-development-checks",
+        help="Run full browser/visual local CI on the mechanical post-release develop version advance"),
+    serial: bool = typer.Option(
+        False, "--serial",
+        help="Run CEE, CED and CETP sequentially instead of concurrently after the model verifies"),
 ):
     """Release packages to npmjs through a recorded, resumable route."""
     state = NpmReleaseState()
@@ -167,9 +173,15 @@ def start(
             home, tools, request, records = _preflight(
                 packages, next_base, model_version, development_model_version, notes, defer_baselines)
             run = {"id": run_identifier(request), "packages": records, "completed": [], "evidence": {},
-                   "deferBaselines": request.defer_baselines, "stage": None}
+                   "deferBaselines": request.defer_baselines,
+                   "skipMechanicalDevelopmentChecks": not full_development_checks,
+                   "fullDevelopmentChecks": full_development_checks,
+                   "serial": serial,
+                   "stage": None}
             state.start(run)
-            _drive(_route(home, tools, state), state, run)
+            route = _route(home, tools, state)
+            route.parallel = not serial
+            _drive(route, state, run)
     except NpmReleaseError as error:
         _say(str(error))
         raise typer.Exit(1) from error
@@ -215,7 +227,9 @@ def resume(
                         record["developmentModelVersion"] = development_model_version
                 state.save(run)
             home, tools = _context()
-            _drive(_route(home, tools, state), state, run)
+            route = _route(home, tools, state)
+            route.parallel = not bool(run.get("serial"))
+            _drive(route, state, run)
     except NpmReleaseError as error:
         _say(str(error))
         raise typer.Exit(1) from error

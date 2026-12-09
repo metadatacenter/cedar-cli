@@ -31,13 +31,25 @@ def train(
         release_version: str = typer.Option(None, "--release-version", help="Check release prerequisites before this train."),
         next_version: str = typer.Option(None, "--next-version", help="Intended next MAJOR.MINOR.PATCH-SNAPSHOT."),
         cee_version: str = typer.Option(None, "--cee-version", help="Intended public CEE version; equivalence is checked after the train."),
+        ced_version: str = typer.Option(None, "--ced-version", help="Intended public CED version to rehearse against the development build."),
+        cetp_version: str = typer.Option(None, "--cetp-version", help="Intended public CETP version to rehearse against the development build."),
         accept_main_only: list[str] = typer.Option(None, "--accept-main-only", help="Accept reviewed main-only replacement for this repository; repeat at release plan/start."),
+        skip_local_smoke: bool = typer.Option(False, "--skip-local-smoke", help="Skip the local native whole-stack smoke gate and rely on remote verify-docker-train."),
+        full_verify: bool = typer.Option(False, "--full-verify", help="Force full remote frontend browser/visual shards even when exact-SHA local CI passed."),
 ):
     """Publish an ordered, immutable Maven, npm, and Docker build train."""
     intent = {} if not any((release_version, next_version, cee_version)) else dict(
         release_version=release_version, next_version=next_version, cee_version=cee_version)
+    if ced_version:
+        intent['ced_version'] = ced_version
+    if cetp_version:
+        intent['cetp_version'] = cetp_version
     if accept_main_only:
         intent['accept_main_only'] = accept_main_only
+    if skip_local_smoke:
+        intent['skip_local_smoke'] = True
+    if full_verify:
+        intent['full_verify'] = True
     raise typer.Exit(code=BuildTrainWorker.dispatch(resume=resume, dry_run=dry_run, **intent))
 
 

@@ -5,6 +5,7 @@ from org.metadatacenter.util.BuildTrain import BuildTrain
 import json
 import re
 import subprocess
+from org.metadatacenter.github_ci import GithubCIProbeError, _gh_api_json, fetch_run_jobs
 from org.metadatacenter.train_support import policy as _policy_component
 
 
@@ -49,7 +50,7 @@ def _workflow_runs():
     command = [
         'gh', 'run', 'list', '--repo', _policy_component.REPOSITORY,
         '--workflow', _policy_component.WORKFLOW, '--limit', '100',
-        '--json', 'databaseId,status,conclusion,url,displayTitle,createdAt,updatedAt',
+        '--json', 'databaseId,attempt,status,conclusion,url,displayTitle,createdAt,updatedAt',
     ]
     try:
         result = subprocess.run(command, text=True, capture_output=True, check=False, env=invocation_environment())
@@ -98,24 +99,36 @@ def _workflow_run(version):
     )) if matches else None
 
 
-def _workflow_progress(run_id):
-    command = [
-        'gh', 'run', 'view', str(run_id), '--repo', _policy_component.REPOSITORY,
-        '--json', 'status,conclusion,url,jobs',
-    ]
+def _workflow_progress(run_id, *, attempt=None):
+    env = invocation_environment()
     try:
-        result = subprocess.run(command, text=True, capture_output=True, check=False, env=invocation_environment())
-    except OSError as error:
-        raise ValueError(f'cannot inspect workflow run {run_id}: {error}') from error
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip().splitlines()
-        raise ValueError(
-            f'cannot inspect workflow run {run_id}'
-            + (f': {detail[-1]}' if detail else ''))
-    try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise ValueError('GitHub CLI returned invalid workflow-run JSON') from error
+        meta = _gh_api_json(
+            f'repos/{_policy_component.REPOSITORY}/actions/runs/{run_id}',
+            runner=subprocess.run,
+            environment=env,
+        )
+        if not isinstance(meta, dict):
+            raise ValueError('GitHub CLI returned invalid workflow-run JSON')
+        run_attempt = attempt or meta.get('run_attempt')
+        jobs = fetch_run_jobs(
+            _policy_component.REPOSITORY,
+            run_id,
+            attempt=int(run_attempt) if run_attempt else None,
+            runner=subprocess.run,
+            environment=env,
+        )
+    except GithubCIProbeError as error:
+        detail = str(error)
+        if 'malformed JSON' in detail:
+            raise ValueError('GitHub CLI returned invalid workflow-run JSON') from error
+        raise ValueError(f'cannot inspect workflow run {run_id}: {detail}') from error
+    return {
+        'status': meta.get('status'),
+        'conclusion': meta.get('conclusion'),
+        'url': meta.get('html_url') or meta.get('url') or '',
+        'attempt': run_attempt,
+        'jobs': jobs,
+    }
 
 
 def _active_workflow_runs():

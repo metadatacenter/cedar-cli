@@ -259,7 +259,12 @@ class World(Tools):
             lock["packages"][f"node_modules/{name}"] = {"version": version, "resolved": resolved,
                                                         "integrity": f"sha512-{version}"}
             _write_json(cwd / "package-lock.json", lock)
-        elif argv[:3] in (["npm", "run", "test:package"], ["npm", "run", "dist"]):
+        elif argv[:3] in (
+            ["npm", "run", "test:package"],
+            ["npm", "run", "dist"],
+            ["npm", "run", "package:npm:prebuilt"],
+            ["node", "scripts/test-gate.mjs", "prepare"],
+        ):
             root = json.loads((cwd / "package.json").read_text())
             definition = next(row for row in PACKAGES.values() if (self.home / row.repository) == cwd)
             stage = cwd / definition.stage_directory
@@ -349,7 +354,7 @@ class World(Tools):
             git(work, "push", "origin", "main")
             pull.update(state="MERGED", merge=git(work, "rev-parse", "HEAD"), head=head)
             return Result(0, "", "")
-        if args[0] == "api" and args[1].endswith("/jobs?per_page=100"):
+        if args[0] == "api" and "/jobs?" in args[1]:
             run_id = args[1].split("/runs/")[1].split("/")[0]
             started = run_id not in {f"unstarted-{revision}" for revision in self.unstarted_ci}
             jobs = [{"name": "test", "conclusion": "failure" if started else "skipped"}]
@@ -474,7 +479,7 @@ def test_a_consumer_pins_the_public_model_and_returns_to_its_development_pin(wor
     assert re.search(r"INNER_VERSION = '\d{4}-\d\d-\d\d \d\d:\d\d';", trace)
     assert ("cedar-embeddable-editor", "release-2.0.34") in world.releases
     demos = [command for command in world.commands if "cee-demos" in command]
-    assert len(demos) == 2 and demos[1][-1].endswith(".tgz")
+    assert len(demos) == 1 and demos[0][-1].endswith(".tgz")
 
 
 def test_a_publish_interrupted_after_upload_resumes_by_proving_the_bytes(world, tmp_path):
@@ -557,14 +562,18 @@ def test_a_red_preparation_releases_the_fix_develop_takes_after_gating_it_again(
     prepared = record["evidence"]["commit"]["commit"]
     assert stopped["failure"]["stage"] == "checks"
     fix = _push_fix(checkout)
-    gates_before = sum(1 for command in world.commands if command == ("npm", "run", "test:ci"))
+    gates_before = sum(
+        1 for command in world.commands if command == ("node", "scripts/test-gate.mjs", "prepare")
+    )
 
     route = _route(world, state)
     lines = route.reprepare(stopped, "ced")
     state.save(stopped)
 
     assert lines[0].startswith(f"cedar-embeddable-designer: releases develop {fix[:8]}")
-    assert sum(1 for command in world.commands if command == ("npm", "run", "test:ci")) == gates_before + 1
+    assert sum(
+        1 for command in world.commands if command == ("node", "scripts/test-gate.mjs", "prepare")
+    ) == gates_before + 1
     record = stopped["packages"][0]
     assert record["completed"] == ["prepare", "gate", "commit", "push"]
     assert record["evidence"]["commit"]["commit"] == fix

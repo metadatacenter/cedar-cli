@@ -378,11 +378,30 @@ def frontends(dry_run: bool = typer.Option(False, help="Dry run"),
               ui_review: bool = typer.Option(
                   True, "--ui-review/--no-ui-review",
                   help="After the smoke, capture UI review evidence if a reviewed frontend source "
-                       "changed since the last complete capture. A failed capture never fails the build.")):
-    run_frontends(dry_run=dry_run, dump_plan=dump_plan, reuse=reuse, deploy=True, ui_review=ui_review)
+                       "changed since the last complete capture. A failed capture never fails the build."),
+              force_smoke: bool = typer.Option(
+                  False, "--force-smoke",
+                  help="Re-run whole-stack smoke even when a passing smoke-gate record already covers "
+                       "the exact clean current repository heads.")):
+    run_frontends(dry_run=dry_run, dump_plan=dump_plan, reuse=reuse, deploy=True,
+                  ui_review=ui_review, force_smoke=force_smoke)
 
 
-def run_frontends(*, dry_run=False, dump_plan=False, reuse=True, deploy=False, ui_review=True):
+def _smoke_already_covers_clean_heads(cedar_home: str) -> bool:
+    """Return True when a passing smoke-gate record already certifies exact clean develop heads."""
+    from org.metadatacenter import smoke_gate
+    try:
+        repositories = smoke_gate.train_repositories(cedar_home)
+        heads, dirty, problems = smoke_gate.develop_heads(cedar_home, repositories)
+        if dirty or problems or smoke_gate.absent_repositories(cedar_home, repositories):
+            return False
+        return not smoke_gate.findings_for(cedar_home, heads)
+    except Exception:
+        return False
+
+
+def run_frontends(*, dry_run=False, dump_plan=False, reuse=True, deploy=False,
+                  ui_review=True, force_smoke=False):
     """Shared source verification; deployment is exclusively the full build command's contract."""
     from org.metadatacenter.cee_demos import check_selection
     from org.metadatacenter.frontend_timings import frontend_timings
@@ -427,9 +446,14 @@ def run_frontends(*, dry_run=False, dump_plan=False, reuse=True, deploy=False, u
                     subprocess.run([sys.executable, str(home / 'cedar-development/ops/runtime/frontend_reactor_runtime.py'),
                                     'verify', str(home), str(home / repository)], check=True)
             with timing.phase('whole-stack smoke'):
-                code = run_smoke(rest_workers=4 if current_context().settings.build_workers >= 12 else None)
-                if code:
-                    raise typer.Exit(code)
+                if not force_smoke and _smoke_already_covers_clean_heads(Util.cedar_home):
+                    console.print(
+                        "Reusing passing whole-stack smoke record for the exact current repository heads "
+                        "(pass --force-smoke to re-run).")
+                else:
+                    code = run_smoke(rest_workers=4 if current_context().settings.build_workers >= 12 else None)
+                    if code:
+                        raise typer.Exit(code)
             # Evidence for a later independent review, while the stack is still this build's alone.
             # A failed capture is reported and never fails the build.
             if ui_review:

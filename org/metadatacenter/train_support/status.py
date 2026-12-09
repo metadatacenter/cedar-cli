@@ -221,16 +221,33 @@ def status(version=None, watch=False):
         _output_component.console.print(f'[yellow]{error}[/yellow]')
 
     progress = None
+    watch_aborted = False
+    max_poll_errors = 12
     if workflow:
         run_id = workflow.get('databaseId')
         try:
-            progress = _workflow_component._workflow_progress(run_id)
+            consecutive_errors = 0
             previous = None
             watch_started = time.monotonic()
             last_report = watch_started - _policy_component.WATCH_HEARTBEAT_SECONDS
-            while watch and progress.get('status') in {
-                'queued', 'in_progress', 'waiting', 'pending',
-            }:
+            while True:
+                try:
+                    progress = _workflow_component._workflow_progress(run_id)
+                    consecutive_errors = 0
+                except ValueError as error:
+                    consecutive_errors += 1
+                    if not watch or consecutive_errors >= max_poll_errors:
+                        raise
+                    _output_component.console.print(
+                        f'[yellow]Transient poll error ({consecutive_errors}/{max_poll_errors}): {error}; retrying in 15s[/yellow]',
+                        soft_wrap=True,
+                    )
+                    time.sleep(15)
+                    continue
+                if not (watch and progress.get('status') in {
+                    'queued', 'in_progress', 'waiting', 'pending',
+                }):
+                    break
                 summary = _workflow_summary(progress)
                 now = time.monotonic()
                 heartbeat = now - last_report >= _policy_component.WATCH_HEARTBEAT_SECONDS
@@ -244,7 +261,6 @@ def status(version=None, watch=False):
                     previous = summary
                     last_report = now
                 time.sleep(10)
-                progress = _workflow_component._workflow_progress(run_id)
             summary = _workflow_summary(progress)
             if summary != previous:
                 _output_component.console.print(summary, soft_wrap=True)
@@ -256,6 +272,7 @@ def status(version=None, watch=False):
             _output_component.console.print('[yellow]Stopped watching; the workflow is still running.[/yellow]')
             return 130
         except ValueError as error:
+            watch_aborted = watch
             _output_component.console.print(f'[yellow]{error}[/yellow]')
 
     records = _workflow_component._stage_records(selected)
@@ -268,4 +285,6 @@ def status(version=None, watch=False):
     if _render_recovery(selected, records, progress or workflow):
         _render_releasability(selected)
         return 0
+    if watch_aborted:
+        return 1
     return int(bool(progress and progress.get('conclusion') in _policy_component.FAILED_CONCLUSIONS))

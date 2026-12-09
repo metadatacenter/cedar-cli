@@ -59,15 +59,19 @@ def validate_active_release_builds(
     }:
         raise ReleaseError(f"cannot validate builds while release is {manifest.get('phase')}")
     validator = validator or ReleaseBuildValidator(state)
+    host_home = validator.environment.get("CEDAR_HOME")
+    if host_home and "CEDAR_WORKER_POOL" not in validator.environment and Path(host_home).is_dir():
+        from org.metadatacenter.util.worker_pool import POOL_VARIABLE, WorkerPool
+        try:
+            pool = WorkerPool.shared(host_home)
+            validator.environment[POOL_VARIABLE] = str(pool.directory)
+        except OSError:
+            pass
     tasks = validator.tasks(manifest)
     task_ids = {task["id"] for task in tasks}
     evidence = copy.deepcopy(manifest.get("buildValidation") or {
         "startedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "policy": {
-            "releaseMavenTests": True,
-            "nextDevelopmentMavenTests": False,
-            "frontendProductionBuilds": True,
-        },
+        "policy": ReleaseBuildValidator.policy(manifest),
         "completedTasks": {},
     })
     completed = evidence.get("completedTasks")
@@ -86,8 +90,8 @@ def validate_active_release_builds(
     pending = [{**task, "evidenceAttempt": evidence["attempt"]}
                for task in tasks if task["id"] not in completed]
     jobs = manifest.get("buildConcurrency", {}).get("jobs", 1)
-    if not isinstance(jobs, int) or not 1 <= jobs <= 4:
-        raise ReleaseError("Release build jobs must be between 1 and 4")
+    if not isinstance(jobs, int) or not 1 <= jobs <= 16:
+        raise ReleaseError("Release build jobs must be between 1 and 16")
     records, failures, active = {}, {}, set()
 
     def run(task):
@@ -233,8 +237,8 @@ def integrate_active_release(
     from org.metadatacenter.build_scheduler import run_graph
     from org.metadatacenter.release_support.parallel import checked_map
     jobs = manifest.get('remoteConcurrency', {}).get('jobs', 1)
-    if not isinstance(jobs, int) or not 1 <= jobs <= 4:
-        raise ReleaseError('Release remote jobs must be between 1 and 4')
+    if not isinstance(jobs, int) or not 1 <= jobs <= 12:
+        raise ReleaseError('Release remote jobs must be between 1 and 12')
     repositories = [task['repository'] for task in tasks]
     if len(set(repositories)) != len(repositories):
         raise ReleaseError('Remote integration tasks must own distinct repositories')

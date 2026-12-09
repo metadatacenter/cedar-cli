@@ -183,7 +183,10 @@ def _docker_ready(environment: dict) -> bool:
 def run_repository(cedar_home: Path, repository: str, revision: str, coverage: RepositoryCoverage,
                    registry: Registry, *, source_environment: dict, post: bool,
                    reporter: Callable[[str], None], runner=subprocess.run,
-                   parallel: int = 4) -> RepositoryOutcome:
+                   parallel: int | None = None) -> RepositoryOutcome:
+    if parallel is None:
+        from org.metadatacenter.util.InvocationContext import default_local_ci_parallel
+        parallel = default_local_ci_parallel()
     environment, notes = toolchain_environment(source_environment)
     for note in notes:
         reporter(f"Toolchain: {note}")
@@ -261,7 +264,8 @@ def _with_log_digest(record: dict) -> dict:
 
 
 def run(cedar_home, repositories: list[str], *, revisions: dict[str, str] | None = None,
-        jobs: int = 2, post: bool = True, reporter: Callable[[str], None] = print,
+        jobs: int = 2, parallel: int | None = None, post: bool = True,
+        reporter: Callable[[str], None] = print,
         source_environment: dict | None = None) -> list[RepositoryOutcome]:
     import os
     cedar_home = Path(cedar_home)
@@ -292,8 +296,10 @@ def run(cedar_home, repositories: list[str], *, revisions: dict[str, str] | None
     def execute(plan):
         repository, revision, coverage = plan
         try:
+            kwargs = {"parallel": parallel} if parallel is not None else {}
             return run_repository(cedar_home, repository, revision, coverage, registry,
-                                  source_environment=source_environment, post=post, reporter=reporter)
+                                  source_environment=source_environment, post=post,
+                                  reporter=reporter, **kwargs)
         except LocalCIError as error:
             return RepositoryOutcome(repository, revision, "error", str(error))
 

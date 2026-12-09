@@ -56,6 +56,22 @@ def definitions(repo):
             'package': task('package', reads=['dist']),
             'browser': task('browser', reads=['dist']),
         }
+    if name == 'cedar-embeddable-term-picker':
+        return {
+            'dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
+            'unit': task('unit'), 'lint': task('all'), 'format': task('all'), 'types': task('all'),
+            'packaging': task('all'),
+            'browser': task('browser', reads=['dist-bundle/cedar-embeddable-term-picker.js']),
+            'npm run test:visual': task('browser', reads=['dist-bundle/cedar-embeddable-term-picker.js']),
+        }
+    if name == 'cedar-template-designer':
+        return {
+            'npm run prepare:components': task('build', ['app/components', 'app/host']),
+            'npm test': task('unit', reads=['app/components', 'app/host']),
+            'env CEDAR_REQUIRE_SHARED_EDITORS=1 npm run test:browser': task(
+                'browser', reads=['app/components', 'app/host'],
+            ),
+        }
     if name == 'cedar-workspace':
         return {'npm test': task('unit'),
                 'npm run build': task('build', ['.workspace-build', 'app/workspace-build', 'app/index.html']),

@@ -11,7 +11,7 @@ from typing import Callable
 
 
 GREEN_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
-TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
+TRANSIENT_HTTP_CODES = frozenset({500, 502, 503, 504})
 
 
 @dataclass(frozen=True)
@@ -189,26 +189,132 @@ def latest_runs_by_name(runs: tuple[dict, ...] | list[dict]) -> dict[str, dict]:
 LOCAL_CI_STATUS_CONTEXT = "cedar/local-ci"
 
 
+def _gh_api_json(
+    route: str,
+    *,
+    runner=None,
+    environment=None,
+    sleeper: Callable[[float], None] = time.sleep,
+    delays: tuple[float, ...] = (1, 2, 4),
+):
+    """Fetch JSON from `gh api <route>`, retrying transient HTTP 5xx and transport failures."""
+    runner = runner or subprocess.run
+    total = len(delays) + 1
+    for index in range(total):
+        try:
+            result = runner(
+                ["gh", "api", route],
+                text=True,
+                capture_output=True,
+                check=False,
+                env=environment,
+            )
+        except OSError as error:
+            detail = str(error)
+            if index < len(delays) and _transient_error(detail):
+                sleeper(delays[index])
+                continue
+            raise GithubCIProbeError(f"{route}: {detail}") from error
+        stdout = getattr(result, "stdout", None) or ""
+        stderr = getattr(result, "stderr", None) or ""
+        if getattr(result, "returncode", 1):
+            detail = (stderr or stdout).strip()
+            last_line = detail.splitlines()[-1] if detail else f"exit {getattr(result, 'returncode', 1)}"
+            if index < len(delays) and _transient_error(detail):
+                sleeper(delays[index])
+                continue
+            raise GithubCIProbeError(f"{route}: {last_line}")
+        try:
+            return json.loads(stdout or "null")
+        except (json.JSONDecodeError, TypeError) as error:
+            raise GithubCIProbeError(f"{route}: malformed JSON") from error
+    raise AssertionError("unreachable gh api retry state")
+
+
+def fetch_run_jobs(
+    repository: str,
+    run_id,
+    *,
+    attempt: int | None = None,
+    runner=None,
+    environment=None,
+    sleeper: Callable[[float], None] = time.sleep,
+    delays: tuple[float, ...] = (1, 2, 4),
+    page_sizes: tuple[int, ...] = (30, 10),
+) -> list[dict]:
+    """Fetch a workflow run's jobs with small pages and cascading page-size fallback.
+
+    GitHub's `/jobs?per_page=100` endpoint returns HTTP 502 on multi-attempt runs with many
+    matrix jobs and steps. Pinning the attempt path and using smaller pages (falling back from
+    30 to 10 on transient 5xx responses) avoids server-side serialization timeouts.
+    """
+    owner_repo = repository if "/" in repository else f"metadatacenter/{repository}"
+    base = (
+        f"repos/{owner_repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
+        if attempt is not None
+        else f"repos/{owner_repo}/actions/runs/{run_id}/jobs"
+    )
+    last_error: GithubCIProbeError | None = None
+    for page_size in page_sizes:
+        collected: list[dict] = []
+        page = 1
+        try:
+            while True:
+                sep = "?"
+                extra = "filter=latest&" if attempt is None else ""
+                route = f"{base}{sep}{extra}per_page={page_size}&page={page}"
+                payload = _gh_api_json(
+                    route, runner=runner, environment=environment,
+                    sleeper=sleeper, delays=delays,
+                )
+                if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+                    raise GithubCIProbeError(f"{base}: response has no jobs list")
+                batch = [job for job in payload["jobs"] if isinstance(job, dict)]
+                collected.extend(batch)
+                total_count = payload.get("total_count")
+                if not batch or len(batch) < page_size:
+                    return collected
+                if isinstance(total_count, int) and len(collected) >= total_count:
+                    return collected
+                page += 1
+        except GithubCIProbeError as error:
+            last_error = error
+            if not _transient_error(str(error)):
+                raise
+    assert last_error is not None
+    raise last_error
+
+
 def newest_commit_status(repository: str, revision: str, context: str, *, runner=None,
-                         environment=None) -> tuple[dict | None, str]:
+                         environment=None, sleeper: Callable[[float], None] = time.sleep,
+                         delays: tuple[float, ...] = (1, 2, 4)) -> tuple[dict | None, str]:
     """The newest commit status GitHub holds under one context, or the reason it holds none."""
     runner = runner or subprocess.run
-    try:
-        result = runner(["gh", "api", f"repos/metadatacenter/{repository}/commits/{revision}/statuses"
-                         "?per_page=100"], text=True, capture_output=True, check=False, env=environment)
-    except OSError as error:
-        return None, f"the {context} status is unreadable: {error}"
-    stdout = getattr(result, "stdout", None) or ""
-    if getattr(result, "returncode", 1):
-        detail = (getattr(result, "stderr", None) or stdout).strip()[:120]
-        return None, f"the {context} status is unreadable: {detail}"
-    try:
-        statuses = json.loads(stdout or "[]")
-    except (json.JSONDecodeError, TypeError):
-        return None, f"the {context} status is malformed"
-    if not isinstance(statuses, list):
-        return None, f"the {context} status is malformed"
-    ours = [status for status in statuses if isinstance(status, dict) and status.get("context") == context]
+    ours: list[dict] = []
+    page = 1
+    while page <= 10:
+        route = (
+            f"repos/metadatacenter/{repository}/commits/{revision}/statuses?per_page=100"
+            if page == 1
+            else f"repos/metadatacenter/{repository}/commits/{revision}/statuses?per_page=100&page={page}"
+        )
+        try:
+            statuses = _gh_api_json(
+                route, runner=runner, environment=environment,
+                sleeper=sleeper, delays=delays,
+            )
+        except GithubCIProbeError as error:
+            detail = str(error).removeprefix(f"{route}: ")
+            if detail == "malformed JSON":
+                return None, f"the {context} status is malformed"
+            return None, f"the {context} status is unreadable: {detail[:120]}"
+        if not isinstance(statuses, list):
+            return None, f"the {context} status is malformed"
+        ours.extend(status for status in statuses
+                    if isinstance(status, dict) and status.get("context") == context)
+        if len(statuses) < 100:
+            break
+        page += 1
     if not ours:
         return None, f"no {context} status on {revision[:8]}"
     return max(ours, key=lambda status: status.get("updated_at") or status.get("created_at") or ""), ""

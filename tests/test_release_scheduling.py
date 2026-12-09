@@ -8,5 +8,5 @@ class ReleaseSchedulingTest(unittest.TestCase):
             ('release','b','npm-install'), ('release','parent','maven'),
             ('release','libraries','maven'), ('nextDevelopment','a','npm-install'),
             ('nextDevelopment','parent','maven')]]
-        self.assertEqual({0:set(),1:{0},2:set(),3:{0,1,2},4:{0,1,2,3},
-                          5:set(),6:{5}}, build_edges(tasks))
+        self.assertEqual({0:set(),1:{0},2:set(),3:set(),4:{3},
+                          5:set(),6:set()}, build_edges(tasks))

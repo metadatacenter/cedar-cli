@@ -634,6 +634,8 @@ class ReleasePlanner:
             package = retained_copy(model)
             component_wiring.extend({**consumer, 'package': package} for consumer in model_consumers)
 
+        from org.metadatacenter.util.InvocationContext import host_release_concurrency
+        defaults = host_release_concurrency()
         manifest = {
             "schemaVersion": 1,
             "developmentVerificationPolicy": 1,
@@ -665,8 +667,19 @@ class ReleasePlanner:
             "releaseRepositories": release_repositories,
             "mavenRepositories": maven_repositories,
             "mavenPhases": maven_phases,
-            "buildConcurrency": {"jobs": 2, "workers": 4, "mavenThreads": 2},
-            "remoteConcurrency": {"jobs": 4},
+            "buildConcurrency": {
+                "jobs": defaults["jobs"],
+                "workers": defaults["workers"],
+                "mavenThreads": defaults["mavenThreads"],
+            },
+            "remoteConcurrency": {"jobs": defaults["remoteJobs"]},
+            "buildValidationPolicy": {
+                "releaseMavenTests": True,
+                "nextDevelopmentMavenTests": False,
+                "releaseFrontendTests": False,
+                "nextDevelopmentFrontendTests": False,
+                "frontendProductionBuilds": True,
+            },
             "reuseValidatedMavenCache": True,
             "publicationPlan": publication_plan,
             "dockerFrontendDefaults": docker_frontend_defaults,

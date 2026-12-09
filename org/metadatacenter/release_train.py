@@ -519,20 +519,41 @@ def start(
         None, "--accept-red-develop", help=ACCEPT_RED_DEVELOP_HELP),
     accept_main_only: list[str] = typer.Option(
         None, "--accept-main-only", help=ACCEPT_MAIN_ONLY_HELP),
-    jobs: int = typer.Option(2, "--jobs", min=1, max=4, help="Concurrent isolated release builds"),
-    workers: int = typer.Option(4, "--workers", min=1, max=16, help="Workers within each frontend build"),
-    maven_threads: int = typer.Option(2, "--maven-threads", min=1, max=8, help="Maven reactor threads per variant"),
+    jobs: int = typer.Option(None, "--jobs", min=1, max=16, help="Concurrent isolated release builds (defaults to host CPU/RAM scale)"),
+    workers: int = typer.Option(None, "--workers", min=1, max=16, help="Workers within each frontend build (defaults to host CPU/RAM scale)"),
+    maven_threads: int = typer.Option(None, "--maven-threads", min=1, max=16, help="Maven reactor threads per variant (defaults to host CPU/RAM scale)"),
+    full_frontend_tests: bool = typer.Option(
+        False, "--full-frontend-tests",
+        help="Re-run every release frontend browser/unit suite even when only versions and proven-equivalent component pins changed"),
+    remote_development_ci: bool = typer.Option(
+        False, "--remote-development-ci",
+        help="Wait for remote GitHub Actions on all next-development commits instead of verifying mechanical version bumps locally"),
     verbose: bool = typer.Option(
         False, "--verbose", help="Stream full task output instead of compact progress"),
 ):
     """Run a manifest-owned train release through verified Git and publication stages."""
+    from org.metadatacenter.util.InvocationContext import host_release_concurrency
     state = ReleaseState()
     try:
         with state.exclusive():
             _activate_toolchain()
             manifest = _build_or_exit(
                 release_version, next_version, from_train, cee_version, ced_version, cetp_version)
-            manifest["buildConcurrency"] = {"jobs": jobs, "workers": workers, "mavenThreads": maven_threads}
+            defaults = host_release_concurrency()
+            manifest["buildConcurrency"] = {
+                "jobs": defaults["jobs"] if jobs is None else jobs,
+                "workers": defaults["workers"] if workers is None else workers,
+                "mavenThreads": defaults["mavenThreads"] if maven_threads is None else maven_threads,
+            }
+            manifest["buildValidationPolicy"] = {
+                "releaseMavenTests": True,
+                "nextDevelopmentMavenTests": False,
+                "releaseFrontendTests": bool(full_frontend_tests),
+                "nextDevelopmentFrontendTests": False,
+                "frontendProductionBuilds": True,
+            }
+            if not remote_development_ci:
+                manifest["developmentVerificationMode"] = "local-version-bump"
             accepted_red_develop = _parse_accepted_red_develop(accept_red_develop)
             accepted_main_only = {value.strip() for value in (accept_main_only or []) if value.strip()}
             record_acceptances(manifest, accepted_red_develop, accepted_main_only)
@@ -625,6 +646,9 @@ def follow_through(
     dry_run: bool = typer.Option(False, "--dry-run", help="List the steps and change nothing"),
     jobs: int = typer.Option(None, "--jobs", help="Frontend reactor build jobs"),
     workers: int = typer.Option(None, "--workers", help="Frontend reactor workers per job"),
+    ui_review: bool = typer.Option(
+        False, "--ui-review/--no-ui-review",
+        help="Capture UI review screenshots after the follow-through frontend smoke (off by default)"),
 ):
     """Finish on this workstation what an accepted release leaves to do.
 
@@ -632,7 +656,7 @@ def follow_through(
     lock baselines, dispatch the stale contracts, build Java, restart the services, and run the
     frontend reactor and its smoke, stopping at the first step that fails.
     """
-    steps = follow_through_steps(jobs, workers)
+    steps = follow_through_steps(jobs, workers, ui_review=ui_review)
     if dry_run:
         for number, step in enumerate(steps, 1):
             command = f" (cedarcli {' '.join(step.arguments)})" if step.arguments else ""
