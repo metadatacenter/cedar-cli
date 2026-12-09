@@ -168,6 +168,24 @@ def _output_lines(process, tick=None):
             yield line
 
 
+def _terminal_owner_group():
+    """Return the CLI's process group if it holds the foreground of its controlling terminal.
+
+    Only then can the CLI lend the terminal to a child. Otherwise this returns None. Standard input can be a terminal that is
+    not the controlling terminal of this process: util-linux `su -c` starts its command in a new
+    session with no controlling terminal while fd 0 is still the caller's pty. tcgetpgrp then fails
+    with ENOTTY, and the command runs as it would with no terminal at all.
+    """
+    if threading.current_thread() is not threading.main_thread() or not os.isatty(0):
+        return None
+    try:
+        foreground = os.tcgetpgrp(0)
+    except OSError:
+        return None
+    group = os.getpgrp()
+    return group if foreground == group else None
+
+
 def run_process(argv, *, cwd=None, env=None, on_line=None):
     """Execute literal arguments and reap the process even when streaming is interrupted.
 
@@ -177,9 +195,7 @@ def run_process(argv, *, cwd=None, env=None, on_line=None):
     """
     if isinstance(argv, (str, bytes)) or not argv:
         raise ValueError('Process arguments must be a nonempty sequence, not a shell string')
-    shell_group = None
-    if threading.current_thread() is threading.main_thread() and os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp():
-        shell_group = os.getpgrp()
+    shell_group = _terminal_owner_group()
     process = _spawn(list(argv), cwd=cwd, env=process_environment(env))
     lines = []
     handoff = None
