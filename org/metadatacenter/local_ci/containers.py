@@ -205,9 +205,15 @@ def cleanup_on_interrupt(*, reporter=None):
     try:
         yield
     finally:
-        cleanup_active_containers()
+        # The registry is process-wide, and concurrent local CI runs (the npm release route's
+        # packages, for one) each enter this context. A run that ends must not remove the
+        # containers another run is still using: each job ends its own container, so only the
+        # last context to leave sweeps whatever an abnormal exit left behind.
         with _HANDLER_LOCK:
             _HANDLER_DEPTH = max(0, _HANDLER_DEPTH - 1)
+            last = _HANDLER_DEPTH == 0
+        if last:
+            cleanup_active_containers()
         if installed_handlers and is_main:
             for sig, previous in installed_handlers.items():
                 try:

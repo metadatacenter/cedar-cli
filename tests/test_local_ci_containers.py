@@ -500,3 +500,25 @@ def test_cleanup_on_interrupt_removes_active_containers_on_sigterm():
     assert ["docker", "rm", "--force", "--volumes", "cedar-local-ci-r1-abc"] in removed
     assert "cedar-local-ci-r1-abc" not in containers.active_containers()
     containers.reset_cancellation()
+
+
+def test_a_run_that_ends_leaves_a_concurrent_run_s_containers_running():
+    removed = []
+
+    def fake_runner(command, **_kwargs):
+        removed.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    containers.reset_cancellation()
+    with containers.cleanup_on_interrupt():
+        with containers.cleanup_on_interrupt():
+            containers.register_active_container("cedar-local-ci-ced-abc", {}, runner=fake_runner)
+            with containers.cleanup_on_interrupt():
+                containers.register_active_container("cedar-local-ci-cetp-def", {}, runner=fake_runner)
+                containers.unregister_active_container("cedar-local-ci-cetp-def")
+            assert removed == []
+            assert "cedar-local-ci-ced-abc" in containers.active_containers()
+        assert removed == []
+    assert ["docker", "rm", "--force", "--volumes", "cedar-local-ci-ced-abc"] in removed
+    assert containers.active_containers() == ()
+    containers.reset_cancellation()
