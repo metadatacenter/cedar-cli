@@ -1,0 +1,589 @@
+"""Scratch-copy diff-scoped mutation testing for Java (PIT) and TypeScript (Stryker).
+
+Follows CEDAR's mutation-testing policy (TESTING-RUNBOOK.md, BACKEND-RUNBOOK.md, FRONTEND-RUNBOOK.md):
+- Never mutates dependencies, POMs, or lockfiles in any repository checkout; archives a known
+  commit via ``git archive`` into a scratch directory.
+- Mirrors Surefire JVM properties and environment variables directly from ``cedar-parent/pom.xml``
+  so PIT child JVMs never drift from Surefire's test-isolation baseline.
+- Cleans up orphaned ``.embedmongo`` processes after a PIT run without disturbing running tests.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from typing import Callable, Optional
+import xml.etree.ElementTree as ET
+
+from org.metadatacenter.util.BuildSafety import embedded_mongo_processes
+
+
+PIT_MAVEN_VERSION = "1.30.2"
+PIT_JUNIT5_VERSION = "1.2.3"
+STRYKER_VERSION = "10.1.1"
+VALID_MUTATORS = ("DEFAULTS", "STRONGER", "ALL")
+
+_MVN_NS = {"m": "http://maven.apache.org/POM/4.0.0"}
+_PROP_REF = re.compile(r"\$\{([^}]+)\}")
+
+
+@dataclass(frozen=True)
+class SurefireConfig:
+    jvm_args: tuple[str, ...]
+    env_vars: dict[str, str]
+
+
+@dataclass(frozen=True)
+class MutationPlan:
+    repo_name: str
+    repo_path: Path
+    kind: str  # "java" or "typescript"
+    tool: str  # "pit" or "stryker"
+    revision: str
+    short_sha: str
+    targets: tuple[str, ...]
+    modules: tuple[str, ...]
+    report_dir: Path
+    threads: int
+    mutators: str = "DEFAULTS"
+    ts_runner: Optional[str] = None  # "jest" or "vitest"
+    since: Optional[str] = None
+    surefire: Optional[SurefireConfig] = None
+    command: tuple[str, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict:
+        data = {
+            "repository": self.repo_name,
+            "kind": self.kind,
+            "tool": self.tool,
+            "revision": self.revision,
+            "commit": self.short_sha,
+            "targets": list(self.targets),
+            "modules": list(self.modules),
+            "threads": self.threads,
+            "reportDir": str(self.report_dir),
+            "since": self.since,
+            "command": list(self.command),
+        }
+        if self.kind == "java":
+            data["mutators"] = self.mutators
+            data["pitVersion"] = PIT_MAVEN_VERSION
+            if self.surefire is not None:
+                data["surefireJvmArgs"] = list(self.surefire.jvm_args)
+                data["surefireEnvVars"] = dict(self.surefire.env_vars)
+        else:
+            data["strykerVersion"] = STRYKER_VERSION
+            data["testRunner"] = self.ts_runner
+        return data
+
+
+@dataclass(frozen=True)
+class MutationSummary:
+    total: int
+    killed: int
+    survived: int
+    timed_out: int
+    no_coverage: int
+    other: int
+
+    @property
+    def detected(self) -> int:
+        return self.killed + self.timed_out
+
+    @property
+    def score_percent(self) -> float:
+        return 0.0 if self.total == 0 else round((self.detected * 100.0) / self.total, 2)
+
+
+def default_threads(kind: str) -> int:
+    cpus = os.cpu_count() or 4
+    if kind == "java":
+        return min(8, max(2, cpus // 2))
+    return min(14, max(1, cpus - 2))
+
+
+def detect_repo_kind(repo_path: Path) -> tuple[str, Optional[str]]:
+    """Return ``('java', None)`` or ``('typescript', 'jest'|'vitest')``."""
+    if (repo_path / "pom.xml").is_file():
+        return ("java", None)
+    pkg_json = repo_path / "package.json"
+    if pkg_json.is_file():
+        data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        deps = {}
+        deps.update(data.get("dependencies") or {})
+        deps.update(data.get("devDependencies") or {})
+        if "vitest" in deps:
+            return ("typescript", "vitest")
+        if "jest" in deps:
+            return ("typescript", "jest")
+        raise ValueError(
+            f"{repo_path.name} has package.json but neither vitest nor jest in dependencies; "
+            "Stryker supports CEDAR's Jest and Vitest suites."
+        )
+    raise ValueError(f"{repo_path} contains neither pom.xml nor package.json.")
+
+
+def _resolve_props(text: str, props: dict[str, str]) -> str:
+    return _PROP_REF.sub(lambda m: props.get(m.group(1), m.group(0)), text.strip())
+
+
+def read_surefire_config(cedar_home: Path) -> SurefireConfig:
+    """Mirror Surefire's system properties and environment variables from cedar-parent/pom.xml."""
+    parent_pom = cedar_home / "cedar-parent" / "pom.xml"
+    jvm_args: list[str] = []
+    env_vars: dict[str, str] = {}
+
+    if parent_pom.is_file():
+        root = ET.parse(parent_pom).getroot()
+        props: dict[str, str] = {}
+        props_el = root.find("m:properties", _MVN_NS)
+        if props_el is not None:
+            for child in props_el:
+                tag = child.tag.split("}", 1)[-1]
+                if child.text is not None:
+                    props[tag] = child.text.strip()
+
+        for plugin in root.findall(".//m:pluginManagement/m:plugins/m:plugin", _MVN_NS):
+            artifact = plugin.findtext("m:artifactId", default="", namespaces=_MVN_NS).strip()
+            if artifact != "maven-surefire-plugin":
+                continue
+            sys_props = plugin.find("m:configuration/m:systemPropertyVariables", _MVN_NS)
+            if sys_props is not None:
+                for child in sys_props:
+                    key = child.tag.split("}", 1)[-1]
+                    val = _resolve_props(child.text or "", props)
+                    jvm_args.append(f"-D{key}={val}")
+            env_el = plugin.find("m:configuration/m:environmentVariables", _MVN_NS)
+            if env_el is not None:
+                for child in env_el:
+                    key = child.tag.split("}", 1)[-1]
+                    env_vars[key] = _resolve_props(child.text or "", props)
+            break
+
+    if not any(arg.startswith("-Dcedar.test.embedded.keepAcrossSessions=") for arg in jvm_args):
+        jvm_args.append("-Dcedar.test.embedded.keepAcrossSessions=true")
+
+    return SurefireConfig(jvm_args=tuple(jvm_args), env_vars=env_vars)
+
+
+def resolve_commit(repo_path: Path, revision: str, runner=None) -> tuple[str, str]:
+    run = runner or subprocess.run
+    proc = run(
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{revision}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"Cannot resolve revision {revision!r} in {repo_path.name}: {proc.stderr.strip()}")
+    full_sha = proc.stdout.strip()
+    return full_sha, full_sha[:10]
+
+
+def changed_files_since(repo_path: Path, since: str, revision: str, runner=None) -> list[str]:
+    run = runner or subprocess.run
+    proc = run(
+        ["git", "-C", str(repo_path), "diff", "--name-only", "--diff-filter=ACMR", f"{since}..{revision}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"git diff {since}..{revision} failed in {repo_path.name}: {proc.stderr.strip()}")
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def java_targets_from_paths(paths: list[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Map changed Java paths under ``src/main/java`` to ``(target_classes, modules)``."""
+    classes: list[str] = []
+    modules: list[str] = []
+    marker = "src/main/java/"
+    for raw in paths:
+        norm = raw.replace("\\", "/")
+        if not norm.endswith(".java") or norm.endswith("package-info.java") or norm.endswith("module-info.java"):
+            continue
+        if marker not in norm:
+            continue
+        prefix, rest = norm.split(marker, 1)
+        fqcn = rest[:-5].replace("/", ".")
+        if fqcn not in classes:
+            classes.append(fqcn)
+        mod = prefix.rstrip("/")
+        if mod and mod not in modules:
+            modules.append(mod)
+    return tuple(classes), tuple(modules)
+
+
+def ts_targets_from_paths(paths: list[str]) -> tuple[str, ...]:
+    """Select changed TypeScript production source files for Stryker."""
+    selected: list[str] = []
+    for raw in paths:
+        norm = raw.replace("\\", "/")
+        if not norm.endswith(".ts"):
+            continue
+        if norm.endswith((".spec.ts", ".test.ts", ".d.ts")):
+            continue
+        if not (norm.startswith("src/") or "/src/" in norm):
+            continue
+        if norm not in selected:
+            selected.append(norm)
+    return tuple(selected)
+
+
+def build_plan(
+    cedar_home: Path,
+    repo: str,
+    *,
+    revision: str = "HEAD",
+    since: Optional[str] = None,
+    targets: Optional[list[str]] = None,
+    modules: Optional[list[str]] = None,
+    mutators: str = "DEFAULTS",
+    threads: Optional[int] = None,
+    output_dir: Optional[Path] = None,
+    runner=None,
+) -> MutationPlan:
+    repo_path = Path(repo)
+    if not repo_path.is_absolute():
+        repo_path = cedar_home / repo
+    if not repo_path.is_dir():
+        raise ValueError(f"Repository directory does not exist: {repo_path}")
+
+    mutators_upper = mutators.upper()
+    if mutators_upper not in VALID_MUTATORS:
+        raise ValueError(f"Unsupported mutators {mutators!r}; choose one of {', '.join(VALID_MUTATORS)}")
+
+    kind, ts_runner = detect_repo_kind(repo_path)
+    full_sha, short_sha = resolve_commit(repo_path, revision, runner=runner)
+
+    resolved_targets: list[str] = list(targets or [])
+    resolved_modules: list[str] = list(modules or [])
+
+    if since:
+        changed = changed_files_since(repo_path, since, full_sha, runner=runner)
+        if kind == "java":
+            diff_classes, diff_modules = java_targets_from_paths(changed)
+            for cls in diff_classes:
+                if cls not in resolved_targets:
+                    resolved_targets.append(cls)
+            for mod in diff_modules:
+                if mod not in resolved_modules:
+                    resolved_modules.append(mod)
+        else:
+            for ts_file in ts_targets_from_paths(changed):
+                if ts_file not in resolved_targets:
+                    resolved_targets.append(ts_file)
+
+    if not resolved_targets:
+        if since:
+            raise ValueError(
+                f"No mutable {kind} production source files changed between {since} and {revision} "
+                f"in {repo_path.name}."
+            )
+        raise ValueError(
+            "Specify --since <git-ref> to mutate changed files or at least one --target "
+            "(Java class/glob or TypeScript source path/glob)."
+        )
+
+    worker_count = threads if threads is not None else default_threads(kind)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    report_dir = (
+        output_dir
+        if output_dir is not None
+        else cedar_home / ".cedar" / "reports" / "mutation" / repo_path.name / f"{stamp}-{short_sha}"
+    )
+
+    surefire = read_surefire_config(cedar_home) if kind == "java" else None
+    if kind == "java":
+        cmd = ["./mvnw", "-B", "-Djacoco.skip=true"]
+        if resolved_modules:
+            cmd.extend(["-pl", ",".join(resolved_modules), "-am"])
+        cmd.extend(["test-compile", "org.pitest:pitest-maven:mutationCoverage"])
+        return MutationPlan(
+            repo_name=repo_path.name,
+            repo_path=repo_path,
+            kind=kind,
+            tool="pit",
+            revision=full_sha,
+            short_sha=short_sha,
+            targets=tuple(resolved_targets),
+            modules=tuple(resolved_modules),
+            report_dir=report_dir,
+            threads=worker_count,
+            mutators=mutators_upper,
+            since=since,
+            surefire=surefire,
+            command=tuple(cmd),
+        )
+
+    # Diff-scoping is already resolved into stryker.config.json's `mutate` list above because
+    # git-archive scratch copies intentionally omit .git metadata.
+    cmd = ["npx", "stryker", "run"]
+    return MutationPlan(
+        repo_name=repo_path.name,
+        repo_path=repo_path,
+        kind=kind,
+        tool="stryker",
+        revision=full_sha,
+        short_sha=short_sha,
+        targets=tuple(resolved_targets),
+        modules=(),
+        report_dir=report_dir,
+        threads=worker_count,
+        ts_runner=ts_runner,
+        since=since,
+        command=tuple(cmd),
+    )
+
+
+def render_pit_plugin_xml(plan: MutationPlan) -> str:
+    """Build the temporary PIT ``<plugin>`` XML block injected only into the scratch POM."""
+    target_classes = "\n".join(f"            <param>{t}</param>" for t in plan.targets)
+    jvm_args = "\n".join(
+        f"            <value>{arg}</value>" for arg in (plan.surefire.jvm_args if plan.surefire else ())
+    )
+    env_entries = "\n".join(
+        f"            <{k}>{v}</{k}>" for k, v in (plan.surefire.env_vars.items() if plan.surefire else ())
+    )
+    return (
+        "      <plugin>\n"
+        "        <groupId>org.pitest</groupId>\n"
+        "        <artifactId>pitest-maven</artifactId>\n"
+        f"        <version>{PIT_MAVEN_VERSION}</version>\n"
+        "        <dependencies>\n"
+        "          <dependency>\n"
+        "            <groupId>org.pitest</groupId>\n"
+        "            <artifactId>pitest-junit5-plugin</artifactId>\n"
+        f"            <version>{PIT_JUNIT5_VERSION}</version>\n"
+        "          </dependency>\n"
+        "        </dependencies>\n"
+        "        <configuration>\n"
+        f"          <targetClasses>\n{target_classes}\n          </targetClasses>\n"
+        "          <targetTests><param>org.metadatacenter.*</param></targetTests>\n"
+        f"          <mutators><mutator>{plan.mutators}</mutator></mutators>\n"
+        f"          <threads>{plan.threads}</threads>\n"
+        "          <timestampedReports>false</timestampedReports>\n"
+        "          <outputFormats><param>XML</param><param>HTML</param></outputFormats>\n"
+        f"          <jvmArgs>\n{jvm_args}\n          </jvmArgs>\n"
+        f"          <environmentVariables>\n{env_entries}\n          </environmentVariables>\n"
+        "        </configuration>\n"
+        "      </plugin>\n"
+    )
+
+
+def inject_pit_into_pom(pom_path: Path, plugin_xml: str) -> None:
+    """Inject PIT plugin into a scratch copy's POM without touching the real checkout."""
+    text = pom_path.read_text(encoding="utf-8")
+    if "<build>" in text and "<plugins>" in text:
+        updated = text.replace("</plugins>", f"{plugin_xml}    </plugins>", 1)
+    elif "<build>" in text:
+        updated = text.replace("</build>", f"    <plugins>\n{plugin_xml}    </plugins>\n  </build>", 1)
+    else:
+        updated = text.replace(
+            "</project>", f"  <build>\n    <plugins>\n{plugin_xml}    </plugins>\n  </build>\n</project>", 1
+        )
+    pom_path.write_text(updated, encoding="utf-8")
+
+
+def write_stryker_scratch_configs(scratch: Path, plan: MutationPlan) -> None:
+    """Write ``stryker.config.json`` (and Jest wrapper if needed) inside the scratch copy."""
+    config: dict = {
+        "testRunner": plan.ts_runner,
+        "mutate": list(plan.targets),
+        "coverageAnalysis": "perTest",
+        "ignoreStatic": True,
+        "incremental": True,
+        "incrementalFile": "reports/stryker-incremental.json",
+        "concurrency": plan.threads,
+        "timeoutMS": 30000,
+        "reporters": ["json", "html", "clear-text", "progress-append-only"],
+    }
+    if plan.ts_runner == "jest":
+        jest_base = "jest.config.js" if (scratch / "jest.config.js").is_file() else "jest.config.cjs"
+        (scratch / "jest.stryker.config.js").write_text(
+            f"const base = require('./{jest_base}');\n"
+            "module.exports = { ...base, reporters: ['default'], maxWorkers: 1 };\n",
+            encoding="utf-8",
+        )
+        config["jest"] = {"projectType": "custom", "configFile": "jest.stryker.config.js"}
+
+    (scratch / "stryker.config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+
+def parse_pit_summary(mutations_xml: Path) -> MutationSummary:
+    root = ET.parse(mutations_xml).getroot()
+    killed = survived = timed_out = no_coverage = other = 0
+    for mut in root.findall("mutation"):
+        status = mut.attrib.get("status", "")
+        if status == "KILLED":
+            killed += 1
+        elif status == "SURVIVED":
+            survived += 1
+        elif status == "TIMED_OUT":
+            timed_out += 1
+        elif status == "NO_COVERAGE":
+            no_coverage += 1
+        else:
+            other += 1
+    total = killed + survived + timed_out + no_coverage + other
+    return MutationSummary(total, killed, survived, timed_out, no_coverage, other)
+
+
+def parse_stryker_summary(mutation_json: Path) -> MutationSummary:
+    data = json.loads(mutation_json.read_text(encoding="utf-8"))
+    killed = survived = timed_out = no_coverage = other = 0
+    for file_entry in (data.get("files") or {}).values():
+        for mut in file_entry.get("mutants") or []:
+            status = mut.get("status", "")
+            if status == "Killed":
+                killed += 1
+            elif status == "Survived":
+                survived += 1
+            elif status == "Timeout":
+                timed_out += 1
+            elif status == "NoCoverage":
+                no_coverage += 1
+            elif status in ("Ignored", "CompileError", "RuntimeError"):
+                continue
+            else:
+                other += 1
+    total = killed + survived + timed_out + no_coverage + other
+    return MutationSummary(total, killed, survived, timed_out, no_coverage, other)
+
+
+def cleanup_orphaned_embedmongo(printer: Callable[[str], None] = print) -> int:
+    """Terminate orphaned ``.embedmongo`` processes left behind by killed PIT JVMs."""
+    orphans = [proc for proc in embedded_mongo_processes() if proc.orphaned]
+    if not orphans:
+        return 0
+    for proc in orphans:
+        printer(f"Cleaning up orphaned embedded Mongo: {proc.describe()}")
+        try:
+            os.kill(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 5
+    pids = {proc.pid for proc in orphans}
+    while time.monotonic() < deadline:
+        if not any(p.pid in pids for p in embedded_mongo_processes()):
+            break
+        time.sleep(0.1)
+    return len(orphans)
+
+
+def archive_commit(repo_path: Path, revision: str, dest: Path) -> None:
+    archive = subprocess.Popen(
+        ["git", "-C", str(repo_path), "archive", revision],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    extract = subprocess.Popen(["tar", "-x", "-C", str(dest)], stdin=archive.stdout, stderr=subprocess.PIPE)
+    assert archive.stdout is not None
+    archive.stdout.close()
+    _, tar_err = extract.communicate()
+    _, git_err = archive.communicate()
+    if archive.returncode != 0 or extract.returncode != 0:
+        raise RuntimeError(
+            f"Failed to archive {repo_path.name}@{revision}: "
+            f"{git_err.decode(errors='replace')} {tar_err.decode(errors='replace')}"
+        )
+
+
+def run_mutation(
+    plan: MutationPlan,
+    *,
+    cedar_home: Path,
+    keep_scratch: bool = False,
+    printer: Callable[[str], None] = print,
+) -> int:
+    """Execute the planned PIT or Stryker run in a fresh scratch archive and retain its reports."""
+    scratch = Path(tempfile.mkdtemp(prefix=f"cedar-mutate-{plan.repo_name}-"))
+    plan.report_dir.mkdir(parents=True, exist_ok=True)
+    (plan.report_dir / "plan.json").write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
+    log_path = plan.report_dir / f"{plan.tool}.log"
+
+    try:
+        printer(f"Archiving {plan.repo_name}@{plan.short_sha} into scratch copy {scratch}")
+        archive_commit(plan.repo_path, plan.revision, scratch)
+
+        if plan.kind == "java":
+            plugin_xml = render_pit_plugin_xml(plan)
+            if plan.modules:
+                for mod in plan.modules:
+                    inject_pit_into_pom(scratch / mod / "pom.xml", plugin_xml)
+            else:
+                inject_pit_into_pom(scratch / "pom.xml", plugin_xml)
+
+            printer(f"Running PIT ({plan.mutators}, {plan.threads} threads) on {len(plan.targets)} target(s)...")
+            with log_path.open("w", encoding="utf-8") as log_file:
+                proc = subprocess.run(list(plan.command), cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT)
+
+            summaries: list[tuple[str, MutationSummary]] = []
+            for pit_dir in sorted(scratch.rglob("target/pit-reports")):
+                rel_mod = pit_dir.parent.parent.relative_to(scratch)
+                dest = plan.report_dir / ("pit-reports" if str(rel_mod) == "." else f"pit-reports-{rel_mod}")
+                shutil.copytree(pit_dir, dest, dirs_exist_ok=True)
+                xml_file = dest / "mutations.xml"
+                if xml_file.is_file():
+                    summaries.append((str(rel_mod), parse_pit_summary(xml_file)))
+
+            for mod_name, summary in summaries:
+                printer(
+                    f"PIT [{mod_name}]: score={summary.score_percent}% "
+                    f"(killed={summary.killed}, timed_out={summary.timed_out}, "
+                    f"survived={summary.survived}, no_coverage={summary.no_coverage}, total={summary.total})"
+                )
+            printer(f"Reports saved to {plan.report_dir}")
+            return proc.returncode
+
+        # TypeScript (Stryker)
+        runner_pkg = f"@stryker-mutator/{plan.ts_runner}-runner@{STRYKER_VERSION}"
+        write_stryker_scratch_configs(scratch, plan)
+        printer(f"Installing dependencies + Stryker {STRYKER_VERSION} in scratch copy...")
+        with log_path.open("w", encoding="utf-8") as log_file:
+            install_ci = subprocess.run(["npm", "ci"], cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT)
+            if install_ci.returncode != 0:
+                printer(f"npm ci failed in scratch copy; see {log_path}")
+                return install_ci.returncode
+            install_stryker = subprocess.run(
+                ["npm", "install", "--no-save", f"@stryker-mutator/core@{STRYKER_VERSION}", runner_pkg],
+                cwd=scratch,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+            if install_stryker.returncode != 0:
+                printer(f"Installing Stryker failed; see {log_path}")
+                return install_stryker.returncode
+            printer(f"Running Stryker ({plan.ts_runner}, concurrency={plan.threads}) on {len(plan.targets)} target(s)...")
+            proc = subprocess.run(list(plan.command), cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT)
+
+        mut_dir = scratch / "reports" / "mutation"
+        if mut_dir.is_dir():
+            dest = plan.report_dir / "mutation"
+            shutil.copytree(mut_dir, dest, dirs_exist_ok=True)
+            json_report = dest / "mutation.json"
+            if json_report.is_file():
+                summary = parse_stryker_summary(json_report)
+                printer(
+                    f"Stryker: score={summary.score_percent}% "
+                    f"(killed={summary.killed}, timed_out={summary.timed_out}, "
+                    f"survived={summary.survived}, no_coverage={summary.no_coverage}, total={summary.total})"
+                )
+        printer(f"Reports saved to {plan.report_dir}")
+        return proc.returncode
+    finally:
+        if plan.kind == "java":
+            cleanup_orphaned_embedmongo(printer=printer)
+        if not keep_scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
+        else:
+            printer(f"Kept scratch copy at {scratch}")

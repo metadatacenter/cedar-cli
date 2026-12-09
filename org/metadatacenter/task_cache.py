@@ -122,7 +122,11 @@ def reuse(config, name, environment=None):
             archive = directory / 'outputs.tar'
             if digest(archive.read_bytes()) != record.get('archiveSha256'):
                 return None
-            with tempfile.TemporaryDirectory(prefix='restore-', dir=root) as temporary:
+            # Stage beside the pending results rather than in the copy, where a check that reads
+            # the whole tree would meet the half-restored outputs.
+            scratch = Path(config.get('writeDirectory', config['directory']))
+            scratch.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='restore-', dir=scratch) as temporary:
                 stage = Path(temporary)
                 with tarfile.open(archive) as bundle:
                     extract_outputs(bundle, stage)

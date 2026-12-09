@@ -23,10 +23,13 @@ class FrontendFeedbackTest(unittest.TestCase):
             repo = SimpleNamespace(name='cedar-template-designer', repo_type='angular_js')
             task = SimpleNamespace(node_id=1)
             with patch('org.metadatacenter.taskexecutor.ShellTaskExecutor.run_shell', side_effect=run):
+                copy, state = Path(directory) / 'copy', Path(directory) / 'build-state'
+                copy.mkdir(), state.mkdir()
                 ShellTaskExecutor().execute_shell_command(
-                    task, repo, 'npm test', directory, Mock(),
-                    environment={'CEDAR_BUILD_WORKSPACE_ROOT': directory})
-            self.assertTrue((Path(directory) / '.cedar-cache-unstable').is_file())
+                    task, repo, 'npm test', str(copy), Mock(),
+                    environment={'CEDAR_BUILD_WORKSPACE_ROOT': str(copy), 'CEDAR_BUILD_STATE_ROOT': str(state)})
+            self.assertTrue((state / 'cache-unstable').is_file())
+            self.assertEqual([], list(copy.iterdir()), 'the marker stays out of the copy a check can read')
 
     def test_verification_keeps_one_build_before_browser_checks(self):
         checks = reactor_checks()

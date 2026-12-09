@@ -422,10 +422,11 @@ class EmptyResponseTest(unittest.TestCase):
     """A response that carries no body says so by declaring no content, not an empty media type."""
 
     def test_a_listed_empty_response_passes_and_counts_as_described(self):
-        doc = document(paths={'/command/auth-user-callback': {'post': {
+        doc = document(paths={'/command/example-empty': {'post': {
             'requestBody': {'required': True, 'content': {'application/json': {'schema': {'type': 'object', 'additionalProperties': True}}}},
-            'responses': {'201': {'description': 'User initialized'}}}}})
-        report = analyze_document('cedar-resource-server', 'swagger.json', doc)
+            'responses': {'201': {'description': 'Accepted with no body'}}}}})
+        with patch.dict(EMPTY_RESPONSES, {('cedar-resource-server', 'POST', '/command/example-empty', '201'): 'example'}):
+            report = analyze_document('cedar-resource-server', 'swagger.json', doc)
 
         self.assertEqual([], report.failures)
         self.assertEqual(1, report.described_responses)
@@ -444,10 +445,11 @@ class EmptyResponseTest(unittest.TestCase):
         self.assertEqual([RULE_RESPONSE_CONTENT], rules(report))
 
     def test_a_listed_response_that_gains_content_warns_rather_than_failing(self):
-        doc = document(paths={'/command/auth-user-callback': {'post': {
+        doc = document(paths={'/command/example-empty': {'post': {
             'requestBody': {'required': True, 'content': {'application/json': {'schema': {'type': 'object', 'additionalProperties': True}}}},
             'responses': {'201': USER_RESPONSE}}}})
-        report = analyze_document('cedar-resource-server', 'swagger.json', doc)
+        with patch.dict(EMPTY_RESPONSES, {('cedar-resource-server', 'POST', '/command/example-empty', '201'): 'example'}):
+            report = analyze_document('cedar-resource-server', 'swagger.json', doc)
 
         self.assertEqual([], report.failures)
         self.assertEqual([RULE_EMPTY_RESPONSE], [f.rule for f in report.warnings])

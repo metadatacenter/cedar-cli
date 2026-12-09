@@ -130,6 +130,34 @@ class BuildSafetyTest(unittest.TestCase):
             with self.assertRaises(BuildSafetyError):
                 materialize_frontend_workspace(repo, repo)
 
+    def test_the_cli_keeps_its_own_build_files_beside_the_copy(self):
+        # A check that reads the whole copy, as CED's `prettier --check .` does, met the task
+        # cache's files there and failed on them.
+        from org.metadatacenter import reactor_tasks, task_cache
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / 'home'
+            repo = self.repository(Path(directory))
+            (repo / 'package.json').write_text('{"name":"cedar-monitoring"}')
+            with patch('org.metadatacenter.util.BuildSafety.frontend_runtime_collisions', return_value=[]):
+                with isolated_frontend_workspace(repo, manifests_only=True) as (workspace, environment, _):
+                    state = Path(environment['CEDAR_BUILD_STATE_ROOT'])
+                    self.assertTrue(state.is_dir())
+                    self.assertEqual(workspace.parent, state.parent)
+                    materialize_frontend_workspace(repo, workspace)
+                    copied = sorted(path for path in workspace.rglob('*'))
+                    config = reactor_tasks.configure(
+                        environment, SimpleNamespace(name='cedar-monitoring-src'),
+                        ('k' * 64, {'repository': 'cedar-monitoring-src'}), home, repo, workspace)
+                    (workspace / 'dist').mkdir()
+                    (workspace / 'dist/app.js').write_text('bundle')
+                    self.assertIsNotNone(task_cache.save(config, 'npm run build'))
+                    self.assertIsNotNone(task_cache.reuse(config, 'npm run build'))
+                    reactor_tasks.unstable_marker(environment).touch()
+                    self.assertEqual(copied, sorted(path for path in workspace.rglob('*')
+                                                    if not path.is_relative_to(workspace / 'dist')))
+                    for path in [environment[reactor_tasks.CONFIG], config['writeDirectory'], config['uncacheable']]:
+                        self.assertTrue(Path(path).is_relative_to(state), path)
+
     def test_a_build_copy_holds_exactly_the_files_the_source_identity_hashes(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = self.repository(Path(directory))
@@ -163,10 +191,12 @@ class BuildSafetyTest(unittest.TestCase):
                 path = workspace_repo / output
                 path.mkdir(parents=True)
                 (path / 'stale.js').write_text('old bundle')
+            (workspace_repo / 'app/index.html').write_text('staged entry')
             with patch('org.metadatacenter.util.BuildSafety.frontend_runtime_collisions', return_value=[]):
                 with isolated_frontend_workspace(workspace_repo) as (workspace, _, _collisions):
                     self.assertFalse((workspace / '.workspace-build').exists())
                     self.assertFalse((workspace / 'app/workspace-build').exists())
+                    self.assertFalse((workspace / 'app/index.html').exists())
             self.assertTrue((workspace_repo / 'app/workspace-build/stale.js').exists())
 
     def test_estate_snapshot_detects_only_changes_after_the_baseline(self):

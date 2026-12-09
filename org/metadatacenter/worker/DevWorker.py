@@ -11,6 +11,7 @@ from rich.style import Style
 from rich.table import Table
 
 from org.metadatacenter.config.SubdomainsFactory import SubdomainsFactory
+from org.metadatacenter.util import KeycloakRealm
 from org.metadatacenter.util.Const import Const
 from org.metadatacenter.util.Util import Util
 from org.metadatacenter.worker.Worker import Worker
@@ -136,6 +137,34 @@ echo
             cwd=str(keycloak_home / 'bin'),
             title="Installing the CEDAR Keycloak event listener",
         )
+
+    @staticmethod
+    def apply_keycloak_realm(check: bool = False):
+        """Bring the workstation's CEDAR realm up to the development seed's sign-in settings."""
+        environment = invocation_environment()
+        if environment.get('CEDAR_PROFILE') != 'develop':
+            raise DevError("The development realm settings apply only under the develop profile, "
+                           "never to a staging or production Keycloak.")
+        host = environment.get('CEDAR_KEYCLOAK_HOST') or '127.0.0.1'
+        if host not in ('127.0.0.1', 'localhost', '::1'):
+            raise DevError(f"Keycloak at {host} is not on this machine, and the development realm "
+                           "settings apply only to a local one.")
+        username = environment.get('CEDAR_KEYCLOAK_ADMIN_USER')
+        password = environment.get('CEDAR_KEYCLOAK_ADMIN_PASSWORD')
+        if not username or not password:
+            raise DevError("CEDAR_KEYCLOAK_ADMIN_USER and CEDAR_KEYCLOAK_ADMIN_PASSWORD must be set.")
+        address = f"[{host}]" if ':' in host else host
+        port = environment.get('CEDAR_KEYCLOAK_HTTP_PORT') or '8080'
+        seed = KeycloakRealm.load_seed(Util.cedar_home)
+        api = KeycloakRealm.AdminApi(f"http://{address}:{port}", username, password)
+        changes = KeycloakRealm.apply(api, seed, check=check)
+        if not changes:
+            console.print("The CEDAR realm already matches the development seed's sign-in settings.")
+            return 0
+        verb = "Differs from the seed" if check else "Applied"
+        for summary, *_ in changes:
+            console.print(f"{verb}: {summary}")
+        return 1 if check else 0
 
     @staticmethod
     def require_listener_matches_keycloak(cedar_home: Path, keycloak_home: Path):

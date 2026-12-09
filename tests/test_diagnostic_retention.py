@@ -10,7 +10,6 @@ class DiagnosticRetentionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory); work = home / 'work'
             evidence = {
-                '.cedar-build-commands.log': 'command',
                 'browser/test-results/.playwright-artifacts-0/traces/passed.trace': 'x' * 60,
                 'browser/test-results/read-only-firefox/error-context.md': 'failure',
                 'browser/test-results/read-only-firefox/test-failed-1.png': 'screenshot',
@@ -21,13 +20,17 @@ class DiagnosticRetentionTest(unittest.TestCase):
                 path = work / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents)
-            bundle = retain_failure(work, home, limit=70, scope=home)
+            log = home / 'build-state/.cedar-build-commands.log'
+            log.parent.mkdir()
+            log.write_text('command')
+            bundle = retain_failure(work, home, limit=70, command_log=log, scope=home)
             record = json.loads((bundle / 'manifest.json').read_text())
             expected = [name for name in evidence if 'read-only-firefox' in name]
             self.assertTrue(set(expected).issubset(record['files']))
             for name in expected:
                 self.assertEqual(evidence[name], (bundle / name).read_text())
             self.assertEqual('.cedar-build-commands.log', record['files'][0])
+            self.assertEqual('command', (bundle / '.cedar-build-commands.log').read_text())
             self.assertLessEqual(record['bytes'], 70)
             self.assertIn('browser/test-results/.playwright-artifacts-0/traces/passed.trace',
                           record['omittedForSize'])

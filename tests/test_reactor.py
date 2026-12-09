@@ -310,8 +310,10 @@ class ExecutorFailureTest(unittest.TestCase):
                                get_parameter=lambda key: key == "isolated_frontend_build")
         executor = ShellTaskExecutor()
         module = "org.metadatacenter.taskexecutor.ShellTaskExecutor"
-        with patch(module + ".require_build_node"), patch(module + ".Util.get_wd", return_value="/tmp"), \
-             patch(module + ".isolated_frontend_workspace", return_value=contextlib.nullcontext((Path('/tmp'), {}, []))), \
+        with tempfile.TemporaryDirectory() as state, \
+             patch(module + ".require_build_node"), patch(module + ".Util.get_wd", return_value="/tmp"), \
+             patch(module + ".isolated_frontend_workspace", return_value=contextlib.nullcontext(
+                 (Path('/tmp'), {'CEDAR_BUILD_STATE_ROOT': state}, []))), \
              patch.object(reactor, "resolve", return_value=[]), \
              patch.object(reactor, "publish", side_effect=reactor.ReactorError("disk full")), \
              patch.object(executor, "_execute_commands", return_value=0):

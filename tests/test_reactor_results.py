@@ -350,10 +350,11 @@ class ExecutorReuseTest(unittest.TestCase):
                                parameters=parameters, get_parameter=parameters.get)
         executor = ShellTaskExecutor()
         m = self.MODULE
-        with patch(m + ".require_build_node"), patch(m + ".Util.get_wd", return_value="/tmp"), \
+        with tempfile.TemporaryDirectory() as state, \
+                patch(m + ".require_build_node"), patch(m + ".Util.get_wd", return_value="/tmp"), \
                 patch(m + ".Util.cedar_home", "/tmp/cedar-reuse-fixture"), \
                 patch(m + ".isolated_frontend_workspace",
-                      return_value=contextlib.nullcontext((Path("/tmp"), {}, []))), \
+                      return_value=contextlib.nullcontext((Path("/tmp"), {"CEDAR_BUILD_STATE_ROOT": state}, []))), \
                 patch(m + ".materialize_frontend_workspace", return_value=(Path("/tmp"), [])) as materialize, \
                 patch(m + ".reactor_evidence.require_copy") as copied, \
                 patch(m + ".reactor_tasks.configure", return_value=None), \
@@ -401,10 +402,11 @@ class ExecutorReuseTest(unittest.TestCase):
                                get_parameter=parameters.get)
         executor = ShellTaskExecutor()
         m = self.MODULE
-        with patch(m + ".require_build_node"), patch(m + ".Util.get_wd", return_value="/tmp"), \
+        with tempfile.TemporaryDirectory() as state, \
+                patch(m + ".require_build_node"), patch(m + ".Util.get_wd", return_value="/tmp"), \
                 patch(m + ".Util.cedar_home", "/tmp/cedar-reuse-fixture"), \
                 patch(m + ".isolated_frontend_workspace",
-                      return_value=contextlib.nullcontext((Path("/tmp"), {}, []))), \
+                      return_value=contextlib.nullcontext((Path("/tmp"), {"CEDAR_BUILD_STATE_ROOT": state}, []))), \
                 patch(m + ".materialize_frontend_workspace", return_value=(Path("/tmp"), [])), \
                 patch(m + ".reactor_evidence.require_copy", side_effect=reactor.ReactorError("copied")), \
                 patch(m + ".reactor_evidence.begin", return_value={"sourceSha256": "s" * 64}), \

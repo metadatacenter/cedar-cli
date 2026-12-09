@@ -48,8 +48,6 @@ NO_CONTENT_STATUS = '204'
 # instead. Every entry was read against its resource class before it was added; an entry whose route
 # later gains a requestBody is reported as stale rather than as a failure.
 BODILESS_WRITES = {
-    ('cedar-monitor-server', 'POST', '/command/regenerate-search-index'):
-        'starts a full rebuild with fixed server-owned options and reads no caller body',
     ('cedar-messaging-server', 'POST', '/command/mark-all-as-read'):
         'marks the caller\'s own unread messages read and returns the count',
     ('cedar-user-server', 'POST', '/users/{user_id}/api-keys/{id}/regenerate'):
@@ -69,14 +67,7 @@ BODILESS_WRITES = {
 # client a JSON document of unknown shape. Each entry names the repository, method, path and status,
 # and says why the response is empty. An entry that stops matching a declared response is reported
 # as stale rather than ignored.
-EMPTY_RESPONSES = {
-    ('cedar-resource-server', 'POST', '/command/auth-user-callback', '201'):
-        'provisions the user\'s objects for the Keycloak listener, which reads no body back',
-    ('cedar-resource-server', 'POST', '/command/copy-artifact-to-folder', '200'):
-        'reached only when the artifact server returns no entity, leaving nothing to return',
-    ('cedar-resource-server', 'POST', '/command/create-draft-artifact', '200'):
-        'reached only when the artifact server returns no entity, leaving nothing to return',
-}
+EMPTY_RESPONSES = {}
 
 RULE_NO_SUCCESS = 'no success response'
 RULE_EMPTY_RESPONSE = 'empty response'

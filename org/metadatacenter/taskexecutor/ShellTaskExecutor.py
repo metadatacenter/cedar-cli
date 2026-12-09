@@ -26,6 +26,7 @@ from org.metadatacenter.taskexecutor.TaskExecutor import TaskExecutor
 from org.metadatacenter.util.GlobalContext import GlobalContext
 from org.metadatacenter.util.BuildSafety import (
     BuildSafetyError,
+    build_state_root,
     materialize_frontend_workspace,
     executable_build_workspace,
     is_maven_command,
@@ -93,10 +94,10 @@ class ShellTaskExecutor(TaskExecutor):
                                 environment.get('CEDAR_BUILD_WORKSPACE_ROOT', isolated_cwd),
                                 Util.cedar_home, job_progress.print,
                                 npm_logs=npm_install.log_directory(environment),
+                                command_log=build_state_root(environment) / COMMAND_LOG,
                                 scope=build_scope(environment),
                             ) as outcome:
-                        diagnostic_root = Path(environment.get('CEDAR_BUILD_WORKSPACE_ROOT', isolated_cwd))
-                        environment['CEDAR_BUILD_DIAGNOSTIC_LOG'] = str(diagnostic_root / COMMAND_LOG)
+                        environment['CEDAR_BUILD_DIAGNOSTIC_LOG'] = str(build_state_root(environment) / COMMAND_LOG)
                         if collisions:
                             processes = ", ".join(f"PID {pid}" for pid, _ in collisions)
                             job_progress.print(
@@ -168,7 +169,7 @@ class ShellTaskExecutor(TaskExecutor):
                             stored = reactor.publish(repo, isolated_cwd, cedar_home, environment, source=identity)
                             if stored:
                                 job_progress.print(f"Reactor: stored {stored}", markup=False)
-                            if result is not None and not (Path(isolated_cwd) / '.cedar-cache-unstable').exists():
+                            if result is not None and not reactor_tasks.unstable_marker(environment).exists():
                                 reactor_results.save(cedar_home, result[0], result[1],
                                                      reactor.selected_digest(repo, cedar_home), evidence)
                         outcome['exitCode'] = code
@@ -354,9 +355,9 @@ class ShellTaskExecutor(TaskExecutor):
             if reused:
                 stages.append({"stage": reused[1], "exitCode": 0, "seconds": 0,
                                "reused": reused[2], "passedAt": reused[3]})
-            if ((environment or {}).get('CEDAR_BUILD_WORKSPACE_ROOT')
+            if ((environment or {}).get('CEDAR_BUILD_STATE_ROOT')
                     and re.search(r'\b[1-9]\d* flaky\b', re.sub(r'\x1b\[[0-9;]*m', '', line))):
-                (Path(cwd) / '.cedar-cache-unstable').touch()
+                reactor_tasks.unstable_marker(environment).touch()
             job_progress.print(line, markup=False)
             job_progress.update(1, advance=1)
 

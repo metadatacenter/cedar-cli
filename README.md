@@ -134,6 +134,15 @@ release than the one installed, since a provider built for one does not load in 
 listener is built for cedar-parent's `keycloak.version`; until a Keycloak is upgraded, it keeps the
 listener it has.
 
+`cedarcli dev keycloak-realm` applies the development seed's sign-in settings to the workstation's
+running realm. Keycloak imports the seed only when it creates the realm, so a realm that already
+exists gets a seed change only this way. The command sets the code and token lifetimes, adds
+`cedar-e2e`, the client the test scripts sign in through with a password, and limits
+`cedar-angular-app` to the authorization-code flow with PKCE. It also refuses password sign-in on
+`cedar-frontend-bridging` and `cedar-frontend-monitoring`. `--check` reports the differences and
+changes nothing. The command refuses any profile but `develop`, and any Keycloak not on this
+machine.
+
 A version moves only by changing `toolchain.json` in a reviewed commit: edit the version (and its
 checksum, from the publisher's own checksum file), run `cedarcli check toolchain` to provision and
 verify it, then `cedarcli build java`, `cedarcli build frontends` and `cedarcli test e2e` before
