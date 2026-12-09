@@ -49,13 +49,34 @@ class NativeWorker(Worker):
         return os.path.join(cedar_home, "cedar-development", "ops", "runtime", "cedar-services.sh")
 
     @classmethod
+    def required_tools(cls, services: Iterable[str] = (), environment: dict[str, str] | None = None) -> tuple[str, ...]:
+        """Return only the toolchain entries needed to start the requested native services."""
+        env = invocation_environment() if environment is None else environment
+        selected = tuple(services)
+        if env.get("CEDAR_PROFILE") == "server":
+            return ("java",)
+        if not selected:
+            return ("java", "node", "npm-tools")
+        has_frontend = any(name in cls.FRONTENDS for name in selected)
+        has_microservice = any(name not in cls.FRONTENDS for name in selected)
+        tools = []
+        if has_microservice:
+            tools.append("java")
+        if has_frontend:
+            tools.extend(("node", "npm-tools"))
+        return tuple(tools)
+
+    @classmethod
     def execute(cls, action: str, services: Iterable[str] = (), title: str = None,
                 show_command: bool = True, echo_streams: bool = True,
                 show_title: bool = True, refresh_dependencies: bool = False,
                 ready_through_nginx: bool = False):
+        services = tuple(services)
         if action in {'start', 'restart', 'run-one'}:
-            from org.metadatacenter.release_support.toolchain import WORKSTATION_TOOLS, ToolchainResolver
-            for note in ToolchainResolver(invocation_environment(), tools=WORKSTATION_TOOLS).resolve():
+            from org.metadatacenter.release_support.toolchain import ToolchainResolver
+            environment = invocation_environment()
+            tools = cls.required_tools(services, environment)
+            for note in ToolchainResolver(environment, tools=tools).resolve():
                 console.print(f'Toolchain: {note}', markup=False)
         arguments = [cls.controller_path(), action, *services]
         command = " ".join(shlex.quote(argument) for argument in arguments)

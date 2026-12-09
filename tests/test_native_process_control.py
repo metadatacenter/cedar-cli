@@ -822,3 +822,72 @@ class ReactorReadinessOriginTest(unittest.TestCase):
         self.assertEqual(3, result.exit_code, result.output)
         restart.assert_called_once_with(
             NativeWorker.FRONTENDS, refresh_dependencies=True, ready_through_nginx=True)
+
+
+class NativeToolchainScopeTest(unittest.TestCase):
+    """Native launches resolve only runtime tools needed for the selected targets and profile."""
+
+    def test_required_tools_scopes_to_services_and_profile(self):
+        develop = {"CEDAR_PROFILE": "develop"}
+        server = {"CEDAR_PROFILE": "server"}
+
+        self.assertEqual(("java",), NativeWorker.required_tools(NativeWorker.MICROSERVICES, develop))
+        self.assertEqual(("java",), NativeWorker.required_tools(("resource",), develop))
+        self.assertEqual(("node", "npm-tools"), NativeWorker.required_tools(NativeWorker.FRONTENDS, develop))
+        self.assertEqual(("node", "npm-tools"), NativeWorker.required_tools(("ui-main",), develop))
+        self.assertEqual(("java", "node", "npm-tools"), NativeWorker.required_tools((), develop))
+        self.assertEqual(("java", "node", "npm-tools"),
+                         NativeWorker.required_tools(("resource", "ui-main"), develop))
+
+        self.assertEqual(("java",), NativeWorker.required_tools(NativeWorker.MICROSERVICES, server))
+        self.assertEqual(("java",), NativeWorker.required_tools((), server))
+        self.assertEqual(("java",), NativeWorker.required_tools(("ui-main",), server))
+
+    def test_execute_passes_scoped_tools_only_for_launch_actions(self):
+        captured = []
+
+        class RecordingResolver:
+            def __init__(self, environment, *, tools=()):
+                captured.append((environment, tools))
+
+            def resolve(self):
+                return []
+
+        with patch("org.metadatacenter.worker.NativeWorker.invocation_environment",
+                   return_value={"CEDAR_PROFILE": "server"}), \
+             patch("org.metadatacenter.release_support.toolchain.ToolchainResolver",
+                   side_effect=RecordingResolver), \
+             patch.object(NativeWorker, "controller_path", return_value="/controller.sh"), \
+             patch("org.metadatacenter.worker.Worker.Worker.execute_generic_shell_commands",
+                   return_value=subprocess.CompletedProcess([], 0)) as execute:
+            NativeWorker.execute("start", (name for name in ("resource", "artifact")))
+            NativeWorker.execute("restart", NativeWorker.MICROSERVICES)
+            NativeWorker.execute("run-one", ("terminology",))
+            NativeWorker.execute("stop", NativeWorker.MICROSERVICES)
+            NativeWorker.execute("health", NativeWorker.MICROSERVICES)
+
+        self.assertEqual(3, len(captured))
+        for _env, tools in captured:
+            self.assertEqual(("java",), tools)
+            for forbidden in ("python", "maven", "chrome", "playwright-image"):
+                self.assertNotIn(forbidden, tools)
+        first_cmd = execute.call_args_list[0].args[0][0]
+        self.assertIn("/controller.sh start resource artifact", first_cmd)
+
+        captured.clear()
+        with patch("org.metadatacenter.worker.NativeWorker.invocation_environment",
+                   return_value={"CEDAR_PROFILE": "develop"}), \
+             patch("org.metadatacenter.release_support.toolchain.ToolchainResolver",
+                   side_effect=RecordingResolver), \
+             patch.object(NativeWorker, "controller_path", return_value="/controller.sh"), \
+             patch("org.metadatacenter.worker.Worker.Worker.execute_generic_shell_commands",
+                   return_value=subprocess.CompletedProcess([], 0)):
+            NativeWorker.execute("start", NativeWorker.FRONTENDS)
+            NativeWorker.execute("restart", ())
+            NativeWorker.execute("run-one", NativeWorker.MICROSERVICES)
+
+        self.assertEqual([
+            ("node", "npm-tools"),
+            ("java", "node", "npm-tools"),
+            ("java",),
+        ], [tools for _env, tools in captured])
