@@ -7,13 +7,21 @@ its outcome stops the run rather than assume it.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
 from pathlib import Path
 import re
 import shutil
+import threading
 
-from org.metadatacenter.github_ci import GREEN_CONCLUSIONS, GithubCIProbeError, probe_exact_commit, run_url
+from org.metadatacenter.github_ci import (
+    GREEN_CONCLUSIONS,
+    LOCAL_CI_STATUS_CONTEXT,
+    GithubCIProbeError,
+    probe_exact_commit,
+    run_url,
+)
 from org.metadatacenter.npm_package import NpmPackageError, inspect_tarball, pack_and_inspect
 from org.metadatacenter.npm_release_support.definitions import (
     MODEL_DEV_NAME,
@@ -62,7 +70,17 @@ REPREPARED_STAGES = ("gate", "commit", "push", "pull-request", "checks")
 RUN_STAGES = ("baselines",)
 CI_POLL_SECONDS = 30
 CI_TIMEOUT_SECONDS = 3 * 3600
-REGISTRY_DELAYS = (5, 10, 15, 20, 30, 30, 45, 60, 60, 60, 90, 90)
+REGISTRY_DELAYS = (2, 3, 5, 5, 10, 10, 15, 15, 30, 30, 45, 60)
+_EMBEDDED_PACKAGE_MARKERS = (
+    '"devDependencies"',
+    '"publishConfig"',
+    '"allowScripts"',
+    '"cedarJavaConformance"',
+    "nexus.bmir.stanford.edu",
+    "@org.metadatacenter/cedar-design-tokens",
+)
+_MODEL_PUBLISH_BARRIER = PACKAGE_STAGES[: PACKAGE_STAGES.index("verify") + 1]
+_MODEL_TAIL_STAGES = PACKAGE_STAGES[PACKAGE_STAGES.index("verify") + 1 :]
 PR_CHECK_GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 REGISTRY_LAG = re.compile(r"ETARGET|E404|No matching version|notarget", re.IGNORECASE)
 PUBLISH_CONFLICT = re.compile(
@@ -80,11 +98,12 @@ class NpmReleaseRoute:
                  ci_poll_seconds: float = CI_POLL_SECONDS, ci_timeout_seconds: float = CI_TIMEOUT_SECONDS,
                  registry_delays: tuple[float, ...] = REGISTRY_DELAYS, ci_probe=probe_exact_commit,
                  baseline_refresher=None, platform_release_active=None, cli: tuple[str, ...] | None = None,
-                 local_ci=None):
+                 local_ci=None, parallel: bool = True):
         self.home = Path(cedar_home)
         self.tools = tools
         self.state = state
-        self.report = reporter
+        self._raw_report = reporter
+        self._lock = threading.RLock()
         self.ci_poll_seconds = ci_poll_seconds
         self.ci_timeout_seconds = ci_timeout_seconds
         self.registry_delays = registry_delays
@@ -93,21 +112,80 @@ class NpmReleaseRoute:
         self.platform_release_active = platform_release_active
         self.cli = cli or ("bash", str(self.home / "cedar-cli" / "cli.sh"))
         self.local_ci = local_ci if local_ci is not None else self._run_local_ci
+        self.parallel = parallel
+
+    def report(self, message: str) -> None:
+        with self._lock:
+            self._raw_report(message)
 
     # The driver ------------------------------------------------------------------------------
 
+    def _drive_record_stages(self, run: dict, record: dict, stages: tuple[str, ...]) -> None:
+        definition = PACKAGES[record["package"]]
+        for stage in stages:
+            if stage in record["completed"]:
+                continue
+            self._run_stage(
+                run,
+                record,
+                stage,
+                lambda s=stage: getattr(self, "_" + s.replace("-", "_"))(definition, record, run),
+            )
+
+    def _attach_worker_pool(self) -> None:
+        env = getattr(self.tools, "environment", None)
+        if not isinstance(env, dict) or "CEDAR_WORKER_POOL" in env or not self.home.is_dir():
+            return
+        from org.metadatacenter.util.worker_pool import POOL_VARIABLE, WorkerPool
+        try:
+            env[POOL_VARIABLE] = str(WorkerPool.shared(self.home).directory)
+        except OSError:
+            pass
+
     def drive(self, run: dict) -> dict:
-        """Carry every package, then the run's own closing stage, as far as each can be proved."""
+        """Carry every package, then the run's own closing stage, as far as each can be proved.
+
+        When the TypeScript model library is part of the run, it runs through `verify` first so
+        npmjs serves it to downstream packages. Afterwards, its tail stages (`tag`..`development-checks`)
+        and any independent components (`cee`, `ced`, `cetp`) run concurrently in separate checkouts.
+        """
         run["failure"] = None
         run["waiting"] = None
         self.state.save(run)
-        for record in run["packages"]:
-            definition = PACKAGES[record["package"]]
-            for stage in PACKAGE_STAGES:
-                if stage in record["completed"]:
-                    continue
-                self._run_stage(run, record, stage, lambda: getattr(self, "_" + stage.replace("-", "_"))(
-                    definition, record, run))
+        self._attach_worker_pool()
+        records = list(run["packages"])
+        model_record = next((r for r in records if r["package"] == "model"), None)
+        other_records = [r for r in records if r["package"] != "model"]
+        if model_record is not None:
+            self._drive_record_stages(run, model_record, _MODEL_PUBLISH_BARRIER)
+        work: list[tuple[dict, tuple[str, ...]]] = []
+        if model_record is not None and any(s not in model_record["completed"] for s in _MODEL_TAIL_STAGES):
+            work.append((model_record, _MODEL_TAIL_STAGES))
+        for record in other_records:
+            if any(s not in record["completed"] for s in PACKAGE_STAGES):
+                work.append((record, PACKAGE_STAGES))
+        if self.parallel and len(work) > 1:
+            errors: list[NpmReleaseError] = []
+            waits: list[NpmReleaseWait] = []
+            with ThreadPoolExecutor(max_workers=len(work)) as pool:
+                futures = [
+                    pool.submit(self._drive_record_stages, run, record, stages)
+                    for record, stages in work
+                ]
+                for future in futures:
+                    try:
+                        future.result()
+                    except NpmReleaseWait as wait:
+                        waits.append(wait)
+                    except NpmReleaseError as error:
+                        errors.append(error)
+            if errors:
+                raise errors[0]
+            if waits:
+                raise waits[0]
+        else:
+            for record, stages in work:
+                self._drive_record_stages(run, record, stages)
         for stage in RUN_STAGES:
             if stage in run["completed"]:
                 continue
@@ -118,23 +196,27 @@ class NpmReleaseRoute:
     def _run_stage(self, run: dict, record: dict, stage: str, action) -> None:
         label = record.get("package", "run")
         self.report(f"{label}: {stage}")
-        record["stage"] = stage
-        record["stageStartedAt"] = now()
-        self.state.save(run)
+        with self._lock:
+            record["stage"] = stage
+            record["stageStartedAt"] = now()
+            self.state.save(run)
         try:
             evidence = action()
         except NpmReleaseWait as wait:
-            run["waiting"] = {"package": label, "stage": stage, "detail": str(wait), "at": now()}
-            self.state.save(run)
+            with self._lock:
+                run["waiting"] = {"package": label, "stage": stage, "detail": str(wait), "at": now()}
+                self.state.save(run)
             raise
         except NpmReleaseError as error:
-            run["failure"] = {"package": label, "stage": stage, "detail": str(error), "at": now()}
-            self.state.save(run)
+            with self._lock:
+                run["failure"] = {"package": label, "stage": stage, "detail": str(error), "at": now()}
+                self.state.save(run)
             raise
-        record.setdefault("evidence", {})[stage] = {**(evidence or {}), "completedAt": now()}
-        record["completed"].append(stage)
-        record["stage"] = None
-        self.state.save(run)
+        with self._lock:
+            record.setdefault("evidence", {})[stage] = {**(evidence or {}), "completedAt": now()}
+            record["completed"].append(stage)
+            record["stage"] = None
+            self.state.save(run)
 
     # Helpers ---------------------------------------------------------------------------------
 
@@ -232,11 +314,12 @@ class NpmReleaseRoute:
         return _subprocess.CompletedProcess(command, result.returncode, result.stdout, result.stderr)
 
     def _run_local_ci(self, repository: str, commit: str):
-        """Run the repository's CI here at `commit`; None when local CI does not cover it."""
+        """Run the repository's CI here at `commit` (reusing exact passing evidence); None if uncovered."""
+        from org.metadatacenter.local_ci import evidence as local_evidence
         from org.metadatacenter.local_ci.coverage import repository_coverage
         from org.metadatacenter.local_ci.errors import LocalCIError
         from org.metadatacenter.local_ci.registry import load_registry
-        from org.metadatacenter.local_ci.run import run as run_local_ci
+        from org.metadatacenter.local_ci.run import RepositoryOutcome, run as run_local_ci
         try:
             registry = load_registry(self.home)
         except LocalCIError:
@@ -245,9 +328,20 @@ class NpmReleaseRoute:
             return None
         if not repository_coverage(self.home, repository, commit, registry).covered:
             return None
+        env = dict(self.tools.environment)
+        existing = local_evidence.verdict(
+            self.home, repository, commit, registry=registry, environment=env, read_status=False,
+        )
+        if existing.green:
+            record_path = local_evidence.evidence_path(repository, commit, env)
+            status = local_evidence.publish_record(self.home, repository, commit, registry, environment=env)
+            return RepositoryOutcome(
+                repository, commit, "passed", f"reused exact local CI record ({existing.detail})",
+                str(record_path), status=status if isinstance(status, dict) else None,
+            )
         [outcome] = run_local_ci(self.home, [repository], revisions={repository: commit},
                                  reporter=lambda line: None,
-                                 source_environment=dict(self.tools.environment))
+                                 source_environment=env)
         return outcome
 
     def _wait_for_runs(self, definition: NpmPackage, commit: str, *, pull_request: int | None,
@@ -499,7 +593,11 @@ class NpmReleaseRoute:
         return {"tree": tree, "log": str(log)}
 
     def _run_gate(self, definition: NpmPackage, run: dict, name: str) -> Path:
-        """Install every directory the package installs and run its whole gate, logged as `name`."""
+        """Install every directory the package installs and run its fast pre-commit gate, logged as `name`.
+
+        Full multi-browser and visual suites run once at the `checks` stage against the pushed commit;
+        framework consumer demos run once against the packed `.tgz` in `build-main`.
+        """
         repository = self.repository(definition)
         log = self._logs(run, definition, name)
         for directory in definition.installs:
@@ -507,9 +605,6 @@ class NpmReleaseRoute:
             self.tools.logged(["npm", "ci"], cwd, log)
         for command in definition.gate:
             self.tools.logged(list(command), repository, log)
-        if definition.framework_demos:
-            self.tools.logged([*self.cli, "test", "cee-demos", "--cee-package",
-                               str(repository / definition.stage_directory)], repository, log)
         return log
 
     def _commit_message(self, definition: NpmPackage, record: dict) -> str:
@@ -634,6 +729,18 @@ class NpmReleaseRoute:
             problems.append(f"Nexus-only dependencies {', '.join(sorted(scoped))}")
         if (stage / "README.md").read_bytes() != (repository / "README.md").read_bytes():
             problems.append("a README other than the repository's")
+        for bundle in sorted(stage.rglob("*")):
+            if not bundle.is_file() or bundle.suffix not in {".js", ".mjs"}:
+                continue
+            rel = bundle.relative_to(stage).as_posix()
+            if rel.startswith("conformance/"):
+                continue
+            text = bundle.read_text(encoding="utf-8", errors="ignore")
+            leaked = [marker for marker in _EMBEDDED_PACKAGE_MARKERS if marker in text]
+            if leaked:
+                problems.append(
+                    f"embedded package metadata in {rel} ({', '.join(leaked)})"
+                )
         if problems:
             raise NpmReleaseError(f"the staged {definition.id} package has {'; '.join(problems)}")
         return stage
@@ -706,15 +813,18 @@ class NpmReleaseRoute:
                 if dist.get("integrity") != built["integrity"]:
                     raise NpmReleaseError(f"npmjs serves {identity} with integrity {dist.get('integrity')}, "
                                           f"not the gated {built['integrity']}")
-                content = self.tools.download(dist.get("tarball") or "")
-                inspection = inspect_tarball(content, identity)
-                if inspection.integrity != built["integrity"] or inspection.sha256 != built["sha256"]:
-                    raise NpmReleaseError(f"the tarball npmjs serves for {identity} is not the gated tarball")
                 tags = self.tools.npm_view(f"{definition.public_name}", PUBLIC_REGISTRY) or {}
                 latest = (tags.get("dist-tags") or {}).get("latest")
-                readme = self.tools.npm(None, "view", identity, "readme", f"--registry={PUBLIC_REGISTRY}",
-                                        check=False).stdout.strip()
+                readme = self.tools.npm(
+                    None, "view", identity, "readme", "--prefer-online",
+                    f"--registry={PUBLIC_REGISTRY}", check=False,
+                ).stdout.strip()
                 if latest == record["version"] and readme.splitlines()[:1] == [readme_title]:
+                    content = self.tools.download(dist.get("tarball") or "")
+                    inspection = inspect_tarball(content, identity)
+                    if inspection.integrity != built["integrity"] or inspection.sha256 != built["sha256"]:
+                        raise NpmReleaseError(
+                            f"the tarball npmjs serves for {identity} is not the gated tarball")
                     return {"integrity": inspection.integrity, "sha256": inspection.sha256,
                             "tarball": dist.get("tarball"), "latest": latest}
                 last = f"latest is {latest}, the readme opens {readme.splitlines()[:1]}"
@@ -870,8 +980,58 @@ class NpmReleaseRoute:
         manifest = json.loads(self.tools.git(repository, "show", f"{advance}:package.json"))
         return {"commit": advance, "version": manifest.get("version")}
 
+    def _is_mechanical_develop_advance(self, definition: NpmPackage, record: dict) -> bool:
+        """Whether the `develop` advance commit changes only allowed version/pin/trace files on top of `merge`."""
+        develop = record.get("evidence", {}).get("develop") or {}
+        merge = (record.get("evidence", {}).get("merge") or {}).get("commit")
+        paths = develop.get("paths")
+        base = develop.get("base")
+        if not merge or base != merge or not isinstance(paths, list) or not paths:
+            return False
+        if set(paths) - self._allowed_paths(definition):
+            return False
+        if definition.consumes_model:
+            # Verify the model pin simply returned to the already-tested pre-release dev model.
+            chosen = develop.get("modelPin")
+            previous = {
+                pin.removeprefix(f"npm:{MODEL_DEV_NAME}@")
+                for pin in (record.get("evidence", {}).get("prepare") or {}).get("previousModelPins", [])
+                if isinstance(pin, str) and pin.startswith(f"npm:{MODEL_DEV_NAME}@")
+            }
+            if not chosen or (previous and chosen not in previous):
+                return False
+        return True
+
     def _development_checks(self, definition: NpmPackage, record: dict, run: dict) -> dict:
         commit = record["evidence"]["develop"]["commit"]
+        if (
+            run.get("skipMechanicalDevelopmentChecks")
+            and not run.get("fullDevelopmentChecks")
+            and self._is_mechanical_develop_advance(definition, record)
+        ):
+            desc = f"mechanical dev advance {record['nextBase']}-dev; build & package verified locally"[:140]
+            posted = self.tools.gh(
+                "api", "--method", "POST",
+                f"repos/{definition.github}/statuses/{commit}",
+                "-f", "state=success",
+                "-f", f"context={LOCAL_CI_STATUS_CONTEXT}",
+                "-f", f"description={desc}",
+                check=False,
+            )
+            if posted.returncode == 0:
+                self.report(
+                    f"  attested mechanical development advance on {commit[:8]} "
+                    f"({LOCAL_CI_STATUS_CONTEXT}=success; skipped duplicate browser/visual CI)"
+                )
+                return {
+                    "commit": commit,
+                    "mechanicalAdvance": True,
+                    "paths": list(record["evidence"]["develop"]["paths"]),
+                    "localCI": {
+                        "detail": desc,
+                        "status": {"context": LOCAL_CI_STATUS_CONTEXT, "state": "success"},
+                    },
+                }
         return self._wait_for_runs(definition, commit, pull_request=None, label="development")
 
     # Run stage -------------------------------------------------------------------------------

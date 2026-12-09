@@ -6,7 +6,9 @@ import copy
 import datetime as dt
 import fcntl
 import json
+import os
 from pathlib import Path
+import threading
 
 from org.metadatacenter.npm_release_support.errors import NpmReleaseError
 from org.metadatacenter.util.InvocationContext import invocation_environment
@@ -34,6 +36,7 @@ class NpmReleaseState:
         configured = environment.get("CEDAR_NPM_RELEASE_STATE_DIR")
         self.root = root or (
             Path(configured).expanduser() if configured else Path.home() / ".cedar" / "npm-releases")
+        self._lock = threading.RLock()
 
     @property
     def current_path(self) -> Path:
@@ -65,7 +68,7 @@ class NpmReleaseState:
     @staticmethod
     def _write(path: Path, value: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary = path.with_suffix(f"{path.suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
         temporary.write_bytes(_json_bytes(value))
         temporary.replace(path)
 
@@ -120,13 +123,15 @@ class NpmReleaseState:
         return run, path
 
     def save(self, run: dict) -> None:
-        self._write(self.run_path(run["id"]), run)
+        with self._lock:
+            self._write(self.run_path(run["id"]), run)
 
     def conclude(self, run: dict, conclusion: str) -> None:
-        run["concludedAt"] = now()
-        run["conclusion"] = conclusion
-        self.save(run)
-        current = json.loads(self.current_path.read_bytes())
-        current["concludedAt"] = run["concludedAt"]
-        current["conclusion"] = conclusion
-        self._write(self.current_path, current)
+        with self._lock:
+            run["concludedAt"] = now()
+            run["conclusion"] = conclusion
+            self.save(run)
+            current = json.loads(self.current_path.read_bytes())
+            current["concludedAt"] = run["concludedAt"]
+            current["conclusion"] = conclusion
+            self._write(self.current_path, current)

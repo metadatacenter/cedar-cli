@@ -69,17 +69,18 @@ def github_failed_to_start(repository: str, run: dict, *, runner=subprocess.run,
         return True
     if run.get("conclusion") != "failure" or not run.get("id"):
         return False
+    from org.metadatacenter.github_ci import GithubCIProbeError, fetch_run_jobs
+    attempt = run.get("run_attempt")
     try:
-        result = runner(["gh", "api", f"repos/metadatacenter/{repository}/actions/runs/{run['id']}/jobs"
-                         "?per_page=100"], text=True, capture_output=True, check=False, env=environment)
-        if getattr(result, "returncode", 1):
-            return False
-        payload = json.loads(getattr(result, "stdout", "") or "{}")
-    except (OSError, ValueError, TypeError):
+        jobs = fetch_run_jobs(
+            repository,
+            run["id"],
+            attempt=int(attempt) if attempt else None,
+            runner=runner,
+            environment=environment,
+        )
+    except (GithubCIProbeError, OSError, ValueError, TypeError):
         # Unreadable jobs say nothing about the run, so the run keeps the verdict GitHub gave it.
-        return False
-    jobs = payload.get("jobs") if isinstance(payload, dict) else None
-    if not isinstance(jobs, list):
         return False
     return not any(isinstance(job, dict) and job.get("conclusion") in FAILED_JOB_CONCLUSIONS
                    for job in jobs)

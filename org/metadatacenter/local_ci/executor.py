@@ -165,6 +165,9 @@ class JobRunner:
         self.environment = environment
         self.secrets = secrets
         self.maven_repository = Path(maven_repository)
+        cache_root = self.maven_repository.parent.parent
+        self.npm_cache = cache_root / "npm-cache"
+        self.playwright_cache = cache_root / "ms-playwright"
         self.reporter = reporter
         self.command_runner = command_runner
         self.clock = clock
@@ -302,6 +305,8 @@ class JobRunner:
         self.reporter(f"{self.repository} {coverage.leg.leg}: starting {image}")
         return containers.start(name=name, image=image, kind=kind, repository=self.repository,
                                 commands=meta, maven_repository=self.maven_repository,
+                                npm_cache=self.npm_cache,
+                                playwright_cache=self.playwright_cache if kind == "runner" else None,
                                 runner_image=runner_image, environment=self.environment)
 
     @staticmethod
@@ -464,7 +469,15 @@ class JobRunner:
         maven_options = environment.get("MAVEN_OPTS", "")
         environment["MAVEN_OPTS"] = (f"{maven_options} " if maven_options else "") + \
             f"-Dmaven.repo.local={self.maven_repository}"
+        if container is not None:
+            environment.setdefault("NPM_CONFIG_CACHE", str(self.npm_cache))
+            if container.kind == "runner":
+                environment.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(self.playwright_cache))
         environment.update(context["env"])
+        if not self.environment.get("CEDAR_LOCAL_CI_KEEP_WORKERS"):
+            cpus = os.cpu_count() or 2
+            if cpus >= 16 and environment.get("CEDAR_TEST_WORKERS") in {"1", "2"}:
+                environment["CEDAR_TEST_WORKERS"] = "4"
         return environment
 
     def _shell(self, step, context, defaults, job_root: Path, where: Places, state, log, deadline,

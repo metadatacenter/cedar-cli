@@ -425,7 +425,7 @@ def _report_wrapper_preflight():
         raise ValueError('; '.join(findings))
 
 
-def _preflight(selected, resume, rehearsal=False):
+def _preflight(selected, resume, rehearsal=False, *, skip_local_smoke=False):
     source_path = f'trains/{selected}.json'
     try:
         source = BuildTrain._read(source_path)
@@ -501,7 +501,12 @@ def _preflight(selected, resume, rehearsal=False):
             'local source checkouts do not match GitHub develop: ' + '; '.join(alignment))
     # After the alignment check, which is what makes the local heads the source to judge a
     # smoke run against.
-    settle(_smoke_gate_preflight, source)
+    if skip_local_smoke:
+        _output_component.console.print(
+            '  [yellow]Local native smoke skipped (--skip-local-smoke); '
+            'remote verify-docker-train runs empty-volume whole-stack smoke.[/yellow]')
+    else:
+        settle(_smoke_gate_preflight, source)
     settle(_anonymous_source_readability_preflight, source)
     if github_ready:
         settle(_source_ci_preflight, source)

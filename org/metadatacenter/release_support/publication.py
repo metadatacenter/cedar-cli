@@ -209,6 +209,7 @@ class ReleaseArtifactPublisher:
                     str(root / "mvnw"), "--batch-mode", "--no-transfer-progress",
                     f"-Dmaven.repo.local={local_repository}",
                     "deploy", "-DskipTests", "-DretryFailedDeploymentCount=3",
+                    "-Dmaven.artifact.threads=5",
                     *(["-T", str(manifest["buildConcurrency"]["mavenThreads"])]
                       if manifest.get("buildConcurrency", {}).get("mavenThreads", 1) > 1 else []),
                 ],

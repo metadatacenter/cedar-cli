@@ -32,6 +32,9 @@ def run_command(
         revision: list[str] = typer.Option(
             None, "--revision", help="Run <repository>=<commit> instead of origin/develop"),
         jobs: int = typer.Option(2, "--jobs", min=1, max=8, help="Repositories run at the same time"),
+        parallel: int = typer.Option(
+            None, "--parallel", min=1, max=16,
+            help="Concurrent job legs per repository (defaults to host CPU/RAM scale)"),
         no_status: bool = typer.Option(
             False, "--no-status", help="Record locally without posting the commit status"),
 ):
@@ -50,8 +53,10 @@ def run_command(
         if not names:
             typer.echo("Name the repositories to run, or pass --all.")
             raise typer.Exit(1)
+        run_kwargs = {"parallel": parallel} if parallel is not None else {}
         outcomes = run(cedar_home, names, revisions=parse_revisions(revision), jobs=jobs,
-                       post=not no_status, reporter=lambda line: typer.echo(f"  {line}"))
+                       post=not no_status, reporter=lambda line: typer.echo(f"  {line}"),
+                       **run_kwargs)
     except LocalCIError as error:
         typer.echo(f"Stopped: {error}")
         raise typer.Exit(1) from error

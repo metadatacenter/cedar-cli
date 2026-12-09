@@ -8,8 +8,9 @@ import subprocess
 import time
 from org.metadatacenter.github_ci import (
     probe_exact_commit, develop_runs, finished_runs, latest_runs_by_name, run_url, GithubCIProbeError,
+    LOCAL_CI_STATUS_CONTEXT,
 )
-from org.metadatacenter.release_support.errors import ReleaseError
+from org.metadatacenter.release_support.errors import ReleaseError, RetryableReleaseError
 from org.metadatacenter.release_support.acceptance import ReleaseAcceptance
 from org.metadatacenter.release_support.output import console
 from org.metadatacenter.release_support.policy import _development_only_repositories
@@ -17,8 +18,46 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 
 AGGREGATORS = {'cedar-libraries': 'ci.yml', 'cedar-project': 'ci.yml'}
 
+_MECHANICAL_FILENAMES = frozenset({
+    'pom.xml',
+    'package.json',
+    'package-lock.json',
+    'package-dist.json',
+    'license.txt',
+    'cedar-images-base.sh',
+    'frontend-train.json',
+    'version.json',
+})
+
 
 class DevelopmentVerifier:
+    @staticmethod
+    def _is_mechanical_version_path(path: str) -> bool:
+        name = path.rsplit('/', 1)[-1]
+        if name in _MECHANICAL_FILENAMES:
+            return True
+        if any(part.endswith('-dist') for part in path.split('/')[:-1]):
+            return True
+        if name.startswith('cedar-version') or name.endswith('-version.properties'):
+            return True
+        return False
+
+    @classmethod
+    def _repository_diff_is_mechanical(cls, workspace: Path, repo: str, base_sha: str, runner, environment) -> bool:
+        root = workspace / repo
+        if not root.is_dir() or not base_sha:
+            return False
+        try:
+            diff = runner(
+                ['git', '-C', str(root), 'diff', '--name-only', f'{base_sha}..HEAD'],
+                text=True, capture_output=True, check=False, env=environment,
+            )
+        except OSError:
+            return False
+        if getattr(diff, 'returncode', 1) != 0:
+            return False
+        changed = [line.strip() for line in (getattr(diff, 'stdout', '') or '').splitlines() if line.strip()]
+        return all(cls._is_mechanical_version_path(path) for path in changed)
     def __init__(self, state, *, acceptance=None, runner=None, probe=None, sleeper=time.sleep,
                  polls=90, delay=20, timeout=1800, clock=time.monotonic, environment=None):
         self.state = state
@@ -75,10 +114,44 @@ class DevelopmentVerifier:
                 evidence['repositories'][record['repository']] = {
                     'revision': record['develop']['commit'], 'status': 'not-gated',
                     'reason': 'Its develop moves independently of the release'}
+
+        if manifest.get('developmentVerificationMode') == 'local-version-bump':
+            local_result = self._try_local_version_bump_verification(
+                manifest, workspace, records, development_only, evidence)
+            if local_result is not None:
+                return local_result
+
+        from org.metadatacenter.local_ci.gates import (
+            cedar_home_from, github_failed_to_start, local_answer, rerun)
+        cedar_home = cedar_home_from(self.environment)
+
+        def check_local(item):
+            repo, revision = item
+            return local_answer(cedar_home, repo, revision,
+                                environment=self.environment, runner=self.runner)
+
+        complete = set()
+        gated_items = [
+            (record['repository'], record['develop']['commit'])
+            for record in records.values()
+            if record['repository'] not in development_only
+        ]
+        # Consult local CI first (in parallel) so aggregators already answered locally are never
+        # unnecessarily dispatched on GitHub Actions.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            initial_local = dict(zip(gated_items, pool.map(check_local, gated_items)))
+        for repo, revision in gated_items:
+            answer = initial_local[(repo, revision)]
+            if answer.green:
+                evidence['repositories'][repo] = {'revision': revision, 'status': 'local-ci',
+                                                  'detail': answer.detail}
+                complete.add(repo)
         # The intent is durable before dispatch: an ambiguous response is reconciled
         # with exact-SHA dispatch runs, never blindly dispatched a second time.
         for record in records.values():
             repo, revision = record['repository'], record['develop']['commit']
+            if repo in complete or repo in development_only:
+                continue
             if repo in evidence['dispatches'] and evidence['dispatches'][repo]['revision'] != revision:
                 raise ReleaseError(f'{repo} dispatch evidence names a different revision')
             if repo not in AGGREGATORS or repo in evidence['dispatches']:
@@ -93,26 +166,42 @@ class DevelopmentVerifier:
                 raise ReleaseError(f'{repo} verification dispatch has an uncertain outcome; '
                     'resume to reconcile its exact-commit workflow run before dispatching again')
         deadline = self.clock() + self.timeout
-        complete = set()
         last_pending, last_report = None, float('-inf')
         for attempt in range(self.polls):
             pending = []
             failures = []
+            if attempt > 0:
+                remaining_items = [
+                    (record['repository'], record['develop']['commit'])
+                    for record in records.values()
+                    if record['repository'] not in complete
+                    and record['repository'] not in development_only
+                ]
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    local_answers = dict(zip(remaining_items, pool.map(check_local, remaining_items)))
+                for repo, revision in remaining_items:
+                    answer = local_answers[(repo, revision)]
+                    if answer.green:
+                        evidence['repositories'][repo] = {'revision': revision, 'status': 'local-ci',
+                                                          'detail': answer.detail}
+                        complete.add(repo)
             candidates = [(record['repository'], record['develop']['commit'])
                           for record in records.values()
                           if record['repository'] not in complete
                           and record['repository'] not in development_only
                           and any((workspace / record['repository'] / '.github' / 'workflows').glob('*.y*ml'))]
+
             def probe_one(item):
                 repo, revision = item
                 if self.clock() >= deadline:
                     return ReleaseError('Next-development CI is still pending at the time limit; use release resume')
                 try:
                     return self.probe(repo, revision, runner=self.runner, environment=self.environment,
-                                      delays=(), reporter=None)
+                                      delays=(1, 3), reporter=None)
                 except GithubCIProbeError as error:
                     return error
-            with ThreadPoolExecutor(max_workers=4) as pool:
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
                 probes = dict(zip(candidates, pool.map(probe_one, candidates)))
             for record in records.values():
                 repo, revision = record['repository'], record['develop']['commit']
@@ -123,15 +212,6 @@ class DevelopmentVerifier:
                     raise ReleaseError('Next-development CI is still pending at the time limit; use release resume')
                 if not (workspace / repo).is_dir():
                     raise ReleaseError(f'Missing prepared development repository: {repo}')
-                from org.metadatacenter.local_ci.gates import (
-                    cedar_home_from, github_failed_to_start, local_answer, rerun)
-                answer = local_answer(cedar_home_from(self.environment), repo, revision,
-                                      environment=self.environment, runner=self.runner)
-                if answer.green:
-                    evidence['repositories'][repo] = {'revision': revision, 'status': 'local-ci',
-                                                      'detail': answer.detail}
-                    complete.add(repo)
-                    continue
                 workflows = workspace / repo / '.github' / 'workflows'
                 if not any(workflows.glob('*.y*ml')):
                     evidence['repositories'][repo] = {'revision': revision, 'status': 'no-workflow',
@@ -143,7 +223,7 @@ class DevelopmentVerifier:
                     if isinstance(probe, Exception):
                         raise probe
                 except GithubCIProbeError as error:
-                    raise ReleaseError(str(error)) from error
+                    raise RetryableReleaseError(str(error)) from error
                 runs = finished_runs(develop_runs(probe.runs, revision))
                 if repo in AGGREGATORS:
                     requested = dt.datetime.fromisoformat(evidence['dispatches'][repo]['requestedAt'])
@@ -194,6 +274,95 @@ class DevelopmentVerifier:
         raise ReleaseError('Next-development CI is still pending after bounded waiting; '
                            'release resume continues verification without rebuilding or redispatching')
 
+    def _try_local_version_bump_verification(self, manifest, workspace, records, development_only, evidence):
+        """Fast-path mechanical next-development version bumps via local cedar-project + commit statuses.
+
+        Falls back to None (remote GitHub Actions verification) if any gated repository touches a
+        path outside the mechanical version/pin allowlist or lacks the prepared workspace.
+        """
+        sources = manifest.get('sourceRepositories') or {}
+        gated = [record for record in records.values() if record['repository'] not in development_only]
+        for record in gated:
+            repo = record['repository']
+            if not self._repository_diff_is_mechanical(
+                workspace, repo, sources.get(repo, ''), self.runner, self.environment
+            ):
+                console.print(
+                    f'Development CI: {repo} has non-mechanical changes; using remote GitHub verification.',
+                    markup=False,
+                )
+                return None
+        project_root = workspace / 'cedar-project'
+        wrapper = project_root / 'mvnw'
+        if not wrapper.is_file():
+            return None
+        attempt_dir = Path(manifest['frontendPreparation']['workspace']).parent
+        local_m2 = attempt_dir / 'build-cache' / 'nextDevelopment' / 'm2' / 'repository'
+        threads = manifest.get('buildConcurrency', {}).get('mavenThreads', 4)
+        if not evidence.get('localProjectPassed'):
+            console.print(
+                f'Development CI: all {len(gated)} gated repositories contain mechanical version/pin '
+                f'bumps; running local cedar-project verification (-T {threads}).',
+                markup=False,
+            )
+            cmd = [
+                str(wrapper), '--batch-mode', '--no-transfer-progress',
+                f'-Dmaven.repo.local={local_m2}', 'test', '-T', str(threads),
+            ]
+            result = subprocess.run(
+                cmd, cwd=str(project_root), env=self.environment,
+                text=True, capture_output=True, check=False,
+            )
+            if result.returncode:
+                tail = '\n'.join((result.stderr or result.stdout or '').splitlines()[-40:])
+                raise ReleaseError(f'Local next-development cedar-project verification failed:\n{tail}')
+            evidence['localProjectPassed'] = True
+            self.save(evidence)
+
+        def post_one(record):
+            repo = record['repository']
+            revision = record['develop']['commit']
+            workflows = workspace / repo / '.github' / 'workflows'
+            if not any(workflows.glob('*.y*ml')):
+                return repo, {
+                    'revision': revision,
+                    'status': 'no-workflow',
+                    'reason': 'No workflow in the prepared source; release build gates apply',
+                }
+            desc = (
+                f"mechanical {manifest.get('nextDevelopmentVersion', 'snapshot')} advance; "
+                "verified via local cedar-project"
+            )[:140]
+            posted = self.runner(
+                [
+                    'gh', 'api', '--method', 'POST',
+                    f'repos/metadatacenter/{repo}/statuses/{revision}',
+                    '-f', 'state=success',
+                    '-f', f'context={LOCAL_CI_STATUS_CONTEXT}',
+                    '-f', f'description={desc}',
+                ],
+                text=True, capture_output=True, check=False, env=self.environment,
+            )
+            if getattr(posted, 'returncode', 1):
+                detail = (getattr(posted, 'stderr', '') or getattr(posted, 'stdout', '')).strip()
+                raise RetryableReleaseError(
+                    f'could not post {LOCAL_CI_STATUS_CONTEXT} on {repo} {revision[:8]}: {detail}'
+                )
+            return repo, {
+                'revision': revision,
+                'status': 'local-ci',
+                'detail': desc,
+            }
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for repo, entry in pool.map(post_one, gated):
+                evidence['repositories'][repo] = entry
+        self.acceptance._remote_state_still_holds(manifest)
+        evidence['mode'] = 'local-version-bump'
+        evidence['completedAt'] = dt.datetime.now(dt.timezone.utc).isoformat()
+        self.save(evidence)
+        return evidence
+
 
 def verify_active_development(state, verifier=None):
     manifest, _ = state.read_current_manifest()
@@ -204,6 +373,9 @@ def verify_active_development(state, verifier=None):
     state.update_current_manifest({'phase':'verifying-development', 'failure':None})
     try:
         evidence = (verifier or DevelopmentVerifier(state)).run(manifest)
+    except RetryableReleaseError as error:
+        state.update_current_manifest({'phase':'development-verification-failed','failure':str(error)})
+        raise
     except (ReleaseError, OSError) as error:
         state.update_current_manifest({'phase':'development-verification-failed','failure':str(error)})
         raise ReleaseError(str(error)) from error

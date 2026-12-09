@@ -32,12 +32,16 @@ class FollowThroughStep:
     advisory: bool = False
 
 
-def follow_through_steps(jobs: int | None = None, workers: int | None = None) -> tuple:
+def follow_through_steps(jobs: int | None = None, workers: int | None = None, *,
+                         ui_review: bool = False) -> tuple:
     frontends = ("build",)
     if jobs:
         frontends += ("--jobs", str(jobs))
     if workers:
         frontends += ("--workers", str(workers))
+    frontends += ("frontends",)
+    if not ui_review:
+        frontends += ("--no-ui-review",)
     return (
         FollowThroughStep("pull", "fast-forward every checkout to the develop the release advanced",
                           ("git", "pull")),
@@ -54,7 +58,7 @@ def follow_through_steps(jobs: int | None = None, workers: int | None = None) ->
         FollowThroughStep("services", "restart the microservices on the jars just built",
                           ("native", "restart", "microservices")),
         FollowThroughStep("frontends", "build, redeploy and smoke the frontends",
-                          frontends + ("frontends",)),
+                          frontends),
     )
 
 

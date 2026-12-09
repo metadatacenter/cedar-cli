@@ -7,6 +7,43 @@ import os
 import platform
 
 
+def host_memory_gib() -> int | None:
+    """Total physical RAM in whole GiB, or None when it cannot be determined."""
+    try:
+        if hasattr(os, 'sysconf') and 'SC_PHYS_PAGES' in os.sysconf_names and 'SC_PAGE_SIZE' in os.sysconf_names:
+            pages = os.sysconf('SC_PHYS_PAGES')
+            page_size = os.sysconf('SC_PAGE_SIZE')
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                return max(1, (pages * page_size) // (1024 ** 3))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def host_release_concurrency(*, cpus: int | None = None, memory_gib: int | None = None) -> dict[str, int]:
+    """Scale release build and remote concurrency to both CPU cores and physical RAM."""
+    cores = cpus if cpus is not None else (os.cpu_count() or 2)
+    ram = memory_gib if memory_gib is not None else host_memory_gib()
+    if cores >= 32 and (ram is None or ram >= 120):
+        return {'jobs': 6, 'workers': 16, 'mavenThreads': 16, 'remoteJobs': 12}
+    if cores >= 16 and (ram is None or ram >= 48):
+        return {'jobs': 4, 'workers': 12, 'mavenThreads': 10, 'remoteJobs': 8}
+    if cores >= 8 and (ram is None or ram >= 24):
+        return {'jobs': 3, 'workers': 8, 'mavenThreads': 6, 'remoteJobs': 6}
+    return {'jobs': 2, 'workers': 4, 'mavenThreads': max(2, min(4, cores)), 'remoteJobs': 4}
+
+
+def default_local_ci_parallel(*, cpus: int | None = None, memory_gib: int | None = None) -> int:
+    """Default concurrent job legs within a single repository's local CI run."""
+    cores = cpus if cpus is not None else (os.cpu_count() or 2)
+    ram = memory_gib if memory_gib is not None else host_memory_gib()
+    if cores >= 32 and (ram is None or ram >= 120):
+        return 8
+    if cores >= 16 and (ram is None or ram >= 48):
+        return 6
+    return 4
+
+
 def default_build_workers():
     # The shared host pool bounds the sum; 16-core workstations use the measured 3/12 recipe.
     if (os.cpu_count() or 2) >= 16:

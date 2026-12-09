@@ -234,6 +234,7 @@ def write_environment(path: Path, environment: dict) -> None:
 
 def start(*, name: str, image: str, kind: str, repository: str, commands: Path,
           maven_repository: Path, runner_image: str | None, environment: dict,
+          npm_cache: Path | None = None, playwright_cache: Path | None = None,
           runner=subprocess.run) -> Container:
     """Start a leg's container, idle until its steps arrive, as GitHub starts a job container."""
     where = places(kind, repository)
@@ -242,6 +243,12 @@ def start(*, name: str, image: str, kind: str, repository: str, commands: Path,
                  "--label", f"{LABEL}=1",
                  "--volume", f"{commands}:{where.commands}",
                  "--volume", f"{maven_repository}:{maven_repository}"]
+    if npm_cache is not None:
+        npm_cache.mkdir(parents=True, exist_ok=True)
+        arguments += ["--volume", f"{npm_cache}:{npm_cache}"]
+    if kind == "runner" and playwright_cache is not None:
+        playwright_cache.mkdir(parents=True, exist_ok=True)
+        arguments += ["--volume", f"{playwright_cache}:{playwright_cache}"]
     if kind == "runner":
         # GitHub's runner is a virtual machine in which sudo can mount a file system.
         arguments += ["--cap-add", "SYS_ADMIN"]

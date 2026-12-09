@@ -118,8 +118,11 @@ class Tools:
         """One version's registry document, or None when the registry has no such version.
 
         An authentication failure can also answer E404, so a caller asks `whoami` first.
+        Passes `--prefer-online` so npm's local HTTP cache does not return stale propagation responses.
         """
-        result = self.npm(None, "view", spec, "--json", f"--registry={registry}", check=False)
+        result = self.npm(
+            None, "view", spec, "--json", "--prefer-online", f"--registry={registry}", check=False,
+        )
         if result.returncode:
             text = f"{result.stdout}\n{result.stderr}"
             if "E404" in text or "404 Not Found" in text:

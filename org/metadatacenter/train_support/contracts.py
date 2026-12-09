@@ -96,6 +96,76 @@ def _gh_json(route: str, runner, environment) -> dict:
     return value
 
 
+_NON_CONTRACT_FILES = frozenset({
+    "CHANGELOG.md", "README.md", "license.txt", "AGENTS.md", "CLAUDE.md", "GEMINI.md",
+})
+_VERSION_ONLY_BASENAMES = frozenset({
+    "package.json", "package-lock.json", "package-dist.json", "pom.xml",
+})
+_TOKENS_PACKAGE = "@org.metadatacenter/cedar-design-tokens"
+_MANIFEST_DIFF_LINE_RE = re.compile(
+    r'^[+-]\s*"(?:version|cedar-model-typescript-library|cedar-embeddable-[a-z-]+|resolved|integrity|dev)"\s*:'
+)
+
+
+def _is_non_contract_file_change(file_entry: dict) -> bool:
+    """Whether one changed file from GitHub's commit API cannot alter design-token consumption."""
+    path = str(file_entry.get("filename") or "")
+    if not path:
+        return False
+    name = path.rsplit("/", 1)[-1]
+    if name in _NON_CONTRACT_FILES or path.startswith("docs/") or path.endswith(".md"):
+        return True
+    if name in _VERSION_ONLY_BASENAMES:
+        patch = file_entry.get("patch")
+        if not isinstance(patch, str) or not patch:
+            # Lockfiles often omit diffs when large; only skip if explicitly verifiable as token-free.
+            return False
+        if _TOKENS_PACKAGE in patch:
+            return False
+        changed_lines = [
+            line for line in patch.splitlines()
+            if (line.startswith("+") or line.startswith("-"))
+            and not line.startswith("+++") and not line.startswith("---")
+        ]
+        if not changed_lines:
+            return True
+        if name == "pom.xml":
+            return all("<version>" in line for line in changed_lines)
+        return all(_MANIFEST_DIFF_LINE_RE.match(line) for line in changed_lines)
+    return False
+
+
+def _push_affects_contract(consumer: str, branch: str, since: str, runner, environment) -> bool:
+    """Conservatively check whether consumer commits since `since` could affect token contracts.
+
+    Returns True whenever diffs are missing, truncated, unreadable, or touch code/styles/tokens.
+    """
+    try:
+        result = runner(
+            ["gh", "api", f"repos/metadatacenter/{consumer}/commits?sha={branch}&since={since}&per_page=20"],
+            text=True, capture_output=True, check=False, env=environment,
+        )
+        if getattr(result, "returncode", 1):
+            return True
+        commits = json.loads(getattr(result, "stdout", "") or "[]")
+        if not isinstance(commits, list) or not commits or len(commits) >= 20:
+            return True
+        for entry in commits:
+            sha = entry.get("sha") if isinstance(entry, dict) else None
+            if not sha:
+                return True
+            detail = _gh_json(f"repos/metadatacenter/{consumer}/commits/{sha}", runner, environment)
+            files = detail.get("files")
+            if not isinstance(files, list) or not files:
+                return True
+            if not all(isinstance(f, dict) and _is_non_contract_file_change(f) for f in files):
+                return True
+        return False
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return True
+
+
 def _pushed_at(repository: str, branch: str, runner, environment) -> tuple[str, str]:
     """The branch head, and the time it was pushed, as the creation of its first push run.
 
@@ -139,14 +209,18 @@ def contract_verdict(repository: str, workflow: str, *, runner=None, environment
             return ContractVerdict(repository, workflow, "pending",
                                    f"{workflow} is {latest.get('status') or 'pending'}", url)
         started = latest.get("created_at") or ""
+        conclusion = latest.get("conclusion")
         later = []
         for consumer, branch in consumers:
             revision, pushed = _pushed_at(consumer, branch, runner, environment)
             if pushed > started:
+                if conclusion in GREEN_CONCLUSIONS and not _push_affects_contract(
+                    consumer, branch, started, runner, environment
+                ):
+                    continue
                 later.append(f"{consumer} {revision[:8]}")
     except (ValueError, KeyError, TypeError, binascii.Error, UnicodeDecodeError) as error:
         return ContractVerdict(repository, workflow, "error", f"{workflow}: {error}")
-    conclusion = latest.get("conclusion")
     if conclusion not in GREEN_CONCLUSIONS:
         # A failure that predates a consumer's push may be what that push fixed, so only a fresh
         # run can say; a failure that saw every consumer head is the contract's answer.
