@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from org.metadatacenter.local_ci import evidence
+from org.metadatacenter.local_ci import containers, evidence
 from org.metadatacenter.local_ci.coverage import (
     RepositoryCoverage, repository_coverage, runs_in_linux)
 from org.metadatacenter.local_ci.errors import LocalCIError
@@ -303,8 +303,9 @@ def run(cedar_home, repositories: list[str], *, revisions: dict[str, str] | None
         except LocalCIError as error:
             return RepositoryOutcome(repository, revision, "error", str(error))
 
-    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        outcomes.extend(pool.map(execute, plans))
+    with containers.cleanup_on_interrupt(reporter=reporter):
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+            outcomes.extend(pool.map(execute, plans))
     return outcomes
 
 

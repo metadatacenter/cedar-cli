@@ -5886,6 +5886,114 @@ class ReleasePreflightTest(unittest.TestCase):
         self.assertEqual(1, len(findings))
         self.assertTrue(findings[0].fatal)
 
+    def test_check_smoke_gate_accepts_verified_remote_train_smoke(self):
+        from org.metadatacenter import smoke_gate
+        from org.metadatacenter.util.BuildTrain import BuildTrain
+        manifest = self._release_of("repo-one", "repo-two")
+        manifest["train"] = "3.0.3-dev.20261209.1158"
+        manifest["trainState"] = {
+            "sourceManifestSha256": "a" * 64,
+            "dockerCompletion": "docker/completed/3.0.3-dev.20261209.1158.json",
+        }
+        digest = smoke_gate.sources_digest(manifest["sourceRepositories"])
+        completion = {
+            "version": "3.0.3-dev.20261209.1158",
+            "sourceManifestSha256": "a" * 64,
+            "freshStackAcceptance": {
+                "status": "passed",
+                "emptyVolumes": True,
+                "compatibilityMounts": False,
+            },
+            "wholeStackSmoke": {
+                "status": "passed",
+                "blocking": True,
+                "findings": [],
+                "sourcesDigest": digest,
+                "tiers": {tier: "PASS" for tier in smoke_gate.TIERS},
+            },
+        }
+        expected_url = f"{BuildTrain.STATE_BASE_URL}/docker/completed/3.0.3-dev.20261209.1158.json"
+
+        class StubHttp:
+            def read_json(self, url, *, missing_ok=False):
+                assert url == expected_url
+                return completion, json.dumps(completion).encode()
+
+        with patch("org.metadatacenter.smoke_gate.findings_for", return_value=["no local smoke run recorded"]):
+            findings = self._preflight(manifest=manifest, http=StubHttp()).check_smoke_gate()
+
+        self.assertEqual([], findings)
+
+    def test_check_smoke_gate_rejects_nonblocking_or_mismatched_remote_train_smoke(self):
+        from org.metadatacenter import smoke_gate
+        manifest = self._release_of("repo-one", "repo-two")
+        manifest["train"] = "3.0.3-dev.20261209.1158"
+        manifest["trainState"] = {
+            "sourceManifestSha256": "a" * 64,
+            "dockerCompletion": "docker/completed/3.0.3-dev.20261209.1158.json",
+        }
+        digest = smoke_gate.sources_digest(manifest["sourceRepositories"])
+        bad_records = [
+            {
+                "version": "3.0.3-dev.20261209.1158",
+                "sourceManifestSha256": "a" * 64,
+                "freshStackAcceptance": {"status": "passed", "emptyVolumes": True, "compatibilityMounts": False},
+                "wholeStackSmoke": {
+                    "status": "passed", "blocking": False, "findings": [], "sourcesDigest": digest,
+                    "tiers": {tier: "PASS" for tier in smoke_gate.TIERS},
+                },
+            },
+            {
+                "version": "3.0.3-dev.20261209.1158",
+                "sourceManifestSha256": "a" * 64,
+                "freshStackAcceptance": {"status": "passed", "emptyVolumes": False, "compatibilityMounts": True},
+                "wholeStackSmoke": {
+                    "status": "passed", "blocking": True, "findings": [], "sourcesDigest": digest,
+                    "tiers": {tier: "PASS" for tier in smoke_gate.TIERS},
+                },
+            },
+            {
+                "version": "3.0.3-dev.20261209.1158",
+                "sourceManifestSha256": "b" * 64,
+                "freshStackAcceptance": {"status": "passed", "emptyVolumes": True, "compatibilityMounts": False},
+                "wholeStackSmoke": {
+                    "status": "passed", "blocking": True, "findings": [], "sourcesDigest": "0" * 16,
+                    "tiers": {tier: "PASS" for tier in smoke_gate.TIERS},
+                },
+            },
+        ]
+        for completion in bad_records:
+            class StubHttp:
+                def __init__(self, payload):
+                    self.payload = payload
+
+                def read_json(self, url, *, missing_ok=False):
+                    return self.payload, json.dumps(self.payload).encode()
+
+            with patch("org.metadatacenter.smoke_gate.findings_for", return_value=["no local smoke run"]):
+                findings = self._preflight(manifest=manifest, http=StubHttp(completion)).check_smoke_gate()
+            self.assertTrue(findings and all(f.fatal for f in findings))
+
+    def test_smoke_gate_preflight_accepts_remote_train_completion(self):
+        from org.metadatacenter import smoke_gate
+        from org.metadatacenter.train_support import preflight as train_preflight
+        sources = {"repo-one": "1" * 40, "repo-two": "2" * 40}
+        train = "3.0.3-dev.20261209.1158"
+        completion = {
+            "version": train,
+            "freshStackAcceptance": {"status": "passed", "emptyVolumes": True, "compatibilityMounts": False},
+            "wholeStackSmoke": {
+                "status": "passed",
+                "blocking": True,
+                "findings": [],
+                "sourcesDigest": smoke_gate.sources_digest(sources),
+                "tiers": {tier: "PASS" for tier in smoke_gate.TIERS},
+            },
+        }
+        with patch("org.metadatacenter.smoke_gate.findings_for", return_value=["missing local smoke"]), \
+             patch("org.metadatacenter.util.BuildTrain.BuildTrain._read", return_value=completion):
+            train_preflight._smoke_gate_preflight({"version": train, "repositories": sources})
+
     def test_start_and_plan_settle_the_same_preconditions(self):
         """A release must not be startable from a state that plan would have refused."""
         for command in (release_train.plan, release_train.start):

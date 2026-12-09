@@ -162,6 +162,42 @@ class DiffAwareContractsTest(unittest.TestCase):
         verdict = self._run_verdict([{"filename": "src/app/app.component.scss", "patch": "+.a{}"}])
         self.assertEqual("stale", verdict.state)
 
+    def test_lockfile_dev_pin_name_and_inner_version_only_stay_green(self):
+        cee_load_trace = (
+            "src/app/modules/shared/components/cedar-embeddable-metadata-editor/"
+            "cedar-embeddable-metadata-editor.component.ts"
+        )
+        verdict = self._run_verdict([
+            {
+                "filename": "package-lock.json",
+                "patch": (
+                    '@@ -10,5 +10,6 @@\n'
+                    '+      "name": "@org.metadatacenter/cedar-model-typescript-library",\n'
+                    '-      "version": "1.0.35",\n'
+                    '+      "version": "1.0.35-dev.20261209.abcdef1",\n'
+                    '-      "license": "Apache-2.0",\n'
+                    '+      "license": "BSD-2-Clause",'
+                ),
+            },
+            {
+                "filename": cee_load_trace,
+                "patch": (
+                    "@@ -42,1 +42,1 @@\n"
+                    "-  private static INNER_VERSION = '2026-12-09 06:00 abc1234';\n"
+                    "+  private static INNER_VERSION = '2026-12-09 07:00 def5678';"
+                ),
+            },
+        ])
+        self.assertEqual("green", verdict.state)
+
+        edited = self._run_verdict([
+            {
+                "filename": cee_load_trace,
+                "patch": "@@ -42,1 +42,1 @@\n-  foo = 1;\n+  foo = 2;",
+            },
+        ])
+        self.assertEqual("stale", edited.state)
+
 
 class TrainStatusWatchRetryTest(unittest.TestCase):
     def test_watch_survives_transient_poll_error_and_finishes(self):
@@ -277,7 +313,81 @@ class MechanicalDevBumpTest(unittest.TestCase):
         self.assertTrue(DevelopmentVerifier._is_mechanical_version_path("cedar-openview-src/package-lock.json"))
         self.assertTrue(DevelopmentVerifier._is_mechanical_version_path("cedar-openview-dist/main.js"))
         self.assertFalse(DevelopmentVerifier._is_mechanical_version_path("src/main/java/Foo.java"))
+        self.assertFalse(DevelopmentVerifier._is_mechanical_version_path(
+            "cedar-artifact-server-application/src/main/resources/assets/swagger-api/swagger.json"
+        ))
+        self.assertTrue(DevelopmentVerifier._is_openapi_version_path(
+            "cedar-artifact-server-application/src/main/resources/assets/swagger-api/swagger.json"
+        ))
+        self.assertTrue(DevelopmentVerifier._is_openapi_version_path(
+            "cedar-artifact-server-application/src/main/resources/assets/swagger-api/swagger.yaml"
+        ))
         self.assertTrue(issubclass(RetryableReleaseError, Exception))
+
+    def test_registry_delays_extend_past_six_minutes(self):
+        from org.metadatacenter.npm_release_support.route import REGISTRY_DELAYS
+        self.assertEqual((2, 3, 5, 5), REGISTRY_DELAYS[:4])
+        self.assertGreaterEqual(sum(REGISTRY_DELAYS), 360)
+
+    def test_openapi_version_only_diff_passes_and_api_change_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            repo_dir = workspace / "cedar-artifact-server"
+            swagger_dir = repo_dir / "cedar-artifact-server-application/src/main/resources/assets/swagger-api"
+            swagger_dir.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo_dir), "init", "-q", "-b", "develop"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "ci@example.org"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "CI"], check=True)
+
+            json_file = swagger_dir / "swagger.json"
+            yaml_file = swagger_dir / "swagger.yaml"
+            pom_file = repo_dir / "pom.xml"
+            pom_file.write_text("<project><version>3.0.3-SNAPSHOT</version></project>\n", encoding="utf-8")
+            json_file.write_text(
+                '{\n  "openapi": "3.0.1",\n  "info": {\n    "title": "API",\n    "version": "3.0.3-SNAPSHOT"\n  },\n  "paths": {"/": {}}\n}\n',
+                encoding="utf-8",
+            )
+            yaml_file.write_text(
+                'openapi: 3.0.1\ninfo:\n  title: API\n  version: 3.0.3-SNAPSHOT\npaths:\n  /:\n    get: {}\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "Base"], check=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                text=True, capture_output=True, check=True,
+            ).stdout.strip()
+
+            pom_file.write_text("<project><version>3.0.4-SNAPSHOT</version></project>\n", encoding="utf-8")
+            json_file.write_text(
+                '{\n  "openapi": "3.0.1",\n  "info": {\n    "title": "API",\n    "version": "3.0.4-SNAPSHOT"\n  },\n  "paths": {"/": {}}\n}\n',
+                encoding="utf-8",
+            )
+            yaml_file.write_text(
+                'openapi: 3.0.1\ninfo:\n  title: API\n  version: 3.0.4-SNAPSHOT\npaths:\n  /:\n    get: {}\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "Version bump"], check=True)
+
+            self.assertTrue(
+                DevelopmentVerifier._repository_diff_is_mechanical(
+                    workspace, "cedar-artifact-server", base_sha, subprocess.run, {}
+                )
+            )
+
+            # Mutating paths or schema even alongside version must be rejected as non-mechanical.
+            json_file.write_text(
+                '{\n  "openapi": "3.0.1",\n  "info": {\n    "title": "API",\n    "version": "3.0.4-SNAPSHOT"\n  },\n  "paths": {"/extra": {}}\n}\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "Path edit"], check=True)
+            self.assertFalse(
+                DevelopmentVerifier._repository_diff_is_mechanical(
+                    workspace, "cedar-artifact-server", base_sha, subprocess.run, {}
+                )
+            )
 
     def test_validation_policy_skips_frontend_tests_when_disabled(self):
         policy = ReleaseBuildValidator.policy({

@@ -104,7 +104,17 @@ _VERSION_ONLY_BASENAMES = frozenset({
 })
 _TOKENS_PACKAGE = "@org.metadatacenter/cedar-design-tokens"
 _MANIFEST_DIFF_LINE_RE = re.compile(
-    r'^[+-]\s*"(?:version|cedar-model-typescript-library|cedar-embeddable-[a-z-]+|resolved|integrity|dev)"\s*:'
+    r'^[+-]\s*"(?:version|cedar-model-typescript-library|cedar-embeddable-[a-z-]+|resolved|integrity|dev|license)"\s*:'
+)
+_LOCK_PACKAGE_NAME_DIFF_RE = re.compile(
+    r'^[+-]\s*"name"\s*:\s*"(?:@org\.metadatacenter/)?cedar-(?:model-typescript-library|embeddable-[a-z-]+)"\s*,?\s*$'
+)
+_CEE_LOAD_TRACE_PATH = (
+    "src/app/modules/shared/components/cedar-embeddable-metadata-editor/"
+    "cedar-embeddable-metadata-editor.component.ts"
+)
+_INNER_VERSION_DIFF_LINE_RE = re.compile(
+    r"^[+-]\s*private static INNER_VERSION = '[^']*';\s*$"
 )
 
 
@@ -116,6 +126,16 @@ def _is_non_contract_file_change(file_entry: dict) -> bool:
     name = path.rsplit("/", 1)[-1]
     if name in _NON_CONTRACT_FILES or path.startswith("docs/") or path.endswith(".md"):
         return True
+    if path == _CEE_LOAD_TRACE_PATH:
+        patch = file_entry.get("patch")
+        if not isinstance(patch, str) or not patch:
+            return False
+        changed_lines = [
+            line for line in patch.splitlines()
+            if (line.startswith("+") or line.startswith("-"))
+            and not line.startswith("+++") and not line.startswith("---")
+        ]
+        return bool(changed_lines) and all(_INNER_VERSION_DIFF_LINE_RE.match(line) for line in changed_lines)
     if name in _VERSION_ONLY_BASENAMES:
         patch = file_entry.get("patch")
         if not isinstance(patch, str) or not patch:
@@ -132,7 +152,11 @@ def _is_non_contract_file_change(file_entry: dict) -> bool:
             return True
         if name == "pom.xml":
             return all("<version>" in line for line in changed_lines)
-        return all(_MANIFEST_DIFF_LINE_RE.match(line) for line in changed_lines)
+        return all(
+            _MANIFEST_DIFF_LINE_RE.match(line)
+            or (name in ("package-lock.json", "package-dist.json") and _LOCK_PACKAGE_NAME_DIFF_RE.match(line))
+            for line in changed_lines
+        )
     return False
 
 

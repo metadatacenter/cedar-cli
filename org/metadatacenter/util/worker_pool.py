@@ -136,7 +136,7 @@ class WorkerPool:
             shutil.rmtree(slot, ignore_errors=True)
 
     @contextmanager
-    def lease(self, want, poll=0.25):
+    def lease(self, want, poll=0.25, *, cancelled=None):
         """Hold between half of `want` and all of it for the body, once every earlier request is served.
 
         Yields the number held. A cancelled build stops waiting.
@@ -147,7 +147,7 @@ class WorkerPool:
         ticket.touch()
         try:
             while not (self.first() == name and (slots := self.take(want, (want + 1) // 2))):
-                if cancellation_requested():
+                if cancellation_requested() or (cancelled is not None and cancelled()):
                     raise InterruptedError('Build cancelled')
                 time.sleep(poll)
         finally:

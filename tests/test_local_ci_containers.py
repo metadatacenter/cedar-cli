@@ -448,3 +448,55 @@ def test_a_sparse_checkout_holds_only_the_directories_it_names(tmp_path):
     assert (workspace / "sample" / "docs" / "a.md").is_file()
     assert (workspace / "sample" / "README.md").is_file()  # cone mode keeps the top-level files
     assert not (workspace / "sample" / "src").exists()
+
+
+def test_container_budget_and_slot_cap_limit_concurrency(tmp_path):
+    import threading
+    import time
+
+    assert containers.container_budget({"CEDAR_LOCAL_CI_MAX_CONTAINERS": "3"}) == 3
+    assert containers.container_budget({}, cpus=16, memory_gib=64) == 4
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    entered = []
+
+    def worker(idx):
+        nonlocal active, peak
+        with containers.container_slot(tmp_path, limit=2):
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                entered.append(idx)
+            time.sleep(0.05)
+            with lock:
+                active -= 1
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert len(entered) == 6
+    assert peak <= 2
+
+
+def test_cleanup_on_interrupt_removes_active_containers_on_sigterm():
+    import os
+    import signal
+
+    removed = []
+
+    def fake_runner(command, **_kwargs):
+        removed.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    containers.reset_cancellation()
+    containers.register_active_container("cedar-local-ci-r1-abc", {}, runner=fake_runner)
+    with pytest.raises(SystemExit) as exited:
+        with containers.cleanup_on_interrupt():
+            os.kill(os.getpid(), signal.SIGTERM)
+    assert exited.value.code == 128 + int(signal.SIGTERM)
+    assert ["docker", "rm", "--force", "--volumes", "cedar-local-ci-r1-abc"] in removed
+    assert "cedar-local-ci-r1-abc" not in containers.active_containers()
+    containers.reset_cancellation()

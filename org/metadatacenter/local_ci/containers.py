@@ -20,15 +20,26 @@ before it starts, so no value, a secret included, appears on a command line.
 """
 from __future__ import annotations
 
+import atexit
+from contextlib import contextmanager
 import hashlib
+import os
 import posixpath
+import signal
 import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Mapping
 
 from org.metadatacenter.local_ci.errors import LocalCIError
 from org.metadatacenter.local_ci.expressions import UnsupportedExpression, interpolate, to_string
+from org.metadatacenter.util.InvocationContext import (
+    cancellation_requested,
+    host_memory_gib,
+    process_cancellation,
+)
+from org.metadatacenter.util.worker_pool import WorkerPool
 
 PLATFORM = "linux/arm64"
 DOCKERFILE = Path(__file__).resolve().parents[3] / "assets" / "local-ci" / "runner.Dockerfile"
@@ -68,6 +79,172 @@ exec "$@"
 """
 
 _BUILD_LOCK = threading.Lock()
+MAX_CONTAINERS_VARIABLE = "CEDAR_LOCAL_CI_MAX_CONTAINERS"
+
+_CANCELLED = threading.Event()
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_CONTAINERS: dict[str, tuple[dict, object]] = {}
+_HANDLER_LOCK = threading.Lock()
+_HANDLER_DEPTH = 0
+_FALLBACK_LOCK = threading.Lock()
+_FALLBACK_SEMAPHORES: dict[int, threading.BoundedSemaphore] = {}
+
+
+def container_budget(environment: Mapping[str, str] | None = None, *,
+                     cpus: int | None = None, memory_gib: int | None = None) -> int:
+    """Host-wide concurrency cap on simultaneous `cedar-local-ci-*` Docker containers."""
+    env = environment if environment is not None else os.environ
+    explicit = str(env.get(MAX_CONTAINERS_VARIABLE, "") or "").strip()
+    if explicit:
+        try:
+            value = int(explicit)
+            if value >= 1:
+                return value
+        except ValueError:
+            pass
+    cores = cpus if cpus is not None else (os.cpu_count() or 2)
+    ram = memory_gib if memory_gib is not None else host_memory_gib()
+    if cores >= 32 and (ram is None or ram >= 120):
+        return 6
+    if cores >= 16 and (ram is None or ram >= 48):
+        return 4
+    return 2
+
+
+def is_cancelled() -> bool:
+    """Whether local CI cancellation has been requested across threads or context."""
+    return _CANCELLED.is_set() or cancellation_requested()
+
+
+def request_cancellation() -> None:
+    """Signal all running and waiting local CI tasks and container slots to stop."""
+    _CANCELLED.set()
+    event = process_cancellation.get()
+    if event is not None:
+        event.set()
+
+
+def reset_cancellation() -> None:
+    _CANCELLED.clear()
+
+
+def register_active_container(name: str, environment: Mapping[str, str], runner=subprocess.run) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_CONTAINERS[name] = (dict(environment), runner)
+
+
+def unregister_active_container(name: str) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_CONTAINERS.pop(name, None)
+
+
+def active_containers() -> tuple[str, ...]:
+    with _ACTIVE_LOCK:
+        return tuple(sorted(_ACTIVE_CONTAINERS))
+
+
+def cleanup_active_containers() -> list[str]:
+    """Best-effort force removal of every live `cedar-local-ci-*` container started by this process."""
+    with _ACTIVE_LOCK:
+        entries = list(_ACTIVE_CONTAINERS.items())
+    cleaned: list[str] = []
+    for name, (env, runner) in entries:
+        try:
+            runner(
+                ["docker", "rm", "--force", "--volumes", name],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            cleaned.append(name)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            unregister_active_container(name)
+    return sorted(cleaned)
+
+
+atexit.register(cleanup_active_containers)
+
+
+@contextmanager
+def cleanup_on_interrupt(*, reporter=None):
+    """Ensure SIGINT/SIGTERM and abnormal exits tear down active child containers cleanly."""
+    global _HANDLER_DEPTH
+    installed_handlers: dict[int, object] = {}
+    is_main = threading.current_thread() is threading.main_thread()
+
+    with _HANDLER_LOCK:
+        if _HANDLER_DEPTH == 0:
+            reset_cancellation()
+        _HANDLER_DEPTH += 1
+        outermost = _HANDLER_DEPTH == 1
+
+    if outermost and is_main:
+        def _handle(signum, _frame):
+            request_cancellation()
+            cleaned = cleanup_active_containers()
+            if cleaned and reporter is not None:
+                try:
+                    sig_name = signal.Signals(signum).name
+                except ValueError:
+                    sig_name = str(signum)
+                reporter(f"Interrupted ({sig_name}); stopped {len(cleaned)} container(s): {', '.join(cleaned)}")
+            if signum == signal.SIGINT:
+                raise KeyboardInterrupt()
+            raise SystemExit(128 + signum)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                installed_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle)
+            except (OSError, ValueError):
+                pass
+    try:
+        yield
+    finally:
+        cleanup_active_containers()
+        with _HANDLER_LOCK:
+            _HANDLER_DEPTH = max(0, _HANDLER_DEPTH - 1)
+        if installed_handlers and is_main:
+            for sig, previous in installed_handlers.items():
+                try:
+                    signal.signal(sig, previous)
+                except (OSError, ValueError):
+                    pass
+
+
+@contextmanager
+def container_slot(cedar_home: Path | None, environment: Mapping[str, str] | None = None,
+                   *, limit: int | None = None):
+    """Acquire one global slot from the host-wide Docker container budget."""
+    budget = max(1, limit) if limit is not None else container_budget(environment)
+    if cedar_home is not None:
+        pool_dir = Path(cedar_home) / ".cedar" / "local-ci-containers"
+        (pool_dir / "queue").mkdir(parents=True, exist_ok=True)
+        pool = WorkerPool(pool_dir, budget)
+        try:
+            with pool.lease(1, cancelled=is_cancelled):
+                if is_cancelled():
+                    raise LocalCIError("local CI was cancelled")
+                yield
+        except InterruptedError as error:
+            raise LocalCIError("local CI was cancelled") from error
+        return
+
+    with _FALLBACK_LOCK:
+        semaphore = _FALLBACK_SEMAPHORES.setdefault(budget, threading.BoundedSemaphore(budget))
+    while not semaphore.acquire(timeout=0.25):
+        if is_cancelled():
+            raise LocalCIError("local CI was cancelled")
+    try:
+        if is_cancelled():
+            raise LocalCIError("local CI was cancelled")
+        yield
+    finally:
+        semaphore.release()
 
 
 def runs_on(definition: dict, matrix: dict) -> str | None:
@@ -217,8 +394,11 @@ class Container:
     def end(self, reason: str) -> None:
         """Stop the container at once, as a step that ran past its time limit requires."""
         self.ended = reason
-        docker(["rm", "--force", "--volumes", self.name], self.client_environment, check=False,
-               runner=self.runner)
+        try:
+            docker(["rm", "--force", "--volumes", self.name], self.client_environment, check=False,
+                   runner=self.runner)
+        finally:
+            unregister_active_container(self.name)
 
     def record(self) -> dict:
         return {"kind": self.kind, "image": self.image, "imageId": self.image_id, "platform": PLATFORM}
@@ -258,7 +438,15 @@ def start(*, name: str, image: str, kind: str, repository: str, commands: Path,
         arguments += ["--mount", f"type=image,source={runner_image},target={JOB_TOOL_CACHE},"
                                  f"image-subpath={RUNNER_TOOL_CACHE.lstrip('/')}"]
     arguments += ["--entrypoint", "tail", image, "-f", "/dev/null"]
-    docker(arguments, environment, runner=runner, timeout=1800)
+    if is_cancelled():
+        raise LocalCIError("local CI was cancelled")
+    register_active_container(name, environment, runner=runner)
+    try:
+        docker(arguments, environment, runner=runner, timeout=1800)
+    except BaseException:
+        container = Container(name, image, kind, where, "", environment, runner=runner)
+        container.end("start was interrupted or failed")
+        raise
     container = Container(name, image, kind, where, "", environment, runner=runner)
     try:
         inspected = docker(["container", "inspect", "--format",

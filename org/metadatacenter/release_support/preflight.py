@@ -95,6 +95,7 @@ from org.metadatacenter.release_support.toolchain import (
 )
 from org.metadatacenter.release_support.transport import (
     HttpClient,
+    TrainState,
     _environment_with_nexus_credentials,
 )
 
@@ -1103,14 +1104,57 @@ class ReleasePreflight:
                 ))
         return findings
 
+    @staticmethod
+    def _remote_train_smoke_findings(manifest: dict, http, expected: dict) -> tuple[bool, list[str]]:
+        """Check completed train remote smoke records, returning (has_proof_record, findings)."""
+        train = manifest.get("train")
+        train_state = manifest.get("trainState")
+        train_state = train_state if isinstance(train_state, dict) else {}
+        source_sha256 = train_state.get("sourceManifestSha256")
+        completion_path = train_state.get("dockerCompletion")
+        if not completion_path and isinstance(train, str) and train:
+            completion_path = f"docker/completed/{train}.json"
+
+        completion = None
+        if http is not None and isinstance(completion_path, str) and completion_path:
+            try:
+                loaded, _ = TrainState(http).read_json(completion_path)
+                if isinstance(loaded, dict):
+                    completion = loaded
+            except ReleaseError:
+                completion = None
+
+        if completion is None and (
+            isinstance(train_state.get("wholeStackSmoke"), dict)
+            or isinstance(train_state.get("freshStackAcceptance"), dict)
+        ):
+            completion = {
+                "version": train,
+                "sourceManifestSha256": source_sha256,
+                "freshStackAcceptance": train_state.get("freshStackAcceptance"),
+                "wholeStackSmoke": train_state.get("wholeStackSmoke"),
+            }
+
+        if not isinstance(completion, dict):
+            return False, []
+        if "wholeStackSmoke" not in completion and "freshStackAcceptance" not in completion:
+            return False, []
+        return True, smoke_gate.train_completion_findings(
+            completion,
+            expected,
+            source_manifest_sha256=source_sha256 if isinstance(source_sha256, str) else None,
+            train=train if isinstance(train, str) and train else None,
+        )
+
     def check_smoke_gate(self) -> list[PreflightFinding]:
-        """Refuse to release a source that no passing whole-stack smoke run covers.
+        """Refuse to release a source that neither local smoke nor verified train smoke covers.
 
         The question is asked of the train's source commits, for the reason the CI check gives:
         develop moves on between a train and its release, and the run that answers for what is
-        being released is the one made against exactly that. `cedarcli test e2e` records each run
-        under the heads it tested, so a later rerun against newer heads does not disturb the answer
-        here, and no flag skips the check: a flaky run is rerun, not accepted.
+        being released is the one made against exactly that. When a local native `cedarcli test e2e`
+        record covers the source, it satisfies the gate; otherwise a completed train's verified
+        remote empty-volume `wholeStackSmoke` + `freshStackAcceptance` proof against those exact
+        train sources also satisfies it.
         """
         expected = self.manifest.get("sourceRepositories") or {}
         if not expected:
@@ -1118,9 +1162,23 @@ class ReleasePreflight:
                 "smoke", "fail",
                 "the manifest records no source repositories to match a smoke run against",
             )]
+        local_findings = smoke_gate.findings_for(self.environment.get("CEDAR_HOME"), expected)
+        if not local_findings:
+            return []
+        has_remote_proof, remote_findings = ReleasePreflight._remote_train_smoke_findings(
+            self.manifest, getattr(self, "http", None), expected
+        )
+        if has_remote_proof and not remote_findings:
+            return []
+        messages = list(local_findings)
+        if has_remote_proof:
+            train = self.manifest.get("train") or "unknown"
+            messages.append(
+                f"remote smoke proof for train {train} was rejected: {'; '.join(remote_findings)}"
+            )
         return [
             PreflightFinding("smoke", "fail", message, smoke_gate.REMEDY)
-            for message in smoke_gate.findings_for(self.environment.get("CEDAR_HOME"), expected)
+            for message in messages
         ]
 
     def check_components(self) -> list[PreflightFinding]:

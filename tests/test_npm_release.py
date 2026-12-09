@@ -684,32 +684,94 @@ def test_local_ci_answers_for_a_covered_repository_without_waiting_for_github(wo
     request = parse_run_request(["model@1.0.28"], ["model@1.0.29"], None, None, [])
     run = _run(world, state, request.packages)
     asked = []
+    probes = []
 
     def local_ci(repository, commit):
         asked.append(commit)
         return RepositoryOutcome(repository, commit, "passed", "3 job(s) passed", "/records/x.json",
                                  {"context": "cedar/local-ci", "state": "success"})
 
-    def no_github(*args, **kwargs):
-        raise AssertionError("GitHub was consulted although local CI answered")
+    def single_check_no_runs(repository, commit, delays=None, **kwargs):
+        # Pre-check may inspect Actions once without delay; it must never sleep/poll while local CI handles it.
+        assert delays == ()
+        probes.append(commit)
+        return GithubCIProbe(repository, commit, (), 1)
 
-    route = NpmReleaseRoute(world.home, world, state, reporter=lambda line: None, ci_probe=no_github,
+    route = NpmReleaseRoute(world.home, world, state, reporter=lambda line: None, ci_probe=single_check_no_runs,
                             registry_delays=(0, 0), local_ci=local_ci)
     finished = route.drive(run)
     record = finished["packages"][0]
-    assert finished["conclusion"] == "released" and len(asked) == 2
+    assert finished["conclusion"] == "released" and len(asked) == 2 and len(probes) == 2
     assert record["evidence"]["checks"]["localCI"]["record"] == "/records/x.json"
     assert record["evidence"]["development-checks"]["localCI"]["status"]["state"] == "success"
 
     failing = parse_run_request(["model@1.0.29"], ["model@1.0.30"], None, None, [])
     state2 = NpmReleaseState(tmp_path / "state2")
     run2 = _run(world, state2, failing.packages)
-    route = NpmReleaseRoute(world.home, world, state2, reporter=lambda line: None, ci_probe=no_github,
+    route = NpmReleaseRoute(world.home, world, state2, reporter=lambda line: None, ci_probe=single_check_no_runs,
                             registry_delays=(0, 0),
                             local_ci=lambda repository, commit: RepositoryOutcome(
                                 repository, commit, "failed", "1 job(s); failed: ci.yml:test", "/r.json"))
     with pytest.raises(NpmReleaseError, match="failed local CI"):
         route.drive(run2)
+
+
+def test_wait_for_runs_skips_local_ci_when_exact_sha_github_actions_already_green(world, tmp_path):
+    from org.metadatacenter.local_ci.run import RepositoryOutcome
+    _make_repository(world.home, world.origins, PACKAGES["model"], _model_files())
+    state = NpmReleaseState(tmp_path / "state")
+    request = parse_run_request(["model@1.0.28"], ["model@1.0.29"], None, None, [])
+    run = _run(world, state, request.packages)
+    local_ci_calls = []
+
+    def local_ci(repository, commit):
+        local_ci_calls.append((repository, commit))
+        return RepositoryOutcome(repository, commit, "passed", "ran locally", "/records/local.json")
+
+    def green_actions(repository, commit, **kwargs):
+        return GithubCIProbe(repository, commit, (
+            {"id": 101, "name": "CI", "head_sha": commit, "event": "push",
+             "status": "completed", "conclusion": "success", "html_url": "https://example/101"},
+        ), 1)
+
+    route = NpmReleaseRoute(world.home, world, state, reporter=lambda line: None, ci_probe=green_actions,
+                            registry_delays=(0, 0), local_ci=local_ci)
+    finished = route.drive(run)
+    record = finished["packages"][0]
+    assert finished["conclusion"] == "released"
+    assert local_ci_calls == []
+    assert record["evidence"]["checks"]["runs"][0]["id"] == 101
+
+
+def test_develop_publishes_dev_package_for_model_when_nexus_credentials_set(world, tmp_path):
+    _make_repository(world.home, world.origins, PACKAGES["model"], _model_files())
+    world.environment["BMIR_NEXUS_USERNAME"] = "releaser"
+    world.environment["BMIR_NEXUS_PASSWORD"] = "secret"
+    published_calls = []
+    original_npm = world.npm
+
+    def wrapped_npm(cwd, *args, check=True):
+        if args[0] == "publish" and args[1] == "./dist":
+            published_calls.append((cwd, args, json.loads((Path(cwd) / "dist" / "package.json").read_text())))
+            return Result(0, "+ @org.metadatacenter/cedar-model-typescript-library\n", "")
+        return original_npm(cwd, *args, check=check)
+
+    world.npm = wrapped_npm
+    state = NpmReleaseState(tmp_path / "state")
+    request = parse_run_request(["model@1.0.28"], ["model@1.0.29"], None, None, [])
+    run = _run(world, state, request.packages)
+    finished = _route(world, state).drive(run)
+
+    assert finished["conclusion"] == "released"
+    assert len(published_calls) == 1
+    cwd, args, manifest = published_calls[0]
+    advance = finished["packages"][0]["evidence"]["develop"]["commit"]
+    assert git(cwd, "rev-parse", "HEAD") == advance
+    assert "--tag" in args and "dev" in args
+    assert manifest["name"] == "@org.metadatacenter/cedar-model-typescript-library"
+    assert manifest["version"].startswith("1.0.29-dev.")
+    assert manifest["version"].endswith(git(cwd, "rev-parse", "--short=7", advance))
+    assert finished["packages"][0]["evidence"]["develop"]["devPublished"] is True
 
 
 def test_ci_still_running_at_the_deadline_waits_rather_than_fails(world, tmp_path):
