@@ -5,6 +5,7 @@ from pathlib import Path
 
 import typer
 
+from org.metadatacenter.local_ci.containers import cleanup_on_interrupt
 from org.metadatacenter.npm_policy import STRICT_INSTALL_ENVIRONMENT
 from org.metadatacenter.npm_release_support.definitions import DEV_MODEL_VERSION, PACKAGES
 from org.metadatacenter.npm_release_support.errors import NpmReleaseError, NpmReleaseWait
@@ -124,7 +125,8 @@ def _render_next_steps(run: dict) -> None:
 
 def _drive(route: NpmReleaseRoute, state: NpmReleaseState, run: dict) -> None:
     try:
-        finished = route.drive(run)
+        with cleanup_on_interrupt(reporter=_say):
+            finished = route.drive(run)
     except NpmReleaseWait as wait:
         _say(f"Waiting: {wait}")
         _say("The run is recorded; continue it with cedarcli release npm resume.")

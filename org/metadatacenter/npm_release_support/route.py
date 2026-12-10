@@ -8,20 +8,27 @@ its outcome stops the run rather than assume it.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import datetime as dt
+import inspect
 import json
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import threading
 
 from org.metadatacenter.github_ci import (
     GREEN_CONCLUSIONS,
     LOCAL_CI_STATUS_CONTEXT,
+    TRAIN_WORKFLOW_PATH,
     GithubCIProbeError,
+    finished_runs,
     probe_exact_commit,
     run_url,
+    unanswered_workflows,
 )
+from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
 from org.metadatacenter.npm_package import NpmPackageError, inspect_tarball, pack_and_inspect
 from org.metadatacenter.npm_release_support.definitions import (
     MODEL_DEV_NAME,
@@ -70,7 +77,7 @@ REPREPARED_STAGES = ("gate", "commit", "push", "pull-request", "checks")
 RUN_STAGES = ("baselines",)
 CI_POLL_SECONDS = 30
 CI_TIMEOUT_SECONDS = 3 * 3600
-REGISTRY_DELAYS = (2, 3, 5, 5, 10, 10, 15, 15, 30, 30, 45, 60)
+REGISTRY_DELAYS = (2, 3, 5, 5, 10, 10, 15, 15, 30, 30, 45, 60, 60, 60, 60)
 _EMBEDDED_PACKAGE_MARKERS = (
     '"devDependencies"',
     '"publishConfig"',
@@ -344,16 +351,113 @@ class NpmReleaseRoute:
                                  source_environment=env)
         return outcome
 
+    def _probe_once(self, repository: str, commit: str):
+        """Probe exact-SHA workflows once with zero indexing retries when supported by `ci_probe`."""
+        kwargs = {"environment": self.tools.environment, "sleeper": self.tools.sleep}
+        try:
+            if "delays" in inspect.signature(self.ci_probe).parameters:
+                kwargs["delays"] = ()
+        except (TypeError, ValueError):
+            pass
+        return self.ci_probe(repository, commit, **kwargs)
+
+    def _inspect_pr_rollup(self, definition: NpmPackage, commit: str, pull_request: int | None) -> tuple[list[dict], bool]:
+        if pull_request is None:
+            return [], False
+        view = self.tools.gh_json(
+            "pr", "view", str(pull_request), "--repo", definition.github,
+            "--json", "headRefOid,statusCheckRollup,state",
+        )
+        if view.get("headRefOid") != commit:
+            raise NpmReleaseError(
+                f"pull request #{pull_request} now heads {str(view.get('headRefOid'))[:8]}, "
+                f"not the prepared commit {commit[:8]}"
+            )
+        rollup = view.get("statusCheckRollup") or []
+        rollup_pending = False
+        for check in rollup:
+            if check.get("__typename") == "StatusContext":
+                state = check.get("state")
+                if state in ("FAILURE", "ERROR"):
+                    raise NpmReleaseError(
+                        f"pull request #{pull_request} check {check.get('context')} is {state}"
+                    )
+                rollup_pending |= state != "SUCCESS"
+                continue
+            if check.get("status") != "COMPLETED":
+                rollup_pending = True
+            elif check.get("conclusion") not in PR_CHECK_GREEN:
+                raise NpmReleaseError(
+                    f"pull request #{pull_request} check {check.get('name')} concluded "
+                    f"{check.get('conclusion')}: {check.get('detailsUrl')}"
+                )
+        rollup_pending |= not rollup
+        return rollup, rollup_pending
+
+    @staticmethod
+    def _actions_result(commit: str, runs: list[dict], rollup: list[dict]) -> dict:
+        return {
+            "commit": commit,
+            "runs": sorted(
+                (
+                    {
+                        "id": run.get("id"),
+                        "name": run.get("name"),
+                        "event": run.get("event"),
+                        "conclusion": run.get("conclusion"),
+                        "url": run_url(run),
+                    }
+                    for run in runs
+                ),
+                key=lambda row: (row["event"], row["name"] or ""),
+            ),
+            "pullRequestChecks": len(rollup),
+        }
+
+    def _existing_actions_outcome(self, definition: NpmPackage, commit: str, *,
+                                  pull_request: int | None, label: str) -> dict | None:
+        """Return finished exact-SHA GitHub Actions evidence if already green, else None."""
+        try:
+            probe = self._probe_once(definition.repository, commit)
+        except GithubCIProbeError:
+            return None
+        runs = [
+            run for run in probe.runs
+            if isinstance(run, dict)
+            and run.get("head_sha") == commit
+            and run.get("path") != TRAIN_WORKFLOW_PATH
+        ]
+        if not runs or unanswered_workflows(runs):
+            return None
+        active = finished_runs(runs)
+        push_runs = [run for run in active if run.get("event") == "push"]
+        if not push_runs:
+            return None
+        if any(
+            run.get("status") != "completed" or run.get("conclusion") not in GREEN_CONCLUSIONS
+            for run in active
+        ):
+            return None
+        rollup, rollup_pending = self._inspect_pr_rollup(definition, commit, pull_request)
+        if rollup_pending:
+            return None
+        self.report(f"  {label} CI already passed on GitHub for {commit[:8]}; skipping redundant local CI")
+        return self._actions_result(commit, active, rollup)
+
     def _wait_for_runs(self, definition: NpmPackage, commit: str, *, pull_request: int | None,
                        label: str) -> dict:
-        """Answer for `commit` with local CI where it covers the repository, else wait for GitHub.
+        """Answer for `commit` with already-green GitHub CI or local CI, else wait for GitHub.
 
         Local CI runs the repository's own workflows here, in minutes, and posts its verdict as a
-        commit status. Where it does not cover the repository, every workflow run on `commit` must
-        finish green, and the pull request's checks too. A run that has not been indexed yet is
-        indistinguishable from one that will never exist, so a push run is required to appear
-        before anything counts as finished.
+        commit status. Where GitHub Actions already passed on `commit`, reuse those runs rather
+        than launching redundant local CI containers. Where local CI does not cover the repository,
+        every workflow run on `commit` must finish green, and the pull request's checks too.
         """
+        already_green = self._existing_actions_outcome(
+            definition, commit, pull_request=pull_request, label=label
+        )
+        if already_green is not None:
+            return already_green
         self.report(f"  running {label} CI locally on {commit[:8]}")
         outcome = self.local_ci(definition.repository, commit)
         if outcome is not None:
@@ -395,40 +499,9 @@ class NpmReleaseRoute:
                 detail = "; ".join(f"{run.get('name')} {run.get('conclusion')} {run_url(run)}" for run in failed)
                 raise NpmReleaseError(f"{definition.repository} {label} {commit[:8]} failed CI: {detail}")
             pending = [run for run in runs if run.get("status") != "completed"] + unstarted
-            rollup: list[dict] = []
-            rollup_pending = False
-            if pull_request is not None:
-                view = self.tools.gh_json(
-                    "pr", "view", str(pull_request), "--repo", definition.github,
-                    "--json", "headRefOid,statusCheckRollup,state")
-                if view.get("headRefOid") != commit:
-                    raise NpmReleaseError(
-                        f"pull request #{pull_request} now heads {str(view.get('headRefOid'))[:8]}, "
-                        f"not the prepared commit {commit[:8]}")
-                rollup = view.get("statusCheckRollup") or []
-                for check in rollup:
-                    if check.get("__typename") == "StatusContext":
-                        state = check.get("state")
-                        if state in ("FAILURE", "ERROR"):
-                            raise NpmReleaseError(
-                                f"pull request #{pull_request} check {check.get('context')} is {state}")
-                        rollup_pending |= state != "SUCCESS"
-                        continue
-                    if check.get("status") != "COMPLETED":
-                        rollup_pending = True
-                    elif check.get("conclusion") not in PR_CHECK_GREEN:
-                        raise NpmReleaseError(
-                            f"pull request #{pull_request} check {check.get('name')} concluded "
-                            f"{check.get('conclusion')}: {check.get('detailsUrl')}")
-                rollup_pending |= not rollup
+            rollup, rollup_pending = self._inspect_pr_rollup(definition, commit, pull_request)
             if push_runs and not pending and not rollup_pending:
-                return {
-                    "commit": commit,
-                    "runs": sorted(({"id": run.get("id"), "name": run.get("name"), "event": run.get("event"),
-                                     "conclusion": run.get("conclusion"), "url": run_url(run)}
-                                    for run in runs), key=lambda row: (row["event"], row["name"] or "")),
-                    "pullRequestChecks": len(rollup),
-                }
+                return self._actions_result(commit, runs, rollup)
             remaining = deadline - self.tools.clock()
             if remaining <= 0:
                 raise NpmReleaseWait(
@@ -911,7 +984,7 @@ class NpmReleaseRoute:
         for candidate in (remote, head):
             if (self.tools.git(repository, "log", "-1", "--format=%s", candidate) == message
                     and self.tools.git_result(repository, "merge-base", "--is-ancestor", merge, candidate).returncode == 0):
-                return self._push_advance(definition, record, candidate)
+                return self._push_advance(definition, record, candidate, run)
         dirty = self._dirty(repository)
         stray = sorted(set(dirty) - self._allowed_paths(definition))
         if stray:
@@ -964,9 +1037,77 @@ class NpmReleaseRoute:
         self.tools.git(repository, "add", "--", *changed)
         self.tools.git(repository, "commit", "-m", message)
         advance = self.tools.git(repository, "rev-parse", "HEAD")
-        return {**evidence, **self._push_advance(definition, record, advance), "paths": changed}
+        return {**evidence, **self._push_advance(definition, record, advance, run), "paths": changed}
 
-    def _push_advance(self, definition: NpmPackage, record: dict, advance: str) -> dict:
+    def _publish_dev_package(self, definition: NpmPackage, advance: str, run: dict) -> dict | None:
+        """Publish the Nexus `-dev` tarball matching `test.yml` directly after pushing `advance`."""
+        if not definition.publishes_dev_package:
+            return None
+        credentials = environment_with_nexus_credentials(dict(self.tools.environment))
+        username = credentials.get("BMIR_NEXUS_USERNAME", "")
+        password = credentials.get("BMIR_NEXUS_PASSWORD", "")
+        if not username or not password:
+            return None
+        repository = self.repository(definition)
+        if self.tools.git(repository, "rev-parse", "HEAD") != advance:
+            self.tools.git(repository, "merge", "--ff-only", advance)
+        manifest = json.loads(self.tools.git(repository, "show", f"{advance}:package.json"))
+        base = str(manifest.get("version") or "").split("-", 1)[0]
+        seconds = int(self.tools.git(repository, "show", "-s", "--format=%ct", advance))
+        date = dt.datetime.fromtimestamp(seconds, dt.timezone.utc).strftime("%Y%m%d")
+        sha = self.tools.git(repository, "rev-parse", "--short=7", advance)
+        dev_version = f"{base}-dev.{date}.{sha}"
+        existing = self.tools.npm_view(f"{definition.dev_name}@{dev_version}", NEXUS_REGISTRY)
+        if existing is not None:
+            return {
+                "devPackage": f"{definition.dev_name}@{dev_version}",
+                "devVersion": dev_version,
+                "devPublished": False,
+                "devReused": True,
+            }
+        stage_manifest_path = repository / definition.stage_directory / "package.json"
+        if not stage_manifest_path.is_file():
+            log = self._logs(run, definition, "develop")
+            for command in definition.development_check:
+                self.tools.logged(list(command), repository, log)
+        stage_manifest = json.loads(stage_manifest_path.read_text(encoding="utf-8"))
+        if stage_manifest.get("name") != definition.dev_name:
+            raise NpmReleaseError(
+                f"{definition.stage_directory}/package.json names {stage_manifest.get('name')!r}, "
+                f"expected {definition.dev_name!r}"
+            )
+        stage_manifest["version"] = dev_version
+        stage_manifest_path.write_text(json.dumps(stage_manifest, indent=2) + "\n", encoding="utf-8")
+
+        encoded = base64.b64encode(password.encode("utf-8")).decode("ascii")
+        fd, userconfig = tempfile.mkstemp(prefix="cedar-npmrc-", text=True)
+        try:
+            Path(userconfig).chmod(0o600)
+            with open(fd, "w", encoding="utf-8") as handle:
+                handle.write(
+                    f"@org.metadatacenter:registry={NEXUS_REGISTRY}\n"
+                    f"//nexus.bmir.stanford.edu/repository/npm-cedar/:username={username}\n"
+                    f"//nexus.bmir.stanford.edu/repository/npm-cedar/:_password={encoded}\n"
+                    "//nexus.bmir.stanford.edu/repository/npm-cedar/:always-auth=true\n"
+                )
+            self.tools.npm(
+                repository,
+                "publish", f"./{definition.stage_directory}",
+                "--tag", "dev",
+                f"--userconfig={userconfig}",
+                f"--registry={NEXUS_REGISTRY}",
+            )
+        finally:
+            Path(userconfig).unlink(missing_ok=True)
+        self.report(f"  published {definition.dev_name}@{dev_version} to Nexus from {advance[:8]}")
+        return {
+            "devPackage": f"{definition.dev_name}@{dev_version}",
+            "devVersion": dev_version,
+            "devPublished": True,
+        }
+
+    def _push_advance(self, definition: NpmPackage, record: dict, advance: str,
+                      run: dict | None = None) -> dict:
         repository = self.repository(definition)
         remote = self._remote_ref(repository, "refs/heads/develop")
         if remote != advance:
@@ -978,7 +1119,12 @@ class NpmReleaseRoute:
             if self._remote_ref(repository, "refs/heads/develop") != advance:
                 raise NpmReleaseError("origin develop does not hold the advance commit after the push")
         manifest = json.loads(self.tools.git(repository, "show", f"{advance}:package.json"))
-        return {"commit": advance, "version": manifest.get("version")}
+        result: dict = {"commit": advance, "version": manifest.get("version")}
+        if run is not None:
+            dev_info = self._publish_dev_package(definition, advance, run)
+            if dev_info:
+                result.update(dev_info)
+        return result
 
     def _is_mechanical_develop_advance(self, definition: NpmPackage, record: dict) -> bool:
         """Whether the `develop` advance commit changes only allowed version/pin/trace files on top of `merge`."""

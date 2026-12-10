@@ -370,6 +370,14 @@ def _smoke_gate_preflight(source=None):
                              + ', '.join(absent) + ' are not checked out here, so no smoke run on '
                              'this machine tested them')
     findings = smoke_gate.findings_for(cedar_home, expected)
+    if findings and isinstance(source, dict) and isinstance(source.get("version"), str):
+        train_version = source["version"]
+        try:
+            completion = BuildTrain._read(f"docker/completed/{BuildTrain.validate(train_version)}.json")
+            if not smoke_gate.train_completion_findings(completion, expected, train=train_version):
+                return
+        except ValueError:
+            pass
     if findings:
         raise ValueError(
             'no passing whole-stack smoke run covers this source: ' + '; '.join(findings))

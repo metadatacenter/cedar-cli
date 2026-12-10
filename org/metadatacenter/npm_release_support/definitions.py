@@ -38,6 +38,7 @@ class NpmPackage:
     load_trace: str | None = None
     published_manifest: str | None = None
     framework_demos: bool = False
+    publishes_dev_package: bool = False
 
     @property
     def consumes_model(self) -> bool:
@@ -79,6 +80,7 @@ PACKAGES: dict[str, NpmPackage] = {
             main_build=(("npm", "run", "test:package"),),
             development_check=(("npm", "run", "test:package"),),
             published_manifest="package-dist.json",
+            publishes_dev_package=True,
         ),
         NpmPackage(
             id="cee",
@@ -108,6 +110,7 @@ PACKAGES: dict[str, NpmPackage] = {
             changelog="CHANGELOG.md",
             load_trace=_CEE_LOAD_TRACE,
             framework_demos=True,
+            publishes_dev_package=True,
         ),
         NpmPackage(
             id="ced",

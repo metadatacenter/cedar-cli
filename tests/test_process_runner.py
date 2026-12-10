@@ -85,6 +85,20 @@ class ProcessRunnerTest(unittest.TestCase):
         self.assertTrue(process.stdout.closed)
         self.assertEqual(2, process.wait.call_count)
 
+    def test_terminal_that_is_not_the_controlling_terminal_runs_without_handoff(self):
+        # Under `su -c` standard input is still a pty, but the process has no controlling
+        # terminal, so tcgetpgrp fails with ENOTTY. The command must run as if no terminal existed.
+        tcgetpgrp = Mock(side_effect=OSError(errno.ENOTTY, os.strerror(errno.ENOTTY)))
+        tcsetpgrp = Mock()
+        with patch('org.metadatacenter.util.ProcessRunner.os.isatty', return_value=True), \
+             patch('org.metadatacenter.util.ProcessRunner.os.tcgetpgrp', tcgetpgrp), \
+             patch('org.metadatacenter.util.ProcessRunner.os.tcsetpgrp', tcsetpgrp):
+            result = run_process([sys.executable, '-c', 'print("ran")'])
+        self.assertEqual(['ran'], result)
+        self.assertEqual(0, result.returncode)
+        tcgetpgrp.assert_called_once_with(0)
+        tcsetpgrp.assert_not_called()
+
     def test_ambiguous_inputs_are_rejected(self):
         with self.assertRaises(ValueError):
             run_process('echo ambiguous')
@@ -211,6 +225,28 @@ class ProcessTerminalTest(unittest.TestCase):
             except ProcessLookupError:
                 pass
             os.waitpid(pid, 0)
+
+    def test_pty_on_stdin_in_a_session_without_controlling_terminal(self):
+        # The shape of `sudo su - cedar -c '<script>'` from `ssh -t`: a new session that never
+        # acquires the pty it inherits as standard input.
+        driver = (
+            "import os,sys; from org.metadatacenter.util.ProcessRunner import run_process; "
+            "result = run_process([sys.executable,'-c','print(\"ran\")'], on_line=print); "
+            "print('STATUS='+str(result.returncode), flush=True)"
+        )
+        if self.force_python310:
+            driver = 'import sys; sys.version_info=(3,10); ' + driver
+        master, slave = pty.openpty()
+        try:
+            completed = subprocess.run(
+                [sys.executable, '-c', driver], stdin=slave, capture_output=True, text=True,
+                start_new_session=True, timeout=30)
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual(['ran', 'STATUS=0'], completed.stdout.splitlines())
+
 
 class Python310ProcessRunnerTest(ProcessRunnerTest):
     """Run every process lifecycle assertion through the 3.10 path on newer CI too."""

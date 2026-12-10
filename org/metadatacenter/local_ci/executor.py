@@ -9,6 +9,7 @@ Linux runs its steps in a container, as the containers module describes.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import datetime as dt
 import glob
 import hashlib
@@ -259,15 +260,24 @@ class JobRunner:
                 return result
             container = None
             try:
-                if kind:
-                    container = self._start_container(coverage, context, kind, meta, slug, log)
-                    result.container = container.record()
-                self._run_steps(coverage, context, job_env, job_root, where, log, result, container)
-            finally:
-                if config.cleanup:
-                    self._cleanup(config.cleanup, context, here, log)
-                if container is not None:
-                    container.end("the job finished")
+                with ExitStack() as slot_stack:
+                    if kind:
+                        slot_stack.enter_context(
+                            containers.container_slot(self.cedar_home, self.environment)
+                        )
+                        container = self._start_container(coverage, context, kind, meta, slug, log)
+                        result.container = container.record()
+                    try:
+                        self._run_steps(coverage, context, job_env, job_root, where, log, result, container)
+                    finally:
+                        if config.cleanup:
+                            self._cleanup(config.cleanup, context, here, log)
+                        if container is not None:
+                            container.end("the job finished")
+            except BaseException:
+                if container is not None and not container.ended:
+                    container.end("the job stopped")
+                raise
             outputs = definition.get("outputs") or {}
             result.outputs = {name: to_string(interpolate(value, context))
                               for name, value in outputs.items()}
@@ -519,6 +529,8 @@ class JobRunner:
         limit = step.get("timeout-minutes")
         remaining = deadline - self.clock()
         timeout = min(remaining, 60 * float(interpolate(limit, context))) if limit else remaining
+        if containers.is_cancelled():
+            raise LocalCIError("local CI was cancelled")
         log.write(f"$ ({directory or '.'}) {script.strip()}\n")
         report_started = time.time()
         process = self.command_runner(command, cwd=cwd if container is None else str(job_root),
@@ -536,10 +548,18 @@ class JobRunner:
         timer = threading.Timer(max(timeout, 1), expire)
         timer.start()
         code = None
+        cancelled = False
         try:
             for line in process.stdout:
                 log.write(line)
+                if containers.is_cancelled():
+                    cancelled = True
+                    expire()
+                    break
             code = process.wait()
+        except BaseException:
+            expire()
+            raise
         finally:
             timer.cancel()
             try:
@@ -555,6 +575,8 @@ class JobRunner:
                 log.write(f"Structured test report collection failed: {error}\n")
             if variables is not None:
                 variables.unlink(missing_ok=True)
+        if cancelled or containers.is_cancelled():
+            raise LocalCIError("local CI was cancelled")
         if remaining <= 0 or (code < 0 and self.clock() >= deadline):
             raise LocalCIError("the step ran past its timeout")
         state["env"].update(_parse_command_file(env_file))

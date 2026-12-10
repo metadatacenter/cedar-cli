@@ -412,6 +412,68 @@ def train_findings(report: Mapping, subject: TrainSubject) -> list[str]:
     return findings
 
 
+def train_completion_findings(
+    completion: Mapping,
+    expected: Mapping[str, str],
+    *,
+    source_manifest_sha256: str | None = None,
+    train: str | None = None,
+) -> list[str]:
+    """Every reason a Docker train completion record does not satisfy the release smoke gate."""
+    findings: list[str] = []
+    if not isinstance(completion, Mapping):
+        return ["Docker train completion record is missing or invalid"]
+    if train is not None and completion.get("version") != train:
+        findings.append(
+            f"Docker completion describes train {completion.get('version')!r}, expected {train!r}"
+        )
+    if source_manifest_sha256 is not None and completion.get("sourceManifestSha256") != source_manifest_sha256:
+        findings.append("Docker completion does not match the release train source manifest")
+
+    acceptance = completion.get("freshStackAcceptance")
+    if not isinstance(acceptance, Mapping):
+        findings.append("Docker completion records no freshStackAcceptance proof")
+    else:
+        if acceptance.get("status") != "passed":
+            findings.append(
+                f"Docker freshStackAcceptance status is {acceptance.get('status')!r}, not 'passed'"
+            )
+        if acceptance.get("emptyVolumes") is not True:
+            findings.append("Docker freshStackAcceptance did not run from empty volumes")
+        if acceptance.get("compatibilityMounts") is not False:
+            findings.append("Docker freshStackAcceptance used compatibility mounts")
+
+    smoke = completion.get("wholeStackSmoke")
+    if not isinstance(smoke, Mapping):
+        findings.append("Docker completion records no wholeStackSmoke proof")
+    else:
+        if smoke.get("status") != "passed":
+            findings.append(
+                f"Docker wholeStackSmoke status is {smoke.get('status')!r}, not 'passed'"
+            )
+        if smoke.get("blocking") is not True:
+            findings.append("Docker wholeStackSmoke is non-blocking and cannot satisfy the smoke gate")
+        recorded_findings = smoke.get("findings")
+        if not isinstance(recorded_findings, list) or recorded_findings:
+            findings.append("Docker wholeStackSmoke recorded unresolved findings")
+        expected_digest = sources_digest(expected)
+        if smoke.get("sourcesDigest") != expected_digest:
+            findings.append(
+                f"Docker wholeStackSmoke tested source digest {smoke.get('sourcesDigest')!r}, "
+                f"expected {expected_digest!r}"
+            )
+        tiers = smoke.get("tiers")
+        if not isinstance(tiers, Mapping):
+            findings.append("Docker wholeStackSmoke recorded no tier verdicts")
+        else:
+            for tier in TIERS:
+                if tiers.get(tier) != "PASS":
+                    findings.append(
+                        f"Docker wholeStackSmoke {tier} tier is {tiers.get(tier, 'missing')!r}, not 'PASS'"
+                    )
+    return findings
+
+
 KEYCLOAK_LISTENER = "cedar-keycloak-event-listener"
 # The port the controller's infrastructure table gives Keycloak.
 KEYCLOAK_PORT = 8080

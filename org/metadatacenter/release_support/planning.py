@@ -658,6 +658,16 @@ class ReleasePlanner:
                 "dockerPlan": f"docker/trains/{train}.json",
                 "dockerPlanSha256": _sha256(docker_plan_content),
                 "dockerCompletion": f"docker/completed/{train}.json",
+                **(
+                    {"freshStackAcceptance": copy.deepcopy(docker_completion["freshStackAcceptance"])}
+                    if isinstance(docker_completion.get("freshStackAcceptance"), dict)
+                    else {}
+                ),
+                **(
+                    {"wholeStackSmoke": copy.deepcopy(docker_completion["wholeStackSmoke"])}
+                    if isinstance(docker_completion.get("wholeStackSmoke"), dict)
+                    else {}
+                ),
                 "frontendConfig": frontend_config_url,
                 "frontendConfigSha256": frontend_config_sha256,
                 "buildConfig": build_config_url,

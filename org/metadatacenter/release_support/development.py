@@ -4,8 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 from org.metadatacenter.release_timings import timed_wait
 from pathlib import Path
+import fnmatch
+import json
+import re
 import subprocess
 import time
+import yaml
 from org.metadatacenter.github_ci import (
     probe_exact_commit, develop_runs, finished_runs, latest_runs_by_name, run_url, GithubCIProbeError,
     LOCAL_CI_STATUS_CONTEXT,
@@ -13,7 +17,10 @@ from org.metadatacenter.github_ci import (
 from org.metadatacenter.release_support.errors import ReleaseError, RetryableReleaseError
 from org.metadatacenter.release_support.acceptance import ReleaseAcceptance
 from org.metadatacenter.release_support.output import console
-from org.metadatacenter.release_support.policy import _development_only_repositories
+from org.metadatacenter.release_support.policy import (
+    GENERATED_VERSION_FILE_GLOBS,
+    _development_only_repositories,
+)
 from org.metadatacenter.util.InvocationContext import invocation_environment
 
 AGGREGATORS = {'cedar-libraries': 'ci.yml', 'cedar-project': 'ci.yml'}
@@ -29,6 +36,10 @@ _MECHANICAL_FILENAMES = frozenset({
     'version.json',
 })
 
+_OPENAPI_VERSION_VALUE_RE = re.compile(r'^[0-9]+(?:\.[0-9]+)+(?:-SNAPSHOT)?$')
+_OPENAPI_JSON_VERSION_LINE_RE = re.compile(r'^[+-]\s*"version"\s*:\s*"[^"]+"\s*,?\s*$')
+_OPENAPI_YAML_VERSION_LINE_RE = re.compile(r'^[+-]\s*version:\s*[\'"]?[^\'"]+[\'"]?\s*$')
+
 
 class DevelopmentVerifier:
     @staticmethod
@@ -42,6 +53,76 @@ class DevelopmentVerifier:
             return True
         return False
 
+    @staticmethod
+    def _is_openapi_version_path(path: str) -> bool:
+        return any(fnmatch.fnmatch(path, glob) for glob in GENERATED_VERSION_FILE_GLOBS)
+
+    @classmethod
+    def _is_mechanical_openapi_diff(
+        cls, root: Path, base_sha: str, path: str, runner, environment,
+    ) -> bool:
+        """True only when an OpenAPI asset was modified in place with exclusively an info.version change."""
+        try:
+            diff = runner(
+                ['git', '-C', str(root), 'diff', '--unified=0', '--no-color', f'{base_sha}..HEAD', '--', path],
+                text=True, capture_output=True, check=False, env=environment,
+            )
+        except OSError:
+            return False
+        if getattr(diff, 'returncode', 1) != 0:
+            return False
+        lines = (getattr(diff, 'stdout', '') or '').splitlines()
+        changed = [
+            line for line in lines
+            if (line.startswith('+') or line.startswith('-'))
+            and not line.startswith('+++') and not line.startswith('---')
+        ]
+        removed = [line for line in changed if line.startswith('-')]
+        added = [line for line in changed if line.startswith('+')]
+        if len(removed) != 1 or len(added) != 1:
+            return False
+        line_re = _OPENAPI_JSON_VERSION_LINE_RE if path.endswith('.json') else _OPENAPI_YAML_VERSION_LINE_RE
+        if not line_re.match(removed[0]) or not line_re.match(added[0]):
+            return False
+        try:
+            old_show = runner(
+                ['git', '-C', str(root), 'show', f'{base_sha}:{path}'],
+                text=True, capture_output=True, check=False, env=environment,
+            )
+            new_show = runner(
+                ['git', '-C', str(root), 'show', f'HEAD:{path}'],
+                text=True, capture_output=True, check=False, env=environment,
+            )
+        except OSError:
+            return False
+        if getattr(old_show, 'returncode', 1) != 0 or getattr(new_show, 'returncode', 1) != 0:
+            return False
+        try:
+            loader = json.loads if path.endswith('.json') else yaml.safe_load
+            old_doc = loader(getattr(old_show, 'stdout', '') or '')
+            new_doc = loader(getattr(new_show, 'stdout', '') or '')
+        except (ValueError, yaml.YAMLError):
+            return False
+        if not isinstance(old_doc, dict) or not isinstance(new_doc, dict):
+            return False
+        old_info = old_doc.get('info')
+        new_info = new_doc.get('info')
+        if not isinstance(old_info, dict) or not isinstance(new_info, dict):
+            return False
+        old_ver = old_info.get('version')
+        new_ver = new_info.get('version')
+        if (
+            not isinstance(old_ver, str)
+            or not isinstance(new_ver, str)
+            or old_ver == new_ver
+            or not _OPENAPI_VERSION_VALUE_RE.fullmatch(old_ver)
+            or not _OPENAPI_VERSION_VALUE_RE.fullmatch(new_ver)
+        ):
+            return False
+        expected_doc = dict(old_doc)
+        expected_doc['info'] = {**old_info, 'version': new_ver}
+        return expected_doc == new_doc
+
     @classmethod
     def _repository_diff_is_mechanical(cls, workspace: Path, repo: str, base_sha: str, runner, environment) -> bool:
         root = workspace / repo
@@ -49,15 +130,35 @@ class DevelopmentVerifier:
             return False
         try:
             diff = runner(
-                ['git', '-C', str(root), 'diff', '--name-only', f'{base_sha}..HEAD'],
+                ['git', '-C', str(root), 'diff', '--name-status', f'{base_sha}..HEAD'],
                 text=True, capture_output=True, check=False, env=environment,
             )
         except OSError:
             return False
         if getattr(diff, 'returncode', 1) != 0:
             return False
-        changed = [line.strip() for line in (getattr(diff, 'stdout', '') or '').splitlines() if line.strip()]
-        return all(cls._is_mechanical_version_path(path) for path in changed)
+        entries: list[tuple[str, str]] = []
+        for raw in (getattr(diff, 'stdout', '') or '').splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            parts = line.split('\t', 1)
+            if len(parts) == 2:
+                entries.append((parts[0], parts[1]))
+            else:
+                # Compatibility with stubbed runners returning plain filenames.
+                entries.append(('M', parts[0]))
+        for status, path in entries:
+            if cls._is_mechanical_version_path(path):
+                continue
+            if (
+                status == 'M'
+                and cls._is_openapi_version_path(path)
+                and cls._is_mechanical_openapi_diff(root, base_sha, path, runner, environment)
+            ):
+                continue
+            return False
+        return True
     def __init__(self, state, *, acceptance=None, runner=None, probe=None, sleeper=time.sleep,
                  polls=90, delay=20, timeout=1800, clock=time.monotonic, environment=None):
         self.state = state
