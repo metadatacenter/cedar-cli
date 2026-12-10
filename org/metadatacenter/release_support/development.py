@@ -12,6 +12,7 @@ import time
 import yaml
 from org.metadatacenter.github_ci import (
     probe_exact_commit, develop_runs, finished_runs, latest_runs_by_name, run_url, GithubCIProbeError,
+    unanswered_workflows,
     LOCAL_CI_STATUS_CONTEXT,
 )
 from org.metadatacenter.release_support.errors import ReleaseError, RetryableReleaseError
@@ -164,7 +165,8 @@ class DevelopmentVerifier:
             return False
         return True
     def __init__(self, state, *, acceptance=None, runner=None, probe=None, sleeper=time.sleep,
-                 polls=90, delay=20, timeout=1800, clock=time.monotonic, environment=None):
+                 polls=90, delay=20, timeout=1800, clock=time.monotonic, environment=None,
+                 local_ci=None):
         self.state = state
         self.environment = dict(invocation_environment() if environment is None else environment)
         self.acceptance = acceptance or ReleaseAcceptance(state, environment=self.environment)
@@ -172,6 +174,7 @@ class DevelopmentVerifier:
         self.probe = probe or probe_exact_commit
         self.sleeper, self.polls, self.delay = sleeper, polls, delay
         self.timeout, self.clock = timeout, clock
+        self.local_ci = local_ci or self._run_local_ci
 
     @staticmethod
     def _command(*args, **kwargs):
@@ -179,6 +182,31 @@ class DevelopmentVerifier:
             return subprocess.run(*args, **kwargs, timeout=60)
         except subprocess.TimeoutExpired as error:
             raise OSError('GitHub verification request exceeded 60 seconds') from error
+
+    def _run_local_ci(self, repo, revision):
+        from org.metadatacenter.local_ci.gates import cedar_home_from, run_here
+        return run_here(cedar_home_from(self.environment), repo, revision, environment=self.environment,
+                        reporter=lambda line: console.print(f'  {line}', markup=False))
+
+    def _answer_locally(self, evidence, repo, revision, reason):
+        """Run local CI at `revision` because GitHub could not answer for it.
+
+        Returns 'passed' or 'failed' with local CI's detail, or None when local CI does not cover
+        the repository, which leaves the GitHub verdict standing. A local failure is the code's,
+        so it stops the phase like a red GitHub run; a pass answers for the repository.
+        """
+        console.print(f'Development CI: {repo}: {reason}; running its CI here instead', markup=False)
+        outcome = self.local_ci(repo, revision)
+        if outcome is None or outcome.state not in {'passed', 'failed'}:
+            return None
+        evidence.setdefault('localFallbacks', {})[repo] = {
+            'revision': revision, 'reason': reason, 'state': outcome.state, 'detail': outcome.detail,
+            'record': outcome.record_path}
+        if outcome.state == 'passed':
+            evidence['repositories'][repo] = {'revision': revision, 'status': 'local-ci',
+                                              'detail': outcome.detail, 'reason': reason}
+        self.save(evidence)
+        return outcome.state, outcome.detail
 
     def save(self, evidence):
         self.state.update_current_manifest({'developmentVerification': copy.deepcopy(evidence)})
@@ -344,13 +372,17 @@ class DevelopmentVerifier:
                           'status': r.get('status'), 'conclusion': r.get('conclusion')},
                          **({'accepted': True} if accepted_run(repo, r) else {}))
                     for r in latest.values()]}
+                repo_pending, repo_failures, code_failed = [], [], False
+                # Why GitHub cannot answer for this commit, when local CI could answer instead.
+                unanswerable = None
+                cancelled = unanswered_workflows(develop_runs(probe.runs, revision))
+                if cancelled and repo not in AGGREGATORS:
+                    unanswerable = f'GitHub cancelled every run of {", ".join(cancelled)}'
                 if not latest:
-                    pending.append(f'{repo}: waiting for exact-commit CI')
-                if latest and all(passed(repo, r) for r in latest.values()):
-                    complete.add(repo)
+                    repo_pending.append(f'{repo}: waiting for exact-commit CI')
                 for name, run in latest.items():
                     if run.get('status') != 'completed':
-                        pending.append(f'{repo} {name}: {run.get("status")}')
+                        repo_pending.append(f'{repo} {name}: {run.get("status")}')
                     elif not passed(repo, run) and github_failed_to_start(
                             repo, run, runner=self.runner, environment=self.environment):
                         reruns = evidence.setdefault('reruns', {})
@@ -359,16 +391,36 @@ class DevelopmentVerifier:
                                 repo, run.get('id'), runner=self.runner,
                                 environment=self.environment) or 'requested'
                             self.save(evidence)
-                        pending.append(f'{repo} {name}: GitHub failed to start it; rerun requested')
+                        elif repo not in AGGREGATORS:
+                            unanswerable = f'GitHub failed to start {name} again after a rerun'
+                        repo_pending.append(f'{repo} {name}: GitHub failed to start it; rerun requested')
                     elif not passed(repo, run) and (fault := github_outside_fault(
                             repo, run, runner=self.runner, environment=self.environment)):
                         outcome = self._rerun_outside_fault(evidence, repo, name, run, fault, rerun_failed_jobs)
                         if outcome is None:
-                            pending.append(f'{repo} {name}: {fault}; its failed jobs are running again')
+                            repo_pending.append(f'{repo} {name}: {fault}; its failed jobs are running again')
                         else:
-                            failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)} ({outcome})')
+                            repo_failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)} ({outcome})')
+                            if repo not in AGGREGATORS:
+                                unanswerable = f'{name} on GitHub: {outcome}'
                     elif not passed(repo, run):
-                        failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)}')
+                        repo_failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)}')
+                        code_failed = True
+                if unanswerable and not code_failed:
+                    # Local CI runs every workflow of the repository, so its answer replaces GitHub's
+                    # for all of them. A run that failed in the code is still reported as it is.
+                    local = self._answer_locally(evidence, repo, revision, unanswerable)
+                    if local is not None:
+                        state, detail = local
+                        if state == 'passed':
+                            complete.add(repo)
+                            continue
+                        failures.append(f'{repo}: local CI failed: {detail}')
+                        continue
+                if latest and not repo_pending and not repo_failures:
+                    complete.add(repo)
+                pending.extend(repo_pending)
+                failures.extend(repo_failures)
             self.save(evidence)
             if failures:
                 raise ReleaseError('Next-development CI failed:\n' + '\n'.join(failures))

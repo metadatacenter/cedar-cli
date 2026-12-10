@@ -55,6 +55,41 @@ def published_answer(cedar_home, repository: str, revision: str, *, environment=
     return status_verdict(repository, revision, registry.status_context, runner, environment)
 
 
+def run_here(cedar_home, repository: str, revision: str, *, environment=None, reporter=None):
+    """Run `repository`'s CI here at `revision`, reusing an exact passing record; None if uncovered.
+
+    A gate calls this when GitHub cannot answer for a commit. The outcome's record and the commit
+    status it posts are the same evidence every gate accepts in place of a green GitHub run.
+    """
+    from org.metadatacenter.local_ci import evidence as local_evidence
+    from org.metadatacenter.local_ci.coverage import repository_coverage
+    from org.metadatacenter.local_ci.registry import load_registry
+    from org.metadatacenter.local_ci.run import RepositoryOutcome, run as run_local_ci
+    if not cedar_home:
+        return None
+    cedar_home = Path(cedar_home)
+    try:
+        registry = load_registry(cedar_home)
+    except LocalCIError:
+        return None
+    if registry.entry(repository) is None:
+        return None
+    if not repository_coverage(cedar_home, repository, revision, registry).covered:
+        return None
+    env = dict(environment or {})
+    existing = local_evidence.verdict(cedar_home, repository, revision, registry=registry,
+                                      environment=env, read_status=False)
+    if existing.green:
+        record_path = local_evidence.evidence_path(repository, revision, env)
+        status = local_evidence.publish_record(cedar_home, repository, revision, registry, environment=env)
+        return RepositoryOutcome(repository, revision, "passed",
+                                 f"reused exact local CI record ({existing.detail})", str(record_path),
+                                 status=status if isinstance(status, dict) else None)
+    [outcome] = run_local_ci(cedar_home, [repository], revisions={repository: revision},
+                             reporter=reporter or (lambda line: None), source_environment=env)
+    return outcome
+
+
 def github_failed_to_start(repository: str, run: dict, *, runner=subprocess.run,
                            environment=None) -> bool:
     """Whether a red run is GitHub's failure rather than the code's.

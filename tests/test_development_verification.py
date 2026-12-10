@@ -162,6 +162,72 @@ class DevelopmentVerificationTest(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError, 'GitHub refused the rerun: refused'):
             verify_active_development(self.state, verifier)
 
+    def local(self, state='passed'):
+        from org.metadatacenter.local_ci.run import RepositoryOutcome
+        asked = []
+        def local_ci(repo, revision):
+            asked.append((repo, revision))
+            return RepositoryOutcome(repo, revision, state, f'4 job(s) {state}', '/records/x.json')
+        return local_ci, asked
+
+    def test_local_ci_answers_when_github_keeps_failing_outside_cedar(self):
+        self.repository('example')
+        self.runner, requests = self.github('##[error]HTTP 504: Unexpected HTTP response: 504')
+        local_ci, asked = self.local()
+        verifier = self.verifier([[self.run_record(conclusion='failure', run_attempt=attempt)]
+                                  for attempt in (1, 2, 3)], local_ci=local_ci)
+        result = verify_active_development(self.state, verifier)
+        self.assertEqual('development-verified', result['phase'])
+        self.assertEqual((2, [('example', 'a'*40)]), (len(requests), asked))
+        answer = result['developmentVerification']['repositories']['example']
+        self.assertEqual('local-ci', answer['status'])
+        self.assertIn('still failing after 2 reruns', answer['reason'])
+
+    def test_a_local_failure_stops_the_phase(self):
+        self.repository('example')
+        self.runner, _ = self.github('##[error]HTTP 504: Unexpected HTTP response: 504', rerun_refused=True)
+        local_ci, _ = self.local('failed')
+        verifier = self.verifier([[self.run_record(conclusion='failure', run_attempt=1)]], local_ci=local_ci)
+        with self.assertRaisesRegex(ReleaseError, 'local CI failed: 4 job.s. failed'):
+            verify_active_development(self.state, verifier)
+
+    def test_local_ci_answers_when_github_cancelled_every_run(self):
+        self.repository('example')
+        local_ci, asked = self.local()
+        verifier = self.verifier([[self.run_record(conclusion='cancelled')]], local_ci=local_ci)
+        result = verify_active_development(self.state, verifier)
+        self.assertEqual('development-verified', result['phase'])
+        self.assertEqual([('example', 'a'*40)], asked)
+
+    def test_an_uncovered_repository_keeps_github_s_verdict(self):
+        self.repository('example')
+        self.runner, _ = self.github('##[error]HTTP 504: Unexpected HTTP response: 504', rerun_refused=True)
+        verifier = self.verifier([[self.run_record(conclusion='failure', run_attempt=1)]],
+                                 local_ci=lambda repo, revision: None)
+        with self.assertRaisesRegex(ReleaseError, 'GitHub refused the rerun'):
+            verify_active_development(self.state, verifier)
+
+    def test_a_failure_in_the_code_is_never_handed_to_local_ci(self):
+        self.repository('example')
+        github_runner, _ = self.github('##[error]HTTP 504: Unexpected HTTP response: 504', rerun_refused=True)
+        local_ci, asked = self.local()
+        outside = self.run_record(conclusion='failure', run_attempt=1)
+        tests = self.run_record(id=200, name='Tests', conclusion='failure')
+        def runner(command, **kwargs):
+            if '/runs/200/' in ' '.join(command) or command[3:4] == ['200']:
+                import json
+                if command[:2] == ['gh', 'api']:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(
+                        {'jobs': [{'name': 'pytest (macos)', 'conclusion': 'failure'}], 'total_count': 1}),
+                        stderr='')
+                return SimpleNamespace(returncode=0, stdout='pytest (macos)\tRun\tFAILED test_x\n', stderr='')
+            return github_runner(command, **kwargs)
+        self.runner = runner
+        verifier = self.verifier([[outside, tests]], local_ci=local_ci)
+        with self.assertRaisesRegex(ReleaseError, 'example Tests: failure'):
+            verify_active_development(self.state, verifier)
+        self.assertEqual([], asked)
+
     def test_an_accepted_red_run_passes_and_is_recorded_as_accepted(self):
         self.repository('example')
         self.manifest['acceptances'] = {'redDevelop': {}, 'mainOnly': [],

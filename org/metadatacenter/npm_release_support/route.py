@@ -329,34 +329,8 @@ class NpmReleaseRoute:
 
     def _run_local_ci(self, repository: str, commit: str):
         """Run the repository's CI here at `commit` (reusing exact passing evidence); None if uncovered."""
-        from org.metadatacenter.local_ci import evidence as local_evidence
-        from org.metadatacenter.local_ci.coverage import repository_coverage
-        from org.metadatacenter.local_ci.errors import LocalCIError
-        from org.metadatacenter.local_ci.registry import load_registry
-        from org.metadatacenter.local_ci.run import RepositoryOutcome, run as run_local_ci
-        try:
-            registry = load_registry(self.home)
-        except LocalCIError:
-            return None
-        if registry.entry(repository) is None:
-            return None
-        if not repository_coverage(self.home, repository, commit, registry).covered:
-            return None
-        env = dict(self.tools.environment)
-        existing = local_evidence.verdict(
-            self.home, repository, commit, registry=registry, environment=env, read_status=False,
-        )
-        if existing.green:
-            record_path = local_evidence.evidence_path(repository, commit, env)
-            status = local_evidence.publish_record(self.home, repository, commit, registry, environment=env)
-            return RepositoryOutcome(
-                repository, commit, "passed", f"reused exact local CI record ({existing.detail})",
-                str(record_path), status=status if isinstance(status, dict) else None,
-            )
-        [outcome] = run_local_ci(self.home, [repository], revisions={repository: commit},
-                                 reporter=lambda line: None,
-                                 source_environment=env)
-        return outcome
+        from org.metadatacenter.local_ci.gates import run_here
+        return run_here(self.home, repository, commit, environment=self.tools.environment)
 
     def _probe_once(self, repository: str, commit: str):
         """Probe exact-SHA workflows once with zero indexing retries when supported by `ci_probe`."""
