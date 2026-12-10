@@ -1028,3 +1028,42 @@ def test_a_ced_release_publishes_the_public_package_and_returns_develop_to_its_p
     changelog = git(origin, "show", f"{merge}:CHANGELOG.md")
     assert "## [0.1.0] - " in changelog and "- First public release." in changelog
     assert ("cedar-embeddable-designer", "release-0.1.0") in world.releases
+
+
+def test_packages_advancing_in_parallel_run_their_local_ci_one_at_a_time(world, tmp_path):
+    import threading
+    import time
+
+    from org.metadatacenter.local_ci.run import RepositoryOutcome
+    _make_repository(world.home, world.origins, PACKAGES["ced"], _component_files("cedar-embeddable-designer"))
+    _make_repository(world.home, world.origins, PACKAGES["cetp"], _component_files("cedar-embeddable-term-picker"))
+    state = NpmReleaseState(tmp_path / "state")
+    ced_notes = _notes(tmp_path, "- Designer notes.\n")
+    cetp_notes = tmp_path / "cetp-notes.md"
+    cetp_notes.write_text("- Picker notes.\n")
+    request = parse_run_request(["ced@0.1.0", "cetp@0.1.0"], ["ced@0.1.1", "cetp@0.1.1"], "1.0.28", None,
+                                [f"ced={ced_notes}", f"cetp={cetp_notes}"])
+    run = _run(world, state, request.packages)
+    guard = threading.Lock()
+    active = []
+    overlapped = []
+
+    def local_ci(repository, commit):
+        with guard:
+            active.append(repository)
+            if len(active) > 1:
+                overlapped.append(tuple(active))
+        time.sleep(0.05)
+        with guard:
+            active.remove(repository)
+        return RepositoryOutcome(repository, commit, "passed", "ran locally", "/records/x.json")
+
+    def no_runs(repository, commit, **kwargs):
+        return GithubCIProbe(repository, commit, (), 1)
+
+    route = NpmReleaseRoute(world.home, world, state, reporter=lambda line: None, ci_probe=no_runs,
+                            registry_delays=(0, 0), local_ci=local_ci)
+    finished = route.drive(run)
+
+    assert finished["conclusion"] == "released"
+    assert overlapped == []

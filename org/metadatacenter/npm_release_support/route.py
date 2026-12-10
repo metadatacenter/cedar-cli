@@ -115,6 +115,9 @@ class NpmReleaseRoute:
         self.state = state
         self._raw_report = reporter
         self._lock = threading.RLock()
+        # Packages advance in parallel, but their local CI runs one at a time: three browser
+        # suites at once starve each other, and on 2026-12-10 CEE's visual suite failed that way.
+        self._local_ci_lock = threading.Lock()
         self.ci_poll_seconds = ci_poll_seconds
         self.ci_timeout_seconds = ci_timeout_seconds
         self.registry_delays = registry_delays
@@ -462,8 +465,14 @@ class NpmReleaseRoute:
         )
         if already_green is not None:
             return already_green
-        self.report(f"  running {label} CI locally on {commit[:8]}")
-        outcome = self.local_ci(definition.repository, commit)
+        if not self._local_ci_lock.acquire(blocking=False):
+            self.report(f"  waiting for another package's local CI before running {label} CI")
+            self._local_ci_lock.acquire()
+        try:
+            self.report(f"  running {label} CI locally on {commit[:8]}")
+            outcome = self.local_ci(definition.repository, commit)
+        finally:
+            self._local_ci_lock.release()
         if outcome is not None:
             if outcome.state != "passed":
                 raise NpmReleaseError(
