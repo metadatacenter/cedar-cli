@@ -146,6 +146,42 @@ def ci(
         show_all=show_all, dispatch_stale_contracts=dispatch_stale_contracts))
 
 
+@app.command("unattended")
+def unattended(
+        npm: bool = typer.Option(
+            False, "--npm",
+            help="The run releases npm packages, so it needs an npmjs sign-in.")):
+    """Check what an unattended run, such as an overnight train and release, needs before it starts.
+
+    Refuses a red head, uncommitted or unpushed work, a checkout off develop, and missing GitHub,
+    Nexus or (with --npm) npmjs credentials. CI still running and a missing smoke record are
+    reported but tolerated, because the run waits for CI and runs its own smoke.
+    """
+    from rich.console import Console
+    from org.metadatacenter.unattended import unattended_findings
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+    from org.metadatacenter.util.Util import Util
+    console = Console()
+    cedar_home = Util.cedar_home or invocation_environment().get("CEDAR_HOME")
+    if not cedar_home:
+        console.print("[red]CEDAR_HOME is not set[/red]")
+        raise typer.Exit(1)
+    try:
+        findings = unattended_findings(cedar_home, npm=npm)
+    except ValueError as error:
+        console.print(f"[red]{error}[/red]")
+        raise typer.Exit(1) from error
+    failures = [finding for finding in findings if finding.severity == "fail"]
+    for finding in findings:
+        style = "red" if finding.severity == "fail" else "yellow"
+        label = "REFUSE" if finding.severity == "fail" else "NOTE"
+        console.print(f"[{style}]{label}[/{style}] {finding.message}", markup=True, highlight=False)
+    if failures:
+        console.print(f"[red]{len(failures)} finding(s) would stop an unattended run; settle them first.[/red]")
+        raise typer.Exit(1)
+    console.print("[green]Ready for an unattended run.[/green]")
+
+
 @app.command("design-tokens")
 def design_tokens(
         repo: list[str] = typer.Option(None, "--repo", help="Repository path under CEDAR_HOME, such as cedar-workspace or mcp/cedar-cee-mcp; repeat to select several."),
