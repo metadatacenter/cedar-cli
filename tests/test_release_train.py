@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import gzip
 import tarfile
 import tempfile
 import dataclasses
@@ -127,7 +128,9 @@ def package_tarball(
         }, indent=2) + "\n").encode()
     files.update(extra_files or {})
     stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+    # A fixed gzip timestamp: two tarballs built in different seconds must have the same bytes.
+    with gzip.GzipFile(fileobj=stream, mode="wb", mtime=0) as compressed, \
+            tarfile.open(fileobj=compressed, mode="w") as archive:
         for path, content in files.items():
             info = tarfile.TarInfo(f"package/{path}")
             info.size = len(content)
@@ -228,7 +231,9 @@ def component_tarball(
         }, indent=2) + "\n").encode()
     files.update(extra_files or {})
     stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+    # A fixed gzip timestamp: two tarballs built in different seconds must have the same bytes.
+    with gzip.GzipFile(fileobj=stream, mode="wb", mtime=0) as compressed, \
+            tarfile.open(fileobj=compressed, mode="w") as archive:
         for path, content in files.items():
             info = tarfile.TarInfo(f"package/{path}")
             info.size = len(content)
