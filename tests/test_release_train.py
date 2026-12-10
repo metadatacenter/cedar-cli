@@ -6420,6 +6420,49 @@ class TransientRetryTest(unittest.TestCase):
         self.assertFalse(release_train._command_failure_is_retryable(
             ["git", "push"], "protected branch update failed"))
 
+    def test_a_github_ref_rules_fault_during_a_push_is_transient(self):
+        detail = ("remote: fatal error in commit_refs_rules\n"
+                  "error: failed to push some refs to 'https://github.com/metadatacenter/x'")
+        self.assertTrue(release_train._command_failure_is_retryable(["git", "push"], detail))
+        self.assertFalse(release_train._command_failure_is_retryable(["npm", "publish"], detail))
+
+    def test_parallel_failures_stay_retryable_only_when_every_one_is(self):
+        from org.metadatacenter.release_support.errors import NexusRetryableError, combined_failure
+        transient = RetryableReleaseError("connection reset")
+        nexus = NexusRetryableError("nexus 503")
+        guard = ReleaseError("remote main already differs")
+        self.assertIs(type(combined_failure("m", [transient, nexus])), RetryableReleaseError)
+        self.assertIs(type(combined_failure("m", [nexus, nexus])), NexusRetryableError)
+        self.assertIs(type(combined_failure("m", [transient, guard])), ReleaseError)
+        self.assertIs(type(combined_failure("m", [])), ReleaseError)
+
+    def test_remote_phase_with_several_transient_push_failures_is_retryable(self):
+        manifest = {"phase": "snapshots-published", "remoteConcurrency": {"jobs": 2}}
+
+        class State:
+            def read_current_manifest(self):
+                return copy.deepcopy(manifest), None
+
+            def update_current_manifest(self, changes):
+                manifest.update(copy.deepcopy(changes))
+                return copy.deepcopy(manifest), None
+
+        class Integrator:
+            def tasks(self, _manifest):
+                return [{"id": name, "repository": name} for name in ("a", "b")]
+
+            def verify_record(self, _manifest, _record):
+                pass
+
+            def integrate(self, _manifest, task):
+                raise RetryableReleaseError(f"{task['id']}: fatal error in commit_refs_rules")
+
+        with self.assertRaises(RetryableReleaseError) as raised:
+            integrate_active_release(State(), Integrator())
+        self.assertIn("a: ", str(raised.exception))
+        self.assertIn("b: ", str(raised.exception))
+        self.assertEqual("remote-integration-failed", manifest["phase"])
+
 
 class ReleaseProgressTotalsTest(unittest.TestCase):
     def test_the_model_library_counts_one_local_ref_and_one_remote(self):

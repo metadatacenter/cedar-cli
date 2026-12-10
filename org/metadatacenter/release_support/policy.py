@@ -389,6 +389,13 @@ RETRYABLE_TRANSPORT_TEXT = (
 )
 
 
+# Server-side faults GitHub reports while it accepts a push. The ref guards that make a git
+# push safe to retry after a lost response make these safe as well.
+RETRYABLE_GIT_SERVER_TEXT = (
+    "fatal error in commit_refs_rules",
+)
+
+
 def _validate_stable_version(value: str, label: str) -> str:
     if not STABLE_VERSION_RE.fullmatch(value or ""):
         raise ReleaseError(f"invalid {label} {value!r}; expected MAJOR.MINOR.PATCH")
