@@ -94,6 +94,10 @@ PUBLISH_CONFLICT = re.compile(
     r"EPUBLISHCONFLICT|cannot publish over|You cannot publish over the previously published versions",
     re.IGNORECASE)
 
+# npmjs answers a token that does not bypass two-factor authentication with EOTP at publish
+# time, although the same token answers whoami.
+PUBLISH_NEEDS_OTP = re.compile(r"\bEOTP\b|requires a one-time password", re.IGNORECASE)
+
 
 def nexus_tarball_url(name: str, version: str) -> str:
     unscoped = name.split("/")[-1]
@@ -870,6 +874,12 @@ class NpmReleaseRoute:
         if result.returncode:
             if PUBLISH_CONFLICT.search(f"{result.stdout}\n{result.stderr}"):
                 return {"published": "conflict", "identity": identity}
+            if PUBLISH_NEEDS_OTP.search(f"{result.stdout}\n{result.stderr}"):
+                raise NpmReleaseError(
+                    f"npm publish {identity} needs a one-time password, so the token in ~/.npmrc "
+                    "does not bypass two-factor authentication. Replace it with a granular access "
+                    f"token from {NPM_ACCOUNT} that has read and write permission on all packages "
+                    "and bypasses two-factor authentication, then run cedarcli release npm resume")
             raise NpmReleaseError(f"npm publish {identity} failed: {result.detail}")
         return {"published": "now", "identity": identity}
 

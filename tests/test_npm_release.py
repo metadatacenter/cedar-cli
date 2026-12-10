@@ -218,6 +218,7 @@ class World(Tools):
         self.releases: dict[tuple[str, str], dict] = {}
         self.commands: list[tuple[str, ...]] = []
         self.fail_publish_after_upload = False
+        self.publish_needs_otp = False
         self.failing_ci: set[str] = set()
         self.unreachable: set[str] = set()
         self.unstarted_ci: set[str] = set()
@@ -285,6 +286,10 @@ class World(Tools):
             if "--dry-run" in args:
                 return Result(0, "", f"npm notice Publishing to {PUBLIC_REGISTRY} with tag latest "
                                      f"and public access (dry-run)\n+ {key}\n")
+            if self.publish_needs_otp:
+                return Result(1, "", "npm error code EOTP\n"
+                                     "npm error This operation requires a one-time password.\n"
+                                     "npm error A complete log of this run can be found in: x.log")
             if key in self.registry:
                 return Result(1, "", "npm error code EPUBLISHCONFLICT")
             self.registry[key] = content
@@ -498,6 +503,24 @@ def test_a_publish_interrupted_after_upload_resumes_by_proving_the_bytes(world, 
     finished = _route(world, state).drive(stopped)
     assert finished["packages"][0]["evidence"]["publish"]["published"] == "already"
     assert finished["conclusion"] == "released"
+
+
+def test_a_token_that_needs_a_one_time_password_stops_with_the_token_to_place(world, tmp_path):
+    _make_repository(world.home, world.origins, PACKAGES["model"], _model_files())
+    state = NpmReleaseState(tmp_path / "state")
+    request = parse_run_request(["model@1.0.28"], ["model@1.0.29"], None, None, [])
+    run = _run(world, state, request.packages)
+    world.publish_needs_otp = True
+
+    with pytest.raises(NpmReleaseError, match="bypasses two-factor authentication"):
+        _route(world, state).drive(run)
+    stopped, _ = state.read()
+    assert stopped["failure"]["stage"] == "publish"
+    assert not world.registry
+
+    world.publish_needs_otp = False
+    finished = _route(world, state).drive(stopped)
+    assert finished["packages"][0]["evidence"]["publish"]["published"] == "now"
 
 
 def test_red_ci_stops_before_merge_and_the_run_can_still_be_abandoned(world, tmp_path):
