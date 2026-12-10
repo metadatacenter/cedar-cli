@@ -8,6 +8,7 @@ from pathlib import Path
 import json
 import os
 import re
+import time
 from org.metadatacenter.docker_support import engine as _engine_component
 from org.metadatacenter.docker_support import output as _output_component
 from org.metadatacenter.docker_support import policy as _policy_component
@@ -135,6 +136,25 @@ def _prepare_writable_volumes(reference, volumes, owner):
     return True
 
 
+# The pauses before each further attempt at an image whose build failed on a download outside
+# CEDAR, such as Maven Central limiting requests. Docker reuses the layers that finished, so an
+# attempt repeats only the step that failed.
+DOWNLOAD_RETRY_DELAYS = (60, 180)
+_sleep = time.sleep
+
+
+def _failed_image(lines, images):
+    """The image whose build a failed script stopped in, and that build's output."""
+    marker = None
+    for index, line in enumerate(lines):
+        text = str(line).strip()
+        if text.startswith('==> ') and text[4:] in images:
+            marker = index
+    if marker is None:
+        return None, ''
+    return str(lines[marker]).strip()[4:], '\n'.join(str(line) for line in lines[marker:])
+
+
 def build_images(images, local=False, train=None):
     """Build the given images in order. Returns a process exit code.
 
@@ -235,10 +255,24 @@ exit $rc
 fi
 """)
 
-    out = Worker.execute_generic_shell_commands(
-        ["set -o pipefail\n" + "\n".join(steps) + "\necho 'All requested images built.'"],
-        title=f"Building {len(images)} CEDAR image(s) at {version}",
-    )
-    if out.returncode != 0:
-        return out.returncode
-    return 0 if any("All requested images built." in line for line in out) else 1
+    from org.metadatacenter.outside_faults import outside_fault
+    first, retries = 0, 0
+    while True:
+        remaining = images[first:]
+        out = Worker.execute_generic_shell_commands(
+            ["set -o pipefail\n" + "\n".join(steps[first:]) + "\necho 'All requested images built.'"],
+            title=f"Building {len(remaining)} CEDAR image(s) at {version}",
+        )
+        if out.returncode == 0:
+            return 0 if any("All requested images built." in line for line in out) else 1
+        failed, output = _failed_image(out, remaining)
+        fault = outside_fault(output) if failed else None
+        if not fault or retries >= len(DOWNLOAD_RETRY_DELAYS):
+            return out.returncode
+        delay = DOWNLOAD_RETRY_DELAYS[retries]
+        retries += 1
+        _output_component.console.print(
+            f'[yellow]{failed} failed because {fault}; building it again in {delay} seconds '
+            f'(attempt {retries + 1} of {len(DOWNLOAD_RETRY_DELAYS) + 1})[/yellow]')
+        _sleep(delay)
+        first = images.index(failed)
