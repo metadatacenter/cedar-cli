@@ -24,6 +24,10 @@ from org.metadatacenter.release_support.policy import (
 from org.metadatacenter.util.InvocationContext import invocation_environment
 
 AGGREGATORS = {'cedar-libraries': 'ci.yml', 'cedar-project': 'ci.yml'}
+# How many times one red run whose every failure came from outside CEDAR is run again. Two
+# reruns absorbed every such failure of the 3.0.5 release; a third attempt that fails the same way
+# is more likely an outage worth a person's attention.
+OUTSIDE_FAULT_RERUNS = 2
 
 _MECHANICAL_FILENAMES = frozenset({
     'pom.xml',
@@ -223,7 +227,8 @@ class DevelopmentVerifier:
                 return local_result
 
         from org.metadatacenter.local_ci.gates import (
-            cedar_home_from, github_failed_to_start, local_answer, rerun)
+            cedar_home_from, github_failed_to_start, github_outside_fault, local_answer, rerun,
+            rerun_failed_jobs)
         cedar_home = cedar_home_from(self.environment)
 
         def check_local(item):
@@ -355,6 +360,13 @@ class DevelopmentVerifier:
                                 environment=self.environment) or 'requested'
                             self.save(evidence)
                         pending.append(f'{repo} {name}: GitHub failed to start it; rerun requested')
+                    elif not passed(repo, run) and (fault := github_outside_fault(
+                            repo, run, runner=self.runner, environment=self.environment)):
+                        outcome = self._rerun_outside_fault(evidence, repo, name, run, fault, rerun_failed_jobs)
+                        if outcome is None:
+                            pending.append(f'{repo} {name}: {fault}; its failed jobs are running again')
+                        else:
+                            failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)} ({outcome})')
                     elif not passed(repo, run):
                         failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)}')
             self.save(evidence)
@@ -374,6 +386,32 @@ class DevelopmentVerifier:
                 timed_wait('ci', self.sleeper, max(0, min(self.delay, deadline - self.clock())))
         raise ReleaseError('Next-development CI is still pending after bounded waiting; '
                            'release resume continues verification without rebuilding or redispatching')
+
+    def _rerun_outside_fault(self, evidence, repo, name, run, fault, rerun_failed_jobs):
+        """Run a red run's failed jobs again when every failure came from outside CEDAR.
+
+        Each run is rerun at most OUTSIDE_FAULT_RERUNS times, once per failed attempt, and the
+        ledger records every request so a resumed release neither repeats one nor exceeds the
+        bound. Returns None while a rerun is requested or running, else why the run stays red.
+        """
+        reruns = evidence.setdefault('outsideFaultReruns', {})
+        entry = reruns.setdefault(str(run.get('id')), {'repository': repo, 'workflow': name, 'requests': []})
+        attempt = str(run.get('run_attempt') or 1)
+        if any(request['afterAttempt'] == attempt for request in entry['requests']):
+            return None
+        if len(entry['requests']) >= OUTSIDE_FAULT_RERUNS:
+            return f'{fault}; still failing after {len(entry["requests"])} reruns'
+        refusal = rerun_failed_jobs(repo, run.get('id'), runner=self.runner, environment=self.environment)
+        entry['requests'].append({'afterAttempt': attempt, 'reason': fault,
+                                  'requestedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
+                                  **({'refusal': refusal} if refusal else {})})
+        self.save(evidence)
+        if refusal:
+            return f'{fault}; GitHub refused the rerun: {refusal}'
+        console.print(f'Development CI: {repo} {name} failed outside CEDAR ({fault}); '
+                      f'running its failed jobs again ({len(entry["requests"])} of {OUTSIDE_FAULT_RERUNS})',
+                      markup=False)
+        return None
 
     def _try_local_version_bump_verification(self, manifest, workspace, records, development_only, evidence):
         """Fast-path mechanical next-development version bumps via local cedar-project + commit statuses.

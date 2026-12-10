@@ -86,6 +86,66 @@ def github_failed_to_start(repository: str, run: dict, *, runner=subprocess.run,
                    for job in jobs)
 
 
+def _failed_job_logs(repository: str, run_id, attempt, *, runner, environment) -> dict[str, str]:
+    """The log of each failed job of one attempt, keyed by job name."""
+    command = ["gh", "run", "view", str(run_id), "--repo", f"metadatacenter/{repository}", "--log-failed"]
+    if attempt:
+        command += ["--attempt", str(attempt)]
+    result = runner(command, text=True, capture_output=True, check=False, env=environment)
+    if getattr(result, "returncode", 1):
+        raise OSError((getattr(result, "stderr", "") or "gh run view refused").strip())
+    logs: dict[str, list[str]] = {}
+    for line in (getattr(result, "stdout", "") or "").splitlines():
+        job, _, rest = line.partition("\t")
+        logs.setdefault(job, []).append(rest.partition("\t")[2])
+    return {job: "\n".join(lines) for job, lines in logs.items()}
+
+
+def github_outside_fault(repository: str, run: dict, *, runner=subprocess.run,
+                         environment=None) -> str | None:
+    """The outside cause of a red run when every failed job's log shows one; otherwise None.
+
+    A job that failed for a reason the log does not show to be outside CEDAR, such as a failing
+    test, makes the whole run the code's, so a run is never rerun to hide a real failure.
+    """
+    from org.metadatacenter.outside_faults import outside_fault
+    if run.get("status") != "completed" or run.get("conclusion") != "failure" or not run.get("id"):
+        return None
+    from org.metadatacenter.github_ci import GithubCIProbeError, fetch_run_jobs
+    attempt = run.get("run_attempt")
+    try:
+        jobs = fetch_run_jobs(repository, run["id"], attempt=int(attempt) if attempt else None,
+                              runner=runner, environment=environment)
+        failed = [job.get("name") for job in jobs
+                  if isinstance(job, dict) and job.get("conclusion") in FAILED_JOB_CONCLUSIONS]
+        if not failed:
+            return None
+        logs = _failed_job_logs(repository, run["id"], attempt, runner=runner, environment=environment)
+    except (GithubCIProbeError, OSError, ValueError, TypeError):
+        # An unreadable log says nothing about the failure, so the run keeps the verdict GitHub gave it.
+        return None
+    reasons = []
+    for name in failed:
+        reason = outside_fault(logs.get(name, ""))
+        if reason is None:
+            return None
+        if reason not in reasons:
+            reasons.append(reason)
+    return "; ".join(reasons)
+
+
+def rerun_failed_jobs(repository: str, run_id, *, runner=subprocess.run, environment=None) -> str | None:
+    """Ask GitHub to run a run's failed jobs again; the error, if it refused."""
+    try:
+        result = runner(["gh", "run", "rerun", str(run_id), "--failed", "--repo", f"metadatacenter/{repository}"],
+                        text=True, capture_output=True, check=False, env=environment)
+    except OSError as error:
+        return str(error)
+    if getattr(result, "returncode", 1) == 0:
+        return None
+    return (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "refused").strip()
+
+
 def rerun(repository: str, run_id, *, runner=subprocess.run, environment=None) -> str | None:
     """Ask GitHub to run a run again; the error, if it refused."""
     try:

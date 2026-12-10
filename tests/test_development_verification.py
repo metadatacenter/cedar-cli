@@ -106,6 +106,62 @@ class DevelopmentVerificationTest(unittest.TestCase):
         self.assertEqual('development-verification-failed',self.state.manifest['phase'])
         self.assertNotIn('completedAt',self.state.manifest['developmentVerification'])
 
+    def github(self, log, *, rerun_refused=False):
+        """A runner answering GitHub's job, log and rerun requests for one red run."""
+        import json
+        requests = []
+        def runner(command, **kwargs):
+            if command[:2] == ['gh', 'api'] and '/jobs' in command[2]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps(
+                    {'jobs': [{'name': 'pytest (macos)', 'conclusion': 'failure'},
+                              {'name': 'pytest (ubuntu)', 'conclusion': 'success'}], 'total_count': 2}),
+                    stderr='')
+            if command[:3] == ['gh', 'run', 'view']:
+                return SimpleNamespace(returncode=0, stdout=f'pytest (macos)\tSet up job\t{log}\n', stderr='')
+            if command[:3] == ['gh', 'run', 'rerun']:
+                requests.append(command)
+                return SimpleNamespace(returncode=1 if rerun_refused else 0, stdout='',
+                                       stderr='refused' if rerun_refused else '')
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+        return runner, requests
+
+    def test_a_run_failed_outside_cedar_has_its_failed_jobs_run_again(self):
+        self.repository('example')
+        self.runner, requests = self.github('##[error]HTTP 504: Unexpected HTTP response: 504')
+        verifier = self.verifier([[self.run_record(conclusion='failure', run_attempt=1)],
+                                  [self.run_record(status='in_progress', conclusion=None, run_attempt=2)],
+                                  [self.run_record(run_attempt=2)]])
+        result = verify_active_development(self.state, verifier)
+        self.assertEqual('development-verified', result['phase'])
+        self.assertEqual([['gh', 'run', 'rerun', '123', '--failed', '--repo', 'metadatacenter/example']],
+                         requests)
+        [request] = result['developmentVerification']['outsideFaultReruns']['123']['requests']
+        self.assertEqual('1', request['afterAttempt'])
+
+    def test_a_failure_in_the_code_is_never_run_again(self):
+        self.repository('example')
+        self.runner, requests = self.github('FAILED tests/test_x.py::test_y - AssertionError')
+        verifier = self.verifier([[self.run_record(conclusion='failure', run_attempt=1)]])
+        with self.assertRaisesRegex(ReleaseError, 'Next-development CI failed'):
+            verify_active_development(self.state, verifier)
+        self.assertEqual([], requests)
+
+    def test_a_run_failing_outside_cedar_is_rerun_twice_and_then_reported(self):
+        self.repository('example')
+        self.runner, requests = self.github('curl: (22) The requested URL returned error: 503')
+        verifier = self.verifier([[self.run_record(conclusion='failure', run_attempt=attempt)]
+                                  for attempt in (1, 2, 3)])
+        with self.assertRaisesRegex(ReleaseError, 'still failing after 2 reruns'):
+            verify_active_development(self.state, verifier)
+        self.assertEqual(2, len(requests))
+
+    def test_a_refused_rerun_is_reported(self):
+        self.repository('example')
+        self.runner, _ = self.github('##[error]HTTP 503: Unexpected HTTP response: 503', rerun_refused=True)
+        verifier = self.verifier([[self.run_record(conclusion='failure', run_attempt=1)]])
+        with self.assertRaisesRegex(ReleaseError, 'GitHub refused the rerun: refused'):
+            verify_active_development(self.state, verifier)
+
     def test_an_accepted_red_run_passes_and_is_recorded_as_accepted(self):
         self.repository('example')
         self.manifest['acceptances'] = {'redDevelop': {}, 'mainOnly': [],
