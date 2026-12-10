@@ -201,7 +201,9 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(1, len(plans))
         item = plans[0]
         self.assertTrue(item.publishes)
-        self.assertEqual(f"0.1.0-dev.{self._commit_date(self.component)}.{self.head}", item.target)
+        # npm drops the leading zeros of an all-digit head, such as 03671695.
+        head = str(int(self.head)) if self.head.isdigit() else self.head
+        self.assertEqual(f"0.1.0-dev.{self._commit_date(self.component)}.{head}", item.target)
         self.assertEqual("0.1.0-dev.20260916.aaaaaaaa", item.consumers[0].current)
         self.assertEqual(item.target, item.consumers[0].target)
         self.assertTrue(item.consumers[0].moves)
