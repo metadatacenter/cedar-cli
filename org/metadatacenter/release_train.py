@@ -69,6 +69,7 @@ from org.metadatacenter.release_support.errors import (
     ReleaseError,
     RetryableReleaseError,
     NexusRetryableError,
+    combined_failure,
 )
 
 from org.metadatacenter.release_support.hashes import (

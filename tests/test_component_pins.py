@@ -201,7 +201,9 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(1, len(plans))
         item = plans[0]
         self.assertTrue(item.publishes)
-        self.assertEqual(f"0.1.0-dev.{self._commit_date(self.component)}.{self.head}", item.target)
+        # npm drops the leading zeros of an all-digit head, such as 03671695.
+        head = str(int(self.head)) if self.head.isdigit() else self.head
+        self.assertEqual(f"0.1.0-dev.{self._commit_date(self.component)}.{head}", item.target)
         self.assertEqual("0.1.0-dev.20260916.aaaaaaaa", item.consumers[0].current)
         self.assertEqual(item.target, item.consumers[0].target)
         self.assertTrue(item.consumers[0].moves)
@@ -441,6 +443,75 @@ class SettleTest(unittest.TestCase):
             self.assertEqual(1, component_pins.advance_component_pins(apply=True, settle=True))
             self.assertEqual(1, component_pins.advance_component_pins(commit=True))
             planned.assert_not_called()
+
+
+class PushBehindMovedDevelopTest(unittest.TestCase):
+    """A pin push that develop moved under is rebased and retried only when that is safe."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.remote = self.root / "remote.git"
+        self._git(self.root, "init", "--quiet", "--bare", "--initial-branch", "develop", str(self.remote))
+        seed = self._clone("seed")
+        (seed / "package.json").write_text('{"name": "host"}\n')
+        (seed / "README.md").write_text("host\n")
+        self._git(seed, "add", "-A")
+        self._git(seed, "commit", "--quiet", "-m", "Start")
+        self._git(seed, "push", "--quiet", "origin", "develop")
+        self.host = self._clone("cedar-workspace")
+        (self.host / "package.json").write_text('{"name": "host", "pin": "2"}\n')
+        self._git(self.host, "commit", "--quiet", "-am", "Update the CEE development pin")
+        self.other = self._clone("other")
+
+    def _git(self, directory, *arguments):
+        return subprocess.run(["git", "-C", str(directory), *arguments], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def _clone(self, name):
+        directory = self.root / name
+        self._git(self.root, "clone", "--quiet", str(self.remote), str(directory))
+        self._git(directory, "config", "user.email", "t@t.com")
+        self._git(directory, "config", "user.name", "t")
+        return directory
+
+    def _land_elsewhere(self, path, content):
+        (self.other / path).write_text(content)
+        self._git(self.other, "add", path)
+        self._git(self.other, "commit", "--quiet", "-m", f"Change {path}")
+        self._git(self.other, "push", "--quiet", "origin", "develop")
+
+    def _remote_develop_log(self):
+        return self._git(self.remote, "log", "--format=%s", "develop")
+
+    def test_an_unrelated_upstream_commit_is_followed_and_the_pin_lands_on_top(self):
+        self._land_elsewhere("README.md", "moved\n")
+
+        self.assertEqual({"cedar-workspace"}, component_pins._push(self.root, ["cedar-workspace"]))
+
+        self.assertEqual(["Update the CEE development pin", "Change README.md", "Start"],
+                         self._remote_develop_log().splitlines())
+
+    def test_an_upstream_change_to_a_pinned_file_stops_the_push(self):
+        self._land_elsewhere("package.json", '{"name": "host", "pin": "3"}\n')
+
+        with self.assertRaises(ComponentPinError) as refused:
+            component_pins._push(self.root, ["cedar-workspace"])
+
+        self.assertIn("changed package.json", str(refused.exception))
+        self.assertNotIn("Update the CEE development pin", self._remote_develop_log())
+
+    def test_uncommitted_edits_in_the_checkout_are_never_stashed_for_a_rebase(self):
+        self._land_elsewhere("README.md", "moved\n")
+        (self.host / "README.md").write_text("someone else's edit\n")
+
+        with self.assertRaises(ComponentPinError) as refused:
+            component_pins._push(self.root, ["cedar-workspace"])
+
+        self.assertIn("uncommitted changes", str(refused.exception))
+        self.assertEqual("someone else's edit\n", (self.host / "README.md").read_text())
+        self.assertNotIn("Update the CEE development pin", self._remote_develop_log())
 
 
 class InstallRetryTest(unittest.TestCase):

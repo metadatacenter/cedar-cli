@@ -15,6 +15,7 @@ from org.metadatacenter.release_support.errors import (
 from org.metadatacenter.release_support.policy import (
     NEXUS_REPOSITORY_PROBE,
     NEXUS_WRITABLE_ENDPOINT,
+    RETRYABLE_GIT_SERVER_TEXT,
     RETRYABLE_TRANSPORT_TEXT,
 )
 
@@ -40,6 +41,8 @@ def _command_failure_is_retryable(command: list[str], detail: str) -> bool:
     if re.search(r"(?:http|status code:?)[^0-9]*(502|503|504)\b", text):
         return tool in {"git", "mvn", "mvnw", "npm"} or tool.endswith("mvnw")
     if tool == "git" and re.search(r"(?:http|status code:?)[^0-9]*5\d\d\b", text):
+        return True
+    if tool == "git" and any(token in text for token in RETRYABLE_GIT_SERVER_TEXT):
         return True
     return False
 

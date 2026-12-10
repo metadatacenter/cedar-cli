@@ -22,3 +22,18 @@ class NexusRetryableError(RetryableReleaseError):
     def __init__(self, message, *, operation='request'):
         super().__init__(message)
         self.operation = operation
+
+
+def combined_failure(message: str, failures) -> ReleaseError:
+    """One error for the failures of tasks that ran in parallel.
+
+    The combined error is retryable only when every failure was, so a guard among
+    transport faults still stops the release, and a phase whose tasks all hit the same
+    transient fault is retried rather than left for a manual resume.
+    """
+    errors = list(failures)
+    if errors and all(isinstance(error, NexusRetryableError) for error in errors):
+        return NexusRetryableError(message)
+    if errors and all(isinstance(error, RetryableReleaseError) for error in errors):
+        return RetryableReleaseError(message)
+    return ReleaseError(message)

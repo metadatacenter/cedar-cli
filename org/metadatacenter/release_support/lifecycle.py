@@ -16,6 +16,7 @@ from org.metadatacenter.release_support.errors import (
     ReleaseError,
     RetryableReleaseError,
     NexusRetryableError,
+    combined_failure,
 )
 from org.metadatacenter.release_support.integration import (
     ReleaseRemoteIntegrator,
@@ -124,7 +125,7 @@ def validate_active_release_builds(
         message = "; ".join(f"{name}: {error}" for name, error in sorted(failures.items()))
         state.update_current_manifest({"phase": "build-validation-failed",
                                        "buildValidation": evidence, "failure": message})
-        raise ReleaseError(message)
+        raise combined_failure(message, failures.values())
     evidence.pop("failedTask", None)
     evidence.pop("inProgressTask", None)
     evidence.pop("inProgressTasks", None)
@@ -281,7 +282,7 @@ def integrate_active_release(
                                        'remoteIntegration': evidence, 'failure': message})
         if len(failures) == 1:
             raise next(iter(failures.values()))
-        raise ReleaseError(message)
+        raise combined_failure(message, failures.values())
     evidence.pop('failedTask', None)
     evidence.pop('inProgressTask', None)
     evidence.pop('inProgressTasks', None)

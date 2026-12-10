@@ -633,17 +633,58 @@ def _commit_moves(cedar_home, moved):
     return committed
 
 
+# How many times a push follows a develop that moved after the pin commit was made.
+PUSH_ATTEMPTS = 3
+
+
 def _push(cedar_home, repositories):
-    """Push develop in each repository, which must be on develop."""
+    """Push develop in each repository, which must be on develop.
+
+    Other people and sessions push to develop while a release follows through, so a push the
+    remote refuses as behind is rebased onto the moved develop and tried again. That happens only
+    when it is safe without help: see _rebase_onto_moved_develop.
+    """
     pushed = set()
     for repository in repositories:
         directory = Path(cedar_home) / repository
         branch = _git(directory, ["rev-parse", "--abbrev-ref", "HEAD"])
         if branch != "develop":
             raise ComponentPinError(f"{repository} is on {branch or 'no branch'}, not develop; nothing pushed")
-        _git_checked(directory, ["push", "--quiet", "origin", "develop"])
+        for attempt in range(1, PUSH_ATTEMPTS + 1):
+            completed = subprocess.run(
+                ["git", "-C", str(directory), "push", "--quiet", "origin", "develop"],
+                capture_output=True, text=True, check=False, env=invocation_environment())
+            if completed.returncode == 0:
+                break
+            detail = (completed.stderr or completed.stdout).strip()
+            behind = "fetch first" in detail or "non-fast-forward" in detail
+            if not behind or attempt == PUSH_ATTEMPTS:
+                raise ComponentPinError(f"git push failed in {repository}: {detail}")
+            _rebase_onto_moved_develop(directory, repository)
         pushed.add(repository)
     return pushed
+
+
+def _rebase_onto_moved_develop(directory, repository):
+    """Rebase the unpushed pin commits onto origin's develop, or refuse with the reason.
+
+    The rebase runs only on a clean tree, since a shared checkout's uncommitted edits belong to
+    someone else and are never stashed. It also runs only when the new upstream commits change
+    none of the files the pin commits change. A lock rebased over another change to its manifest
+    can disagree with that manifest, and settling that needs a person.
+    """
+    _git_checked(directory, ["fetch", "--quiet", "origin", "develop"])
+    ours = set((_git(directory, ["diff", "--name-only", "origin/develop...HEAD"]) or "").split())
+    theirs = set((_git(directory, ["diff", "--name-only", "HEAD...origin/develop"]) or "").split())
+    if ours & theirs:
+        raise ComponentPinError(
+            f"{repository} develop moved and changed {', '.join(sorted(ours & theirs))}, which the "
+            "pin commit also changes; rebase the pin commit onto origin/develop, then push")
+    if _git(directory, ["status", "--porcelain=v1", "--untracked-files=no"]):
+        raise ComponentPinError(
+            f"{repository} develop moved, and the checkout has uncommitted changes, so the pin "
+            "commit was not rebased; rebase it onto origin/develop once the tree is clean, then push")
+    _git_checked(directory, ["rebase", "--quiet", "origin/develop"])
 
 
 def _publish(directory, item, run):
