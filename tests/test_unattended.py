@@ -99,7 +99,8 @@ def test_the_repositories_cover_train_sources_tooling_and_npm_packages(tmp_path)
 
 
 def test_the_command_is_offered():
-    from typer.testing import CliRunner
+    # The registered command rather than its help text, which Rich colours on CI's terminal.
+    import typer
     from org.metadatacenter import check
-    result = CliRunner().invoke(check.app, ["unattended", "--help"])
-    assert result.exit_code == 0 and "--npm" in result.output
+    command = typer.main.get_command(check.app).commands["unattended"]
+    assert [option for parameter in command.params for option in parameter.opts] == ["--npm"]
