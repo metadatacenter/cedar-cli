@@ -2,9 +2,25 @@
 from pathlib import Path
 import subprocess
 
+from org.metadatacenter.release_support.output import console
+from org.metadatacenter.release_support.toolchain import ToolchainResolver
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.Util import Util
 from org.metadatacenter.util.NodeBuildCheck import require_build_node
+
+
+def _measurement_environment(*, check_node=True):
+    """The invocation's environment with the release's Node first on PATH.
+
+    The harness runs under the pinned Node, as the frontend builds do. A shell that offers another
+    version is corrected here, the same way the build commands correct it, rather than refused.
+    """
+    environment = dict(invocation_environment())
+    if check_node:
+        for note in ToolchainResolver(environment, tools=("node",)).resolve():
+            console.print(f"Toolchain: {note}", markup=False)
+        require_build_node(Path(Util.cedar_home) / "cedar-workspace", environment)
+    return environment
 
 
 def run_performance(*, samples=5, profiles="normal,constrained", scenarios=None,
@@ -16,9 +32,7 @@ def run_performance(*, samples=5, profiles="normal,constrained", scenarios=None,
     if any(name not in ("normal", "constrained") for name in profiles.split(",")):
         raise ValueError("profiles must be normal and/or constrained")
     root = Path(Util.cedar_home).resolve() / "cedar-development/ops/e2e"
-    environment = dict(invocation_environment())
-    if not plan:
-        require_build_node(Path(Util.cedar_home) / "cedar-workspace", environment)
+    environment = _measurement_environment(check_node=not plan)
     command = ["node", str(root / "frontend-perf/run.mjs"), f"--samples={samples}", f"--profiles={profiles}"]
     if scenarios:
         command.append(f"--scenarios={scenarios}")
@@ -44,8 +58,7 @@ def run_paired(*, component, baseline, candidate, output, samples=5):
     if type(samples) is not int or not 1 <= samples <= 30:
         raise ValueError("samples must be an integer from 1 to 30")
     root = Path(Util.cedar_home).resolve() / "cedar-development/ops/e2e"
-    environment = dict(invocation_environment())
-    require_build_node(Path(Util.cedar_home) / "cedar-workspace", environment)
+    environment = _measurement_environment()
     caller = Path(environment.get("CEDAR_CLI_CALLER_DIR", Path.cwd()))
     command = ["node", str(root / "frontend-perf/isolated.mjs"), f"--component={component}", f"--samples={samples}"]
     for name, value in (("baseline", baseline), ("candidate", candidate), ("output", output)):
