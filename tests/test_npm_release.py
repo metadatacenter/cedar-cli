@@ -23,7 +23,7 @@ from org.metadatacenter.npm_release_support.edits import (
 from org.metadatacenter.npm_release_support.errors import NpmReleaseError, NpmReleaseWait
 from org.metadatacenter.npm_release_support.preflight import NpmReleasePreflight
 from org.metadatacenter.npm_release_support.requests import parse_run_request
-from org.metadatacenter.npm_release_support.route import NpmReleaseRoute
+from org.metadatacenter.npm_release_support.route import PACKAGE_STAGES, NpmReleaseRoute
 from org.metadatacenter.npm_release_support.state import NpmReleaseState
 from org.metadatacenter.npm_release_support.tools import Result, Tools
 
@@ -991,6 +991,26 @@ def test_the_commands_refuse_an_incomplete_request_and_an_abandon_after_merge(tm
     result = runner.invoke(npm_release.app, ["abandon", "--reason", "wrong version"])
     assert result.exit_code == 1 and "already merged to main" in result.output
     assert state.active()
+
+
+def test_a_run_whose_merged_packages_are_complete_can_be_abandoned(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from org.metadatacenter import npm_release
+
+    monkeypatch.setenv("CEDAR_NPM_RELEASE_STATE_DIR", str(tmp_path / "state"))
+    state = NpmReleaseState(tmp_path / "state")
+    state.start({"id": "run-2", "completed": [], "evidence": {}, "packages": [
+        {"package": "model", "version": "1.0.28", "completed": list(PACKAGE_STAGES), "evidence": {}},
+        {"package": "cee", "version": "2.0.34", "completed": ["prepare", "gate", "commit", "push", "pull-request"],
+         "evidence": {"commit": {"commit": "a" * 40}, "pull-request": {"url": "https://example.test/pull/1"}}}]})
+    result = CliRunner().invoke(npm_release.app, ["abandon", "--reason", "the model needs a fix"])
+    assert result.exit_code == 0, result.output
+    assert "stays released" in result.output
+    assert "revert it on develop" in result.output and "close https://example.test/pull/1" in result.output
+    assert not state.active()
+    run, _ = state.read(include_concluded=True)
+    assert run["conclusion"] == "abandoned" and run["abandonment"]["released"] == ["model"]
 
 
 def test_the_release_command_group_offers_npm():

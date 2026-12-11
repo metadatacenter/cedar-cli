@@ -264,16 +264,26 @@ def status():
 
 @app.command("abandon")
 def abandon(reason: str = typer.Option(..., "--reason", help="Why this run cannot be resumed")):
-    """Close a run before any package has merged to main; what it pushed is listed for cleanup."""
+    """Close a run whose merged packages are all complete; what the rest pushed is listed for cleanup.
+
+    A package that has merged to main can only finish by resuming, so the run is refused while any
+    merged package still has stages left. Once every merged package has advanced develop and passed
+    its development checks, nothing remains that only the run can do for it, and the packages that
+    have not merged can be closed with the run: for instance when a defect in a model the run
+    already published must be fixed by another model release before they can pass their checks.
+    """
     state = NpmReleaseState()
     try:
         with state.exclusive():
             run, path = state.read()
-            merged = [record["package"] for record in run["packages"] if ABANDONABLE_BEFORE in record["completed"]]
-            if merged:
+            unfinished = [record["package"] for record in run["packages"]
+                          if ABANDONABLE_BEFORE in record["completed"]
+                          and any(stage not in record["completed"] for stage in PACKAGE_STAGES)]
+            if unfinished:
                 raise NpmReleaseError(
-                    f"{', '.join(merged)} already merged to main; resume the run rather than abandon it")
-            run["abandonment"] = {"reason": reason, "at": now()}
+                    f"{', '.join(unfinished)} already merged to main; resume the run rather than abandon it")
+            released = [record["package"] for record in run["packages"] if ABANDONABLE_BEFORE in record["completed"]]
+            run["abandonment"] = {"reason": reason, "at": now(), "released": released}
             state.conclude(run, "abandoned")
     except NpmReleaseError as error:
         _say(str(error))
@@ -281,6 +291,10 @@ def abandon(reason: str = typer.Option(..., "--reason", help="Why this run canno
     _say(f"Abandoned {run['id']}; the ledger is kept at {path}.")
     for record in run["packages"]:
         definition = PACKAGES[record["package"]]
+        if ABANDONABLE_BEFORE in record["completed"]:
+            _say(f"  {definition.public_name}@{record['version']} was released and stays released; "
+                 "refresh the lock baselines yourself, since the run's closing stage will not")
+            continue
         if "push" in record["completed"]:
             _say(f"  {definition.repository} develop holds the preparation commit "
                  f"{record['evidence']['commit']['commit'][:8]}; revert it on develop")
