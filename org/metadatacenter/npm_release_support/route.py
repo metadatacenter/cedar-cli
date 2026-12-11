@@ -886,14 +886,23 @@ class NpmReleaseRoute:
                     f"--registry={PUBLIC_REGISTRY}", check=False,
                 ).stdout.strip()
                 if latest == record["version"] and readme.splitlines()[:1] == [readme_title]:
-                    content = self.tools.download(dist.get("tarball") or "")
-                    inspection = inspect_tarball(content, identity)
-                    if inspection.integrity != built["integrity"] or inspection.sha256 != built["sha256"]:
-                        raise NpmReleaseError(
-                            f"the tarball npmjs serves for {identity} is not the gated tarball")
-                    return {"integrity": inspection.integrity, "sha256": inspection.sha256,
-                            "tarball": dist.get("tarball"), "latest": latest}
-                last = f"latest is {latest}, the readme opens {readme.splitlines()[:1]}"
+                    try:
+                        content = self.tools.download(dist.get("tarball") or "")
+                    except NpmReleaseError as error:
+                        # npmjs metadata can publish ahead of its CDN serving the tarball itself.
+                        if "404" in str(error):
+                            last = str(error)
+                        else:
+                            raise
+                    else:
+                        inspection = inspect_tarball(content, identity)
+                        if inspection.integrity != built["integrity"] or inspection.sha256 != built["sha256"]:
+                            raise NpmReleaseError(
+                                f"the tarball npmjs serves for {identity} is not the gated tarball")
+                        return {"integrity": inspection.integrity, "sha256": inspection.sha256,
+                                "tarball": dist.get("tarball"), "latest": latest}
+                else:
+                    last = f"latest is {latest}, the readme opens {readme.splitlines()[:1]}"
             if delay is None:
                 break
             self.report(f"  npmjs: {last}; asking again in {delay:g}s")

@@ -265,6 +265,7 @@ class DevelopmentVerifier:
                                 environment=self.environment, runner=self.runner)
 
         complete = set()
+        declined_local = set()
         gated_items = [
             (record['repository'], record['develop']['commit'])
             for record in records.values()
@@ -406,7 +407,7 @@ class DevelopmentVerifier:
                     elif not passed(repo, run):
                         repo_failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)}')
                         code_failed = True
-                if unanswerable and not code_failed:
+                if unanswerable and not code_failed and repo not in declined_local:
                     # Local CI runs every workflow of the repository, so its answer replaces GitHub's
                     # for all of them. A run that failed in the code is still reported as it is.
                     local = self._answer_locally(evidence, repo, revision, unanswerable)
@@ -417,6 +418,10 @@ class DevelopmentVerifier:
                             continue
                         failures.append(f'{repo}: local CI failed: {detail}')
                         continue
+                    declined_local.add(repo)
+                    console.print(
+                        f'Development CI: {repo}: local CI cannot answer for {revision[:8]}; leaving GitHub verdict',
+                        markup=False)
                 if latest and not repo_pending and not repo_failures:
                     complete.add(repo)
                 pending.extend(repo_pending)

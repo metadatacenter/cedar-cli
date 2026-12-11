@@ -70,9 +70,15 @@ def resolve_revision(cedar_home: Path, repository: str, explicit: str | None,
     if not (root / ".git").exists():
         raise LocalCIError(f"{repository} is not checked out under {cedar_home}")
     if explicit:
-        git(root, "cat-file", "-e", f"{explicit}^{{commit}}")
+        try:
+            git(root, "cat-file", "-e", f"{explicit}^{{commit}}")
+        except LocalCIError:
+            # A release pushes integrated commits from an isolated workspace before the workstation's
+            # own checkout is pulled, so a fallback to local CI may ask for a commit only origin holds.
+            git(root, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "origin", branch)
+            git(root, "cat-file", "-e", f"{explicit}^{{commit}}")
         return git(root, "rev-parse", f"{explicit}^{{commit}}")
-    git(root, "fetch", "-q", "origin", branch)
+    git(root, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "origin", branch)
     return git(root, "rev-parse", f"refs/remotes/origin/{branch}")
 
 

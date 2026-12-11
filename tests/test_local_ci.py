@@ -615,3 +615,32 @@ def test_a_status_is_posted_on_the_repository_github_names():
     post_status({"repository": "mcp/cedar-sample-mcp", "revision": "a" * 40, "conclusion": "success",
                  "jobs": []}, "cedar/local-ci", runner=runner)
     assert commands[0][4] == f"repos/metadatacenter/cedar-sample-mcp/statuses/{'a' * 40}"
+
+
+def test_resolve_revision_fetches_an_explicit_commit_only_origin_holds(tmp_path):
+    from org.metadatacenter.local_ci.run import resolve_revision
+
+    home = tmp_path / "cedar"
+    repo = home / "cedar-sample"
+    repo.mkdir(parents=True)
+    (repo / "README.md").write_text("v1\n")
+    git(repo, "init", "-q", "-b", "develop")
+    git(repo, "config", "user.email", "ci@example.org")
+    git(repo, "config", "user.name", "CI")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "v1")
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "clone", "-q", "--bare", str(repo), str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+
+    # Push a new commit from an isolated clone, as a platform release's remote integration does.
+    isolated = tmp_path / "isolated"
+    git(tmp_path, "clone", "-q", "-b", "develop", str(origin), str(isolated))
+    git(isolated, "config", "user.email", "ci@example.org")
+    git(isolated, "config", "user.name", "CI")
+    (isolated / "README.md").write_text("v2\n")
+    git(isolated, "commit", "-qam", "v2")
+    git(isolated, "push", "-q", "origin", "develop")
+    pushed = git(isolated, "rev-parse", "HEAD")
+
+    assert resolve_revision(home, "cedar-sample", pushed, "develop") == pushed

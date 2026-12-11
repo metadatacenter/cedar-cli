@@ -781,7 +781,9 @@ class JobRunner:
             raise LocalCIError(f"{destination} already holds a checkout")
         staging = Path(tempfile.mkdtemp(prefix="checkout-", dir=str(scratch or workspace.parent / "tmp")))
         try:
-            git(staging.parent, "clone", "-q", "--no-checkout", "--local", str(source), str(staging / "clone"))
+            # --no-local streams a packfile via upload-pack instead of hardlinking loose files from
+            # source/.git/objects, avoiding races when another process repacks or prunes source.
+            git(staging.parent, "clone", "-q", "--no-checkout", "--no-local", str(source), str(staging / "clone"))
             shutil.move(str(staging / "clone" / ".git"), str(destination / ".git"))
         finally:
             shutil.rmtree(staging, ignore_errors=True)

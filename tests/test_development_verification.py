@@ -316,3 +316,13 @@ class DevelopmentVerificationTest(unittest.TestCase):
         self.assertEqual(['example'], [call.args[0] for call in probe.call_args_list])
         self.assertEqual('not-gated',
                          result['developmentVerification']['repositories'][library]['status'])
+
+    def test_declined_local_ci_is_attempted_only_once(self):
+        self.repository('example')
+        cancelled = self.run_record(status='completed', conclusion='cancelled')
+        local_ci = Mock(return_value=None)
+        verifier = self.verifier([[cancelled], [cancelled], [self.run_record()]],
+                                 local_ci=local_ci, clock=lambda: 0)
+        result = verify_active_development(self.state, verifier)
+        self.assertEqual('development-verified', result['phase'])
+        self.assertEqual(1, local_ci.call_count)
