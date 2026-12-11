@@ -23,7 +23,7 @@ from org.metadatacenter.npm_release_support.edits import (
 from org.metadatacenter.npm_release_support.errors import NpmReleaseError, NpmReleaseWait
 from org.metadatacenter.npm_release_support.preflight import NpmReleasePreflight
 from org.metadatacenter.npm_release_support.requests import parse_run_request
-from org.metadatacenter.npm_release_support.route import NpmReleaseRoute
+from org.metadatacenter.npm_release_support.route import PACKAGE_STAGES, NpmReleaseRoute
 from org.metadatacenter.npm_release_support.state import NpmReleaseState
 from org.metadatacenter.npm_release_support.tools import Result, Tools
 
@@ -993,6 +993,26 @@ def test_the_commands_refuse_an_incomplete_request_and_an_abandon_after_merge(tm
     assert state.active()
 
 
+def test_a_run_whose_merged_packages_are_complete_can_be_abandoned(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from org.metadatacenter import npm_release
+
+    monkeypatch.setenv("CEDAR_NPM_RELEASE_STATE_DIR", str(tmp_path / "state"))
+    state = NpmReleaseState(tmp_path / "state")
+    state.start({"id": "run-2", "completed": [], "evidence": {}, "packages": [
+        {"package": "model", "version": "1.0.28", "completed": list(PACKAGE_STAGES), "evidence": {}},
+        {"package": "cee", "version": "2.0.34", "completed": ["prepare", "gate", "commit", "push", "pull-request"],
+         "evidence": {"commit": {"commit": "a" * 40}, "pull-request": {"url": "https://example.test/pull/1"}}}]})
+    result = CliRunner().invoke(npm_release.app, ["abandon", "--reason", "the model needs a fix"])
+    assert result.exit_code == 0, result.output
+    assert "stays released" in result.output
+    assert "revert it on develop" in result.output and "close https://example.test/pull/1" in result.output
+    assert not state.active()
+    run, _ = state.read(include_concluded=True)
+    assert run["conclusion"] == "abandoned" and run["abandonment"]["released"] == ["model"]
+
+
 def test_the_release_command_group_offers_npm():
     from typer.testing import CliRunner
 
@@ -1028,3 +1048,42 @@ def test_a_ced_release_publishes_the_public_package_and_returns_develop_to_its_p
     changelog = git(origin, "show", f"{merge}:CHANGELOG.md")
     assert "## [0.1.0] - " in changelog and "- First public release." in changelog
     assert ("cedar-embeddable-designer", "release-0.1.0") in world.releases
+
+
+def test_packages_advancing_in_parallel_run_their_local_ci_one_at_a_time(world, tmp_path):
+    import threading
+    import time
+
+    from org.metadatacenter.local_ci.run import RepositoryOutcome
+    _make_repository(world.home, world.origins, PACKAGES["ced"], _component_files("cedar-embeddable-designer"))
+    _make_repository(world.home, world.origins, PACKAGES["cetp"], _component_files("cedar-embeddable-term-picker"))
+    state = NpmReleaseState(tmp_path / "state")
+    ced_notes = _notes(tmp_path, "- Designer notes.\n")
+    cetp_notes = tmp_path / "cetp-notes.md"
+    cetp_notes.write_text("- Picker notes.\n")
+    request = parse_run_request(["ced@0.1.0", "cetp@0.1.0"], ["ced@0.1.1", "cetp@0.1.1"], "1.0.28", None,
+                                [f"ced={ced_notes}", f"cetp={cetp_notes}"])
+    run = _run(world, state, request.packages)
+    guard = threading.Lock()
+    active = []
+    overlapped = []
+
+    def local_ci(repository, commit):
+        with guard:
+            active.append(repository)
+            if len(active) > 1:
+                overlapped.append(tuple(active))
+        time.sleep(0.05)
+        with guard:
+            active.remove(repository)
+        return RepositoryOutcome(repository, commit, "passed", "ran locally", "/records/x.json")
+
+    def no_runs(repository, commit, **kwargs):
+        return GithubCIProbe(repository, commit, (), 1)
+
+    route = NpmReleaseRoute(world.home, world, state, reporter=lambda line: None, ci_probe=no_runs,
+                            registry_delays=(0, 0), local_ci=local_ci)
+    finished = route.drive(run)
+
+    assert finished["conclusion"] == "released"
+    assert overlapped == []

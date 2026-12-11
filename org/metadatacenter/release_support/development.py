@@ -12,6 +12,7 @@ import time
 import yaml
 from org.metadatacenter.github_ci import (
     probe_exact_commit, develop_runs, finished_runs, latest_runs_by_name, run_url, GithubCIProbeError,
+    unanswered_workflows,
     LOCAL_CI_STATUS_CONTEXT,
 )
 from org.metadatacenter.release_support.errors import ReleaseError, RetryableReleaseError
@@ -24,6 +25,10 @@ from org.metadatacenter.release_support.policy import (
 from org.metadatacenter.util.InvocationContext import invocation_environment
 
 AGGREGATORS = {'cedar-libraries': 'ci.yml', 'cedar-project': 'ci.yml'}
+# How many times one red run whose every failure came from outside CEDAR is run again. Two
+# reruns absorbed every such failure of the 3.0.5 release; a third attempt that fails the same way
+# is more likely an outage worth a person's attention.
+OUTSIDE_FAULT_RERUNS = 2
 
 _MECHANICAL_FILENAMES = frozenset({
     'pom.xml',
@@ -160,7 +165,8 @@ class DevelopmentVerifier:
             return False
         return True
     def __init__(self, state, *, acceptance=None, runner=None, probe=None, sleeper=time.sleep,
-                 polls=90, delay=20, timeout=1800, clock=time.monotonic, environment=None):
+                 polls=90, delay=20, timeout=1800, clock=time.monotonic, environment=None,
+                 local_ci=None):
         self.state = state
         self.environment = dict(invocation_environment() if environment is None else environment)
         self.acceptance = acceptance or ReleaseAcceptance(state, environment=self.environment)
@@ -168,6 +174,7 @@ class DevelopmentVerifier:
         self.probe = probe or probe_exact_commit
         self.sleeper, self.polls, self.delay = sleeper, polls, delay
         self.timeout, self.clock = timeout, clock
+        self.local_ci = local_ci or self._run_local_ci
 
     @staticmethod
     def _command(*args, **kwargs):
@@ -175,6 +182,31 @@ class DevelopmentVerifier:
             return subprocess.run(*args, **kwargs, timeout=60)
         except subprocess.TimeoutExpired as error:
             raise OSError('GitHub verification request exceeded 60 seconds') from error
+
+    def _run_local_ci(self, repo, revision):
+        from org.metadatacenter.local_ci.gates import cedar_home_from, run_here
+        return run_here(cedar_home_from(self.environment), repo, revision, environment=self.environment,
+                        reporter=lambda line: console.print(f'  {line}', markup=False))
+
+    def _answer_locally(self, evidence, repo, revision, reason):
+        """Run local CI at `revision` because GitHub could not answer for it.
+
+        Returns 'passed' or 'failed' with local CI's detail, or None when local CI does not cover
+        the repository, which leaves the GitHub verdict standing. A local failure is the code's,
+        so it stops the phase like a red GitHub run; a pass answers for the repository.
+        """
+        console.print(f'Development CI: {repo}: {reason}; running its CI here instead', markup=False)
+        outcome = self.local_ci(repo, revision)
+        if outcome is None or outcome.state not in {'passed', 'failed'}:
+            return None
+        evidence.setdefault('localFallbacks', {})[repo] = {
+            'revision': revision, 'reason': reason, 'state': outcome.state, 'detail': outcome.detail,
+            'record': outcome.record_path}
+        if outcome.state == 'passed':
+            evidence['repositories'][repo] = {'revision': revision, 'status': 'local-ci',
+                                              'detail': outcome.detail, 'reason': reason}
+        self.save(evidence)
+        return outcome.state, outcome.detail
 
     def save(self, evidence):
         self.state.update_current_manifest({'developmentVerification': copy.deepcopy(evidence)})
@@ -223,7 +255,8 @@ class DevelopmentVerifier:
                 return local_result
 
         from org.metadatacenter.local_ci.gates import (
-            cedar_home_from, github_failed_to_start, local_answer, rerun)
+            cedar_home_from, github_failed_to_start, github_outside_fault, local_answer, rerun,
+            rerun_failed_jobs)
         cedar_home = cedar_home_from(self.environment)
 
         def check_local(item):
@@ -339,13 +372,17 @@ class DevelopmentVerifier:
                           'status': r.get('status'), 'conclusion': r.get('conclusion')},
                          **({'accepted': True} if accepted_run(repo, r) else {}))
                     for r in latest.values()]}
+                repo_pending, repo_failures, code_failed = [], [], False
+                # Why GitHub cannot answer for this commit, when local CI could answer instead.
+                unanswerable = None
+                cancelled = unanswered_workflows(develop_runs(probe.runs, revision))
+                if cancelled and repo not in AGGREGATORS:
+                    unanswerable = f'GitHub cancelled every run of {", ".join(cancelled)}'
                 if not latest:
-                    pending.append(f'{repo}: waiting for exact-commit CI')
-                if latest and all(passed(repo, r) for r in latest.values()):
-                    complete.add(repo)
+                    repo_pending.append(f'{repo}: waiting for exact-commit CI')
                 for name, run in latest.items():
                     if run.get('status') != 'completed':
-                        pending.append(f'{repo} {name}: {run.get("status")}')
+                        repo_pending.append(f'{repo} {name}: {run.get("status")}')
                     elif not passed(repo, run) and github_failed_to_start(
                             repo, run, runner=self.runner, environment=self.environment):
                         reruns = evidence.setdefault('reruns', {})
@@ -354,9 +391,36 @@ class DevelopmentVerifier:
                                 repo, run.get('id'), runner=self.runner,
                                 environment=self.environment) or 'requested'
                             self.save(evidence)
-                        pending.append(f'{repo} {name}: GitHub failed to start it; rerun requested')
+                        elif repo not in AGGREGATORS:
+                            unanswerable = f'GitHub failed to start {name} again after a rerun'
+                        repo_pending.append(f'{repo} {name}: GitHub failed to start it; rerun requested')
+                    elif not passed(repo, run) and (fault := github_outside_fault(
+                            repo, run, runner=self.runner, environment=self.environment)):
+                        outcome = self._rerun_outside_fault(evidence, repo, name, run, fault, rerun_failed_jobs)
+                        if outcome is None:
+                            repo_pending.append(f'{repo} {name}: {fault}; its failed jobs are running again')
+                        else:
+                            repo_failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)} ({outcome})')
+                            if repo not in AGGREGATORS:
+                                unanswerable = f'{name} on GitHub: {outcome}'
                     elif not passed(repo, run):
-                        failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)}')
+                        repo_failures.append(f'{repo} {name}: {run.get("conclusion")} {run_url(run)}')
+                        code_failed = True
+                if unanswerable and not code_failed:
+                    # Local CI runs every workflow of the repository, so its answer replaces GitHub's
+                    # for all of them. A run that failed in the code is still reported as it is.
+                    local = self._answer_locally(evidence, repo, revision, unanswerable)
+                    if local is not None:
+                        state, detail = local
+                        if state == 'passed':
+                            complete.add(repo)
+                            continue
+                        failures.append(f'{repo}: local CI failed: {detail}')
+                        continue
+                if latest and not repo_pending and not repo_failures:
+                    complete.add(repo)
+                pending.extend(repo_pending)
+                failures.extend(repo_failures)
             self.save(evidence)
             if failures:
                 raise ReleaseError('Next-development CI failed:\n' + '\n'.join(failures))
@@ -374,6 +438,32 @@ class DevelopmentVerifier:
                 timed_wait('ci', self.sleeper, max(0, min(self.delay, deadline - self.clock())))
         raise ReleaseError('Next-development CI is still pending after bounded waiting; '
                            'release resume continues verification without rebuilding or redispatching')
+
+    def _rerun_outside_fault(self, evidence, repo, name, run, fault, rerun_failed_jobs):
+        """Run a red run's failed jobs again when every failure came from outside CEDAR.
+
+        Each run is rerun at most OUTSIDE_FAULT_RERUNS times, once per failed attempt, and the
+        ledger records every request so a resumed release neither repeats one nor exceeds the
+        bound. Returns None while a rerun is requested or running, else why the run stays red.
+        """
+        reruns = evidence.setdefault('outsideFaultReruns', {})
+        entry = reruns.setdefault(str(run.get('id')), {'repository': repo, 'workflow': name, 'requests': []})
+        attempt = str(run.get('run_attempt') or 1)
+        if any(request['afterAttempt'] == attempt for request in entry['requests']):
+            return None
+        if len(entry['requests']) >= OUTSIDE_FAULT_RERUNS:
+            return f'{fault}; still failing after {len(entry["requests"])} reruns'
+        refusal = rerun_failed_jobs(repo, run.get('id'), runner=self.runner, environment=self.environment)
+        entry['requests'].append({'afterAttempt': attempt, 'reason': fault,
+                                  'requestedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
+                                  **({'refusal': refusal} if refusal else {})})
+        self.save(evidence)
+        if refusal:
+            return f'{fault}; GitHub refused the rerun: {refusal}'
+        console.print(f'Development CI: {repo} {name} failed outside CEDAR ({fault}); '
+                      f'running its failed jobs again ({len(entry["requests"])} of {OUTSIDE_FAULT_RERUNS})',
+                      markup=False)
+        return None
 
     def _try_local_version_bump_verification(self, manifest, workspace, records, development_only, evidence):
         """Fast-path mechanical next-development version bumps via local cedar-project + commit statuses.

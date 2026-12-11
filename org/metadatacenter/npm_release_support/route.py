@@ -115,6 +115,9 @@ class NpmReleaseRoute:
         self.state = state
         self._raw_report = reporter
         self._lock = threading.RLock()
+        # Packages advance in parallel, but their local CI runs one at a time: three browser
+        # suites at once starve each other, and on 2026-12-10 CEE's visual suite failed that way.
+        self._local_ci_lock = threading.Lock()
         self.ci_poll_seconds = ci_poll_seconds
         self.ci_timeout_seconds = ci_timeout_seconds
         self.registry_delays = registry_delays
@@ -326,34 +329,8 @@ class NpmReleaseRoute:
 
     def _run_local_ci(self, repository: str, commit: str):
         """Run the repository's CI here at `commit` (reusing exact passing evidence); None if uncovered."""
-        from org.metadatacenter.local_ci import evidence as local_evidence
-        from org.metadatacenter.local_ci.coverage import repository_coverage
-        from org.metadatacenter.local_ci.errors import LocalCIError
-        from org.metadatacenter.local_ci.registry import load_registry
-        from org.metadatacenter.local_ci.run import RepositoryOutcome, run as run_local_ci
-        try:
-            registry = load_registry(self.home)
-        except LocalCIError:
-            return None
-        if registry.entry(repository) is None:
-            return None
-        if not repository_coverage(self.home, repository, commit, registry).covered:
-            return None
-        env = dict(self.tools.environment)
-        existing = local_evidence.verdict(
-            self.home, repository, commit, registry=registry, environment=env, read_status=False,
-        )
-        if existing.green:
-            record_path = local_evidence.evidence_path(repository, commit, env)
-            status = local_evidence.publish_record(self.home, repository, commit, registry, environment=env)
-            return RepositoryOutcome(
-                repository, commit, "passed", f"reused exact local CI record ({existing.detail})",
-                str(record_path), status=status if isinstance(status, dict) else None,
-            )
-        [outcome] = run_local_ci(self.home, [repository], revisions={repository: commit},
-                                 reporter=lambda line: None,
-                                 source_environment=env)
-        return outcome
+        from org.metadatacenter.local_ci.gates import run_here
+        return run_here(self.home, repository, commit, environment=self.tools.environment)
 
     def _probe_once(self, repository: str, commit: str):
         """Probe exact-SHA workflows once with zero indexing retries when supported by `ci_probe`."""
@@ -462,8 +439,14 @@ class NpmReleaseRoute:
         )
         if already_green is not None:
             return already_green
-        self.report(f"  running {label} CI locally on {commit[:8]}")
-        outcome = self.local_ci(definition.repository, commit)
+        if not self._local_ci_lock.acquire(blocking=False):
+            self.report(f"  waiting for another package's local CI before running {label} CI")
+            self._local_ci_lock.acquire()
+        try:
+            self.report(f"  running {label} CI locally on {commit[:8]}")
+            outcome = self.local_ci(definition.repository, commit)
+        finally:
+            self._local_ci_lock.release()
         if outcome is not None:
             if outcome.state != "passed":
                 raise NpmReleaseError(

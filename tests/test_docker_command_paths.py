@@ -68,6 +68,41 @@ class DockerCommandPathsTest(unittest.TestCase):
             self.assertEqual(1, images.build_images(['cedar-server-repo']))
             execute.assert_not_called()
 
+    def _build_with(self, outputs, images_to_build):
+        from org.metadatacenter.docker_support import images
+        with patch.object(images, 'invocation_environment', return_value={}), \
+             patch.object(DockerImages, 'manifest', return_value=([], '2.9.3-dev.20260824.1847', 'example')), \
+             patch.object(DockerImages, 'base_image_prefix', return_value='example/internal'), \
+             patch.object(DockerImages, 'build_home', return_value='/tmp/build'), \
+             patch.object(DockerImages, 'server_versions', return_value={}), \
+             patch.object(DockerImages, 'source_revision', return_value=None), \
+             patch.object(DockerImages, 'reference', side_effect=lambda image, *rest: f'example/{image}:test'), \
+             patch.object(images, '_sleep') as sleep, \
+             patch.object(images.Worker, 'execute_generic_shell_commands', side_effect=outputs) as execute:
+            code = images.build_images(images_to_build, train='2.9.3-dev.20260824.1847')
+        return code, [call.args[0][0] for call in execute.call_args_list], [call.args[0] for call in sleep.call_args_list]
+
+    def test_an_image_that_failed_on_a_download_outside_cedar_is_built_again(self):
+        checksum = CommandOutput(['==> cedar-server-repo', 'done', '==> cedar-server-messaging',
+                                  '#16 63.54 org.eclipse.aether.transfer.ChecksumFailureException: Checksum',
+                                  'Build failed: cedar-server-messaging'], 1)
+        code, scripts, pauses = self._build_with(
+            [checksum, CommandOutput(['==> cedar-server-messaging', 'All requested images built.'], 0)],
+            ['cedar-server-repo', 'cedar-server-messaging'])
+        self.assertEqual((0, [60]), (code, pauses))
+        self.assertIn('==> cedar-server-repo', scripts[0])
+        self.assertNotIn('==> cedar-server-repo', scripts[1])
+        self.assertIn('==> cedar-server-messaging', scripts[1])
+
+    def test_a_download_failure_is_retried_twice_and_a_build_failure_never(self):
+        failing = CommandOutput(['==> cedar-server-repo', 'status code: 429, reason phrase: Too Many Requests',
+                                 'Build failed: cedar-server-repo'], 1)
+        code, scripts, pauses = self._build_with([failing] * 3, ['cedar-server-repo'])
+        self.assertEqual((1, 3, [60, 180]), (code, len(scripts), pauses))
+        broken = CommandOutput(['==> cedar-server-repo', '[ERROR] COMPILATION ERROR', 'Build failed'], 1)
+        code, scripts, pauses = self._build_with([broken], ['cedar-server-repo'])
+        self.assertEqual((1, 1, []), (code, len(scripts), pauses))
+
     def test_server_versions_allow_the_train_manifest_to_override_frontend_pins(self):
         with patch.object(DockerImages, '_manifest_path', return_value='/tmp/cedar-images-base.sh'):
             with patch('builtins.open', unittest.mock.mock_open(
