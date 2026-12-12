@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -527,6 +529,27 @@ def _read_json(path):
 # Carrying it out
 
 
+def _repoint_with_isolated_lock(manifest, dependency, package, target, run):
+    """npm 11 rewrites node_modules/.package-lock.json even with --package-lock-only.
+
+    Resolve the registry pin away from the live reactor install. Keep the project's
+    registry settings and existing resolutions, and only copy back a successful pair.
+    """
+    directory = manifest.parent
+    with tempfile.TemporaryDirectory(prefix="cedar-pin-") as scratch:
+        work = Path(scratch)
+        for name in ("package.json", "package-lock.json", ".npmrc"):
+            if (directory / name).is_file():
+                shutil.copyfile(directory / name, work / name)
+        _repoint(work / "package.json", dependency, package, target)
+        run(work, ["npm", "install", "--package-lock-only", "--ignore-scripts"])
+        lock = work / "package-lock.json"
+        if not lock.is_file():
+            raise ComponentPinError(f"npm produced no lock for {manifest}")
+        shutil.copyfile(lock, directory / lock.name)
+        shutil.copyfile(work / "package.json", manifest)
+
+
 def _apply(cedar_home, plans, run=None):
     """Publish each component that has moved, then repoint every consumer that follows it.
 
@@ -566,13 +589,13 @@ def _apply(cedar_home, plans, run=None):
             record["files"].update(path for path in (consumer.manifest, consumer.lock) if path)
             record["pins"][item.package.rsplit("/", 1)[-1]] = item.target
             consumer_directory = Path(cedar_home) / consumer.repository
-            _repoint(consumer_directory / consumer.manifest, consumer.dependency,
-                     item.package, item.target)
-            install = ["npm", "install"]
+            manifest = consumer_directory / consumer.manifest
             if preserve_runtime:
-                install.extend(["--package-lock-only", "--ignore-scripts"])
-            run((consumer_directory / consumer.manifest).parent, install)
-            if consumer.restage and not preserve_runtime:
+                _repoint_with_isolated_lock(manifest, consumer.dependency, item.package, item.target, run)
+                continue
+            _repoint(manifest, consumer.dependency, item.package, item.target)
+            run(manifest.parent, ["npm", "install"])
+            if consumer.restage:
                 run(consumer_directory, list(consumer.restage))
     if preserve_runtime:
         console.print("Active development reactor preserved; pins updated without replacing installed or served bundles.")
