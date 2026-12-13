@@ -248,16 +248,57 @@ class WorkspaceTest(unittest.TestCase):
     def test_pin_updates_preserve_an_active_development_reactor(self):
         (self.root / '.reactor').mkdir()
         (self.root / '.reactor/runtime.json').write_text('{"packages": {}}')
+        hidden = self.host / 'node_modules/.package-lock.json'
+        hidden.parent.mkdir()
+        hidden.write_text('reactor install')
+        lock = self.host / 'package-lock.json'
+        lock.write_text('original resolutions')
+        (self.host / '.npmrc').write_text('ignore-scripts=true')
         commands = []
+        plans = plan(str(self.root))
+
+        def run(directory, command):
+            commands.append((directory, command))
+            if command[:2] != ['npm', 'install']:
+                return
+            self.assertEqual(['--package-lock-only', '--ignore-scripts'], command[2:])
+            self.assertNotEqual(self.host, directory)
+            self.assertEqual('ignore-scripts=true', (directory / '.npmrc').read_text())
+            self.assertEqual('original resolutions', (directory / 'package-lock.json').read_text())
+            self.assertIn(plans[0].target, (directory / 'package.json').read_text())
+            # npm 11 also writes the hidden lock in this mode.
+            (directory / 'node_modules').mkdir(exist_ok=True)
+            (directory / 'node_modules/.package-lock.json').write_text('registry install')
+            (directory / 'package-lock.json').write_text('new resolutions')
+
         with patch.object(component_pins, 'console'), patch.object(
             component_pins, 'invocation_environment', return_value={'CEDAR_PROFILE': 'develop'}
         ):
-            _apply(str(self.root), plan(str(self.root)), run=lambda d, c: commands.append((d, c)))
-        self.assertIn((self.host, ['npm', 'install', '--package-lock-only', '--ignore-scripts']), commands)
+            _apply(str(self.root), plans, run=run)
+        self.assertEqual('reactor install', hidden.read_text())
+        self.assertEqual('new resolutions', lock.read_text())
+        self.assertIn(plans[0].target, (self.host / 'package.json').read_text())
         self.assertNotIn((self.host, ['npm', 'install']), commands)
         self.assertNotIn((self.host, ['npm', 'run', 'prepare:components']), commands)
         self.assertLess(commands.index((self.component, ['npm', 'ci'])),
                         commands.index((self.component, ['npm', 'run', 'dist'])))
+
+    def test_failed_registry_resolution_preserves_the_consumer_manifest_and_lock(self):
+        manifest = self.host / 'package.json'
+        before = manifest.read_bytes()
+        lock = self.host / 'package-lock.json'
+        lock.write_text('original resolutions')
+
+        def fail(directory, command):
+            (directory / 'package-lock.json').write_text('partial')
+            raise ComponentPinError('offline')
+
+        with self.assertRaisesRegex(ComponentPinError, 'offline'):
+            component_pins._repoint_with_isolated_lock(
+                manifest, 'cedar-embeddable-designer', '@org.metadatacenter/cedar-embeddable-designer',
+                '1.0.0', fail)
+        self.assertEqual(before, manifest.read_bytes())
+        self.assertEqual('original resolutions', lock.read_text())
 
     def test_server_publication_does_not_use_a_development_reactor_marker(self):
         (self.root / '.reactor').mkdir()

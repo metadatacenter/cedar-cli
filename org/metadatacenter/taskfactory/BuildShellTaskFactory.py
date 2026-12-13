@@ -1,3 +1,6 @@
+from pathlib import Path
+import shlex
+
 from org.metadatacenter.util.InvocationContext import current_context
 from org.metadatacenter.model.PlanTask import PlanTask
 from org.metadatacenter.model.Repo import Repo
@@ -11,8 +14,17 @@ class BuildShellTaskFactory:
 
     @staticmethod
     def maven_command():
-        threads = current_context().settings.maven_threads
-        return './mvnw clean install' + (f' -T {threads}' if threads > 1 else '')
+        context = current_context()
+        threads = context.settings.maven_threads
+        command = './mvnw clean install' + (f' -T {threads}' if threads > 1 else '')
+        # Scope the override to local installs. CI, train and publication commands
+        # supply their own settings and must not inherit a workstation's choice.
+        settings = context.environment.get('CEDAR_MAVEN_BUILD_SETTINGS')
+        if settings:
+            if not Path(settings).is_absolute() or not Path(settings).is_file():
+                raise ValueError('CEDAR_MAVEN_BUILD_SETTINGS must name an existing absolute settings file')
+            command += ' --settings ' + shlex.quote(settings)
+        return command
 
     @classmethod
     def maven_clean_install(cls, repo: Repo) -> PlanTask:

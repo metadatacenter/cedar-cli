@@ -1087,3 +1087,24 @@ def test_packages_advancing_in_parallel_run_their_local_ci_one_at_a_time(world, 
 
     assert finished["conclusion"] == "released"
     assert overlapped == []
+
+
+def test_verify_retries_a_404_tarball_until_npmjs_serves_it(world, tmp_path):
+    _make_repository(world.home, world.origins, PACKAGES["model"], _model_files())
+    state = NpmReleaseState(tmp_path / "state")
+    request = parse_run_request(["model@1.0.28"], ["model@1.0.29"], None, None, [])
+    run = _run(world, state, request.packages)
+    real_download = world.download
+    attempts = {"count": 0}
+
+    def flaky_download(url):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise NpmReleaseError(f"cannot download {url}: HTTP Error 404: Not Found")
+        return real_download(url)
+
+    world.download = flaky_download
+    finished = _route(world, state).drive(run)
+
+    assert finished["conclusion"] == "released"
+    assert attempts["count"] == 2

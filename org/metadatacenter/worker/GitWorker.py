@@ -1,4 +1,5 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment
+import os
 import subprocess
 from pathlib import PurePosixPath
 
@@ -74,6 +75,17 @@ class GitWorker(Worker):
         return active_repos
 
     @staticmethod
+    def workspace_repos():
+        """The platform's repositories, then each companion checkout present on this host.
+
+        A companion not cloned on this host is left out rather than reported as an error, because
+        the platform runs without it.
+        """
+        companions = [repo for repo in GlobalContext.repos.get_companions()
+                      if os.path.isdir(Util.get_wd(repo))]
+        return GlobalContext.repos.get_list_top() + companions
+
+    @staticmethod
     def execute_shell_on_all_repos_with_table(command_list=None,
                                               cwd_is_home=False,
                                               headers=None,
@@ -142,6 +154,7 @@ class GitWorker(Worker):
     def branch(self):
         return self.execute_shell_on_all_repos_with_table(
             command_list=["git rev-parse --abbrev-ref HEAD"],
+            repo_list=self.workspace_repos(),
             headers=["Repo", "Branch", "Error"],
             show_lines=False,
             status_line="Checking",
@@ -150,18 +163,21 @@ class GitWorker(Worker):
     def pull(self):
         return self.execute_shell_on_all_repos_with_table(
             command_list=["git pull"],
+            repo_list=self.workspace_repos(),
             status_line="Pulling",
         )
 
     def fetch(self):
         return self.execute_shell_on_all_repos_with_table(
             command_list=["git fetch"],
+            repo_list=self.workspace_repos(),
             status_line="Fetching",
         )
 
     def _status(self):
         result = self.execute_shell_on_all_repos_with_table(
             command_list=["git status"],
+            repo_list=self.workspace_repos(),
         )
         return result, self.render_status_table(result)
 
@@ -262,6 +278,7 @@ class GitWorker(Worker):
         return self.execute_shell_on_all_repos_with_table(
             status_line="Checking remote",
             command_list=["git remote -v"],
+            repo_list=self.workspace_repos(),
         )
 
     def list_tag(self):

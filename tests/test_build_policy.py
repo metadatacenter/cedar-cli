@@ -1,5 +1,6 @@
 from contextlib import ExitStack, nullcontext
 import re
+import shlex
 import os
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ from org.metadatacenter.model.Plan import Plan
 from org.metadatacenter.model.PlanTask import PlanTask
 from org.metadatacenter.model.TaskType import TaskType
 from org.metadatacenter.taskexecutor.ShellTaskExecutor import ShellTaskExecutor
+from org.metadatacenter.taskfactory.BuildShellTaskFactory import BuildShellTaskFactory
 from org.metadatacenter.util.GlobalContext import GlobalContext
 from org.metadatacenter.util.Util import Util
 
@@ -59,6 +61,23 @@ class BuildPolicyTest(unittest.TestCase):
                 'from org.metadatacenter.release_support import policy'],
                 env={**os.environ, 'CEDAR_HOME':home}, text=True, capture_output=True)
         self.assertEqual(0,result.returncode,result.stderr)
+
+    def test_local_maven_settings_are_opt_in_and_quoted_for_install_only(self):
+        with tempfile.TemporaryDirectory() as home, use_context(InvocationContext(environment={})) as context:
+            context.settings.maven_threads = 2
+            base = './mvnw clean install -T 2'
+            self.assertEqual(base, BuildShellTaskFactory.maven_command())
+            path = Path(home) / "developer's settings $(ignored).xml"
+            path.write_text('<settings/>')
+            context.environment['CEDAR_MAVEN_BUILD_SETTINGS'] = str(path)
+            for install, suffix in [(BuildShellTaskFactory.maven_clean_install, []),
+                                    (BuildShellTaskFactory.maven_clean_install_skip_tests, ['-DskipTests'])]:
+                self.assertEqual(shlex.split(base) + ['--settings', str(path)] + suffix,
+                                 shlex.split(install(Mock()).command_list[0]))
+            for invalid in ('relative.xml', str(Path(home) / 'missing'), home):
+                context.environment['CEDAR_MAVEN_BUILD_SETTINGS'] = invalid
+                with self.assertRaisesRegex(ValueError, 'CEDAR_MAVEN_BUILD_SETTINGS'):
+                    BuildShellTaskFactory.maven_command()
 
     @patch.object(build.plan_executor, "execute")
     def test_java_build_runs_tests_by_default(self, execute):
@@ -381,7 +400,6 @@ class BuildPolicyTest(unittest.TestCase):
 
     @staticmethod
     def maven_with_libraries():
-        from org.metadatacenter.taskfactory.BuildShellTaskFactory import BuildShellTaskFactory
         return BuildShellTaskFactory.maven_command().replace(
             "./mvnw clean install", "./mvnw clean install -Plibraries", 1)
 

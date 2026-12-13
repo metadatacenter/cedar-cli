@@ -64,7 +64,7 @@ def run_here(cedar_home, repository: str, revision: str, *, environment=None, re
     from org.metadatacenter.local_ci import evidence as local_evidence
     from org.metadatacenter.local_ci.coverage import repository_coverage
     from org.metadatacenter.local_ci.registry import load_registry
-    from org.metadatacenter.local_ci.run import RepositoryOutcome, run as run_local_ci
+    from org.metadatacenter.local_ci.run import RepositoryOutcome, resolve_revision, run as run_local_ci
     if not cedar_home:
         return None
     cedar_home = Path(cedar_home)
@@ -74,7 +74,12 @@ def run_here(cedar_home, repository: str, revision: str, *, environment=None, re
         return None
     if registry.entry(repository) is None:
         return None
-    if not repository_coverage(cedar_home, repository, revision, registry).covered:
+    branch = registry.branch(repository)
+    try:
+        revision = resolve_revision(cedar_home, repository, revision, branch)
+    except LocalCIError:
+        return None
+    if not repository_coverage(cedar_home, repository, revision, registry, branch=branch).covered:
         return None
     env = dict(environment or {})
     existing = local_evidence.verdict(cedar_home, repository, revision, registry=registry,

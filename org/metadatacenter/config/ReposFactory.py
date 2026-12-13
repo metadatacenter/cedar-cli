@@ -217,4 +217,15 @@ class ReposFactory:
 
         repos.add_repo(Repo("cedar-cli", RepoType.PYTHON, []))
 
+        # The MCP servers live under $CEDAR_HOME/mcp, are built with Maven on their own and track
+        # main rather than develop, so no build, version check or release includes them. The smoke
+        # gate runs the REST MCP's jar and the design-token check reads the CEE MCP's vendored
+        # stylesheets, though, so a pull that leaves them behind fails both. Companions are visited
+        # by the git commands that only inspect or fast-forward a checkout, and by no other.
+        mcp = Repo("mcp", RepoType.MISC, [])
+        for name in ("bioportal-term-mcp", "cedar-artifact-mcp", "cedar-artifact-rest-mcp", "cedar-cee-mcp"):
+            server = Repo(name, RepoType.MISC, [])
+            mcp.add_sub_repo(server)
+            repos.add_companion(server)
+
         return repos
