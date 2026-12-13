@@ -810,6 +810,7 @@ class ReactorReadinessOriginTest(unittest.TestCase):
         with use_context(InvocationContext(environment=dict(os.environ))), \
              patch("org.metadatacenter.frontend_inventory.inventory", return_value=inventory()), \
              patch.object(build, "check_design_tokens", return_value=0), \
+             patch("org.metadatacenter.backend_freshness.settle_backend", return_value=0), \
              patch.object(build, "execute_build", return_value=selection), \
              patch.object(cee_demos, "check_selection"), \
              patch.object(build.reactor, "activate_runtime"), \

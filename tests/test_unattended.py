@@ -68,6 +68,24 @@ def test_red_ci_refuses_and_running_ci_is_waited_for():
         ("fail", "cedar-cli CI"), ("note", "cedar-bridging Build"), ("note", "cedar-x")]
 
 
+def test_contracts_that_have_not_checked_the_heads_refuse_and_running_ones_are_waited_for():
+    from org.metadatacenter.train_support.contracts import ContractVerdict
+    verdicts = [
+        ContractVerdict("cedar-project", "error-prone.yml", "stale",
+                        "error-prone.yml last ran 2026-12-12, before pushes to cedar-terminology-server"),
+        ContractVerdict("cedar-design-tokens", "consumers.yml", "pending", "consumers.yml is in_progress"),
+        ContractVerdict("cedar-design-tokens", "token-readers.yml", "red", "token-readers.yml concluded failure",
+                        "https://example/2"),
+        ContractVerdict("cedar-x", "green.yml", "green", "covers all 2 consumers"),
+    ]
+    findings = unattended.contract_findings(verdicts)
+    assert [(f.severity, f.message.split(":")[0]) for f in findings] == [
+        ("fail", "cedar-project error-prone.yml"), ("note", "cedar-design-tokens consumers.yml"),
+        ("fail", "cedar-design-tokens token-readers.yml")]
+    assert "cedarcli check ci --dispatch-stale-contracts" in findings[0].message
+    assert findings[2].message.endswith("(https://example/2)")
+
+
 def test_missing_credentials_refuse(tmp_path):
     def runner(command, **kwargs):
         if command[0] == "gh":

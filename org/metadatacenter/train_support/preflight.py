@@ -316,6 +316,121 @@ def _anonymous_source_readability_preflight(source=None, max_workers=12):
             + '; '.join(findings))
 
 
+def _terminology_fixture_preflight():
+    """Require the fresh-stack terminology fixture to be the archive its installer accepts.
+
+    Docker verification installs the fixture into the stack's empty store an hour into a train,
+    and its installer refuses an archive whose digest is not the one recorded beside it. Whether
+    the archive opens with the server's current store schema is the terminology server's CI
+    contract, asked in the remote phase.
+    """
+    cedar_home = Util.cedar_home or invocation_environment().get('CEDAR_HOME')
+    if not cedar_home:
+        raise ValueError('CEDAR_HOME is not set')
+    tool = Path(cedar_home) / 'cedar-development' / 'ops' / 'terminology' / 'terminology_fixture.py'
+    if not tool.is_file():
+        raise ValueError(f'terminology fixture tool is missing: {tool}')
+    try:
+        result = subprocess.run(
+            [sys.executable, str(tool), 'verify'],
+            text=True, capture_output=True, check=False, env=invocation_environment(),
+        )
+    except OSError as error:
+        raise ValueError(f'cannot run the terminology fixture check: {error}') from error
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise ValueError(
+            "Docker verification would refuse the fresh-stack terminology fixture"
+            + (f': {detail[-1]}' if detail else '')
+            + '. Restore the archive from develop, or rebuild it with '
+            'ops/terminology/terminology_fixture.py build and record the digest it prints')
+
+
+# The MCP server whose jar Docker verification builds before the smoke tiers run it.
+REST_MCP = smoke_gate.REST_MCP
+MCP_BRANCH = 'main'
+
+
+def _mcp_sources_preflight():
+    """Require every MCP server Docker verification clones to be readable as it clones them.
+
+    The MCP servers sit outside the train, so Docker verification clones each at its own main
+    head, anonymously, an hour in. The probe is the verification's own code, so the two cannot
+    disagree about which repositories it reads. Returns each repository's head.
+    """
+    cedar_home = Util.cedar_home or invocation_environment().get('CEDAR_HOME')
+    if not cedar_home:
+        raise ValueError('CEDAR_HOME is not set')
+    tool = Path(cedar_home) / 'cedar-development' / 'ops' / 'build' / 'docker_acceptance.py'
+    if not tool.is_file():
+        raise ValueError(f'Docker verification tool is missing: {tool}')
+    try:
+        result = subprocess.run(
+            [sys.executable, str(tool), 'probe-smoke-sources'],
+            text=True, capture_output=True, check=False,
+            env=_credential_free_environment(),
+        )
+    except OSError as error:
+        raise ValueError(f'cannot run the MCP source probe: {error}') from error
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise ValueError(
+            (detail[-1].removeprefix('ERROR: ') if detail else 'the MCP source probe failed')
+            + '. Make each repository public with a main branch before dispatching')
+    heads = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[0] == 'OK':
+            heads[parts[1]] = parts[3]
+    if REST_MCP not in heads:
+        raise ValueError(f'the MCP source probe did not report {REST_MCP}, whose jar Docker verification builds')
+    _output_component.console.print(
+        f'  [green]OK[/green] {len(heads)} MCP servers readable anonymously at {MCP_BRANCH}')
+    return heads
+
+
+def _mcp_ci_preflight(heads, runner=None):
+    """Require green CI at the main head of the MCP server whose jar Docker verification builds.
+
+    Docker verification builds that jar with the train's Maven settings after the stack has
+    started, so a head that does not compile, or whose dependencies do not resolve, fails the
+    train in its last step. The repository's own CI answers the same question at the same commit.
+    """
+    from org.metadatacenter.github_ci import (
+        DEVELOP_EVENTS, GREEN_CONCLUSIONS, GithubCIProbeError, finished_runs,
+        latest_runs_by_name, probe_exact_commit, run_url,
+    )
+    revision = heads[REST_MCP]
+    try:
+        probe = probe_exact_commit(REST_MCP, revision, runner=runner,
+                                   environment=invocation_environment())
+    except GithubCIProbeError as error:
+        raise ValueError(str(error)) from error
+    runs = [run for run in probe.runs
+            if isinstance(run, dict) and run.get('head_sha') == revision
+            and run.get('head_branch') == MCP_BRANCH and run.get('event') in DEVELOP_EVENTS]
+    latest = latest_runs_by_name(finished_runs(runs))
+    where = f'{REST_MCP} {MCP_BRANCH} {revision[:8]}'
+    if not latest:
+        raise ValueError(
+            f'Docker verification builds {where}, and no CI run has answered for it. Run its CI with '
+            f'gh workflow run ci.yml --repo metadatacenter/{REST_MCP} --ref {MCP_BRANCH}, '
+            'and dispatch when it passes')
+    pending = [name for name, run in latest.items() if run.get('status') != 'completed']
+    failed = [f'{name} concluded {run.get("conclusion")} ({run_url(run)})'
+              for name, run in latest.items()
+              if run.get('status') == 'completed' and run.get('conclusion') not in GREEN_CONCLUSIONS]
+    if failed:
+        raise ValueError(
+            f'Docker verification builds {where}, whose CI is red: ' + '; '.join(failed)
+            + f'. Fix {MCP_BRANCH}, or rerun the run if its failure was transient')
+    if pending:
+        raise ValueError(
+            f'Docker verification builds {where}, whose CI is still running: ' + ', '.join(pending)
+            + '. Dispatch when it passes')
+    _output_component.console.print(f'  [green]OK[/green] {where} CI')
+
+
 def _local_configuration_preflight():
     cedar_home = Util.cedar_home or invocation_environment().get('CEDAR_HOME')
     if not cedar_home:
@@ -494,6 +609,7 @@ def _preflight(selected, resume, rehearsal=False, *, skip_local_smoke=False):
     settle(_npm_configuration_preflight)
     settle(_packaging_preflight)
     settle(_report_wrapper_preflight)
+    settle(_terminology_fixture_preflight)
     if findings and not rehearsal:
         raise ValueError(_preflight_failure(findings, remote_checked=False))
 
@@ -516,9 +632,12 @@ def _preflight(selected, resume, rehearsal=False, *, skip_local_smoke=False):
     else:
         settle(_smoke_gate_preflight, source)
     settle(_anonymous_source_readability_preflight, source)
+    mcp_heads, mcp_readable = settle(_mcp_sources_preflight)
     if github_ready:
         settle(_source_ci_preflight, source)
         settle(_contract_preflight)
+        if mcp_readable:
+            settle(_mcp_ci_preflight, mcp_heads)
     settle(_publication_targets_preflight)
     _ci_env_preflight()
     _test_tag_preflight()

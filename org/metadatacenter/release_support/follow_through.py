@@ -78,7 +78,7 @@ def run_follow_through(cedar_home: Path, release_version: str, steps, *, start: 
         if step.name == "baselines":
             code = _refresh_baselines(cedar_home, release_version, run, git, say)
         elif step.name == "keycloak":
-            code = _refresh_keycloak(run, keycloak, say)
+            code = refresh_keycloak(run, keycloak, say)
         else:
             code = run(list(step.arguments))
         if code and step.advisory:
@@ -169,7 +169,7 @@ class KeycloakWait:
         return self._until(self._realm_answers, self.start_seconds)
 
 
-def _refresh_keycloak(run, keycloak, say) -> int:
+def refresh_keycloak(run, keycloak, say) -> int:
     """Put the listener the Java build produced into Keycloak, and restart Keycloak on it.
 
     A release's Java build produces a new listener, but Keycloak keeps running the one it was

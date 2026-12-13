@@ -31,6 +31,29 @@ READERS_WORKFLOW = """
 """
 
 
+ERROR_PRONE_WORKFLOW = """
+      - name: Check out cedar-parent
+        uses: actions/checkout@v7
+        with:
+          repository: metadatacenter/cedar-parent
+          ref: develop
+          path: cedar-parent
+
+      - name: Check out cedar-project
+        uses: actions/checkout@v7
+        with:
+          path: cedar-project
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+
+      - name: Check out cedar-terminology-server
+        uses: actions/checkout@v7
+        with:
+          repository: metadatacenter/cedar-terminology-server
+          ref: develop
+          path: cedar-terminology-server
+"""
+
+
 class FakeGithub:
     """Answer `gh api` routes from a table, and record `gh workflow run` dispatches."""
 
@@ -82,6 +105,18 @@ class ContractConsumersTest(unittest.TestCase):
             [("cedar-embeddable-editor", "develop"), ("cedar-embeddable-designer", "develop"),
              ("cedar-workspace", "develop"), ("cedar-cee-mcp", "main")],
             contract_consumers(READERS_WORKFLOW))
+
+    def test_checkout_steps_with_a_repository_and_ref_are_consumers(self):
+        # The workflow's own repository is checked out without `repository:`: the run's head
+        # already identifies it.
+        self.assertEqual(
+            [("cedar-parent", "develop"), ("cedar-terminology-server", "develop")],
+            contract_consumers(ERROR_PRONE_WORKFLOW))
+
+    def test_the_estate_wide_error_prone_run_is_a_contract(self):
+        # Release 3.0.7 found NullAway errors committed to the terminology server only when its
+        # own push to cedar-project ran this workflow.
+        self.assertIn(("cedar-project", "error-prone.yml"), contracts.CONTRACT_WORKFLOWS)
 
 
 class ContractVerdictTest(unittest.TestCase):
@@ -182,3 +217,98 @@ class ContractGateTest(unittest.TestCase):
         self.assertIn("Cross-repository contracts at develop", output)
         self.assertIn("cedar-design-tokens consumers.yml: dispatched", output)
         self.assertIn("1 contract(s) do not cover their consumers", output)
+
+
+TERMINOLOGY_CI_WORKFLOW = """
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Check out cedar-development for the e2e terminology fixture
+        uses: actions/checkout@v7
+        with:
+          repository: metadatacenter/cedar-development
+          ref: develop
+          path: cedar-development
+          sparse-checkout: ops/e2e/fixtures
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+"""
+
+
+def fixture_routes(*, fixture_pushed, files=None):
+    """Routes for the terminology server's CI at develop `t…`, whose run started at 10:00, and the
+    newest cedar-development commit that changed the fixture directory, pushed at `fixture_pushed`."""
+    head, fixture = "t" * 40, "f" * 40
+    routes = {
+        "repos/metadatacenter/cedar-terminology-server/commits/develop": {"sha": head},
+        f"repos/metadatacenter/cedar-terminology-server/contents/.github/workflows/ci.yml?ref={head}":
+            {"content": base64.b64encode(TERMINOLOGY_CI_WORKFLOW.encode()).decode()},
+        "repos/metadatacenter/cedar-terminology-server/actions/workflows/ci.yml/runs"
+        "?branch=develop&per_page=20": {"workflow_runs": [{
+            "head_sha": head, "event": "push", "status": "completed", "conclusion": "success",
+            "created_at": "2026-12-13T10:00:00Z", "html_url": "https://github.example/runs/2"}]},
+        "repos/metadatacenter/cedar-development/commits?sha=develop&path=ops/e2e/fixtures&per_page=1": [{
+            "sha": fixture, "commit": {"committer": {"date": "2026-12-13T09:00:00Z"}}}],
+        f"repos/metadatacenter/cedar-development/actions/runs?head_sha={fixture}&per_page=50": {
+            "workflow_runs": [{"event": "push", "created_at": fixture_pushed}]},
+        "repos/metadatacenter/cedar-development/commits?sha=develop&since=2026-12-13T10:00:00Z"
+        "&path=ops/e2e/fixtures&per_page=20": [{"sha": fixture}],
+        f"repos/metadatacenter/cedar-development/commits/{fixture}": {"files": files or [
+            {"filename": "ops/e2e/fixtures/cedar-term-fixture.tar.gz"},
+            {"filename": "ops/terminology/terminology_fixture.py", "patch": "@@\n-a\n+b"}]},
+    }
+    return routes
+
+
+class SparseConsumerTest(unittest.TestCase):
+    def test_a_sparse_checkout_names_the_paths_the_contract_reads(self):
+        self.assertEqual([("cedar-development", "develop")], contract_consumers(TERMINOLOGY_CI_WORKFLOW))
+        self.assertEqual({"cedar-development": ("ops/e2e/fixtures",)},
+                         contracts.contract_consumer_paths(TERMINOLOGY_CI_WORKFLOW))
+
+    def test_a_block_of_sparse_paths_and_a_whole_checkout(self):
+        text = TERMINOLOGY_CI_WORKFLOW.replace(
+            "sparse-checkout: ops/e2e/fixtures",
+            "sparse-checkout: |\n            ops/e2e/fixtures\n            ops/terminology/")
+        self.assertEqual({"cedar-development": ("ops/e2e/fixtures", "ops/terminology")},
+                         contracts.contract_consumer_paths(text))
+        self.assertEqual({}, contracts.contract_consumer_paths(ERROR_PRONE_WORKFLOW))
+
+    def test_the_terminology_server_s_fixture_check_is_a_contract(self):
+        # Release 3.0.7's train failed its Docker verification on a fixture that predated the
+        # store schema; the server's CI opens the fixture, but a fixture push does not run it.
+        self.assertIn(("cedar-terminology-server", "ci.yml"), contracts.CONTRACT_WORKFLOWS)
+
+
+class SparseConsumerVerdictTest(unittest.TestCase):
+    def verdict(self, routes):
+        return contract_verdict("cedar-terminology-server", "ci.yml",
+                                runner=FakeGithub(routes), environment={})
+
+    def test_a_fixture_unchanged_since_the_run_is_covered(self):
+        # cedar-development's own head is never asked: only the fixture directory's newest commit.
+        verdict = self.verdict(fixture_routes(fixture_pushed="2026-12-13T09:30:00Z"))
+        self.assertEqual("green", verdict.state)
+
+    def test_a_fixture_pushed_after_the_run_makes_it_stale(self):
+        verdict = self.verdict(fixture_routes(fixture_pushed="2026-12-13T11:00:00Z"))
+        self.assertEqual("stale", verdict.state)
+        self.assertIn("before pushes to cedar-development ffffffff", verdict.detail)
+        self.assertTrue(verdict.dispatchable)
+        self.assertEqual(["gh", "workflow", "run", "ci.yml", "--repo",
+                          "metadatacenter/cedar-terminology-server", "--ref", "develop"],
+                         verdict.dispatch_command)
+
+    def test_a_documentation_change_beside_the_fixture_leaves_the_run_current(self):
+        verdict = self.verdict(fixture_routes(
+            fixture_pushed="2026-12-13T11:00:00Z",
+            files=[{"filename": "ops/e2e/fixtures/README.md"}]))
+        self.assertEqual("green", verdict.state)
+
+    def test_a_fixture_directory_with_no_history_is_an_error(self):
+        routes = fixture_routes(fixture_pushed="2026-12-13T09:30:00Z")
+        routes["repos/metadatacenter/cedar-development/commits?sha=develop&path=ops/e2e/fixtures&per_page=1"] = []
+        verdict = self.verdict(routes)
+        self.assertEqual("error", verdict.state)
+        self.assertIn("no commit that changed ops/e2e/fixtures", verdict.detail)

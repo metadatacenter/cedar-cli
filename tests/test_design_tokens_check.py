@@ -112,6 +112,7 @@ class ReactorTokenGateTest(unittest.TestCase):
 
     def test_a_failing_check_stops_the_reactor_before_any_build_work(self):
         with patch.object(build, 'check_design_tokens', return_value=1) as gate, \
+                patch('org.metadatacenter.backend_freshness.settle_backend', return_value=0), \
                 patch.object(build, 'execute_build') as execute:
             result = self.runner.invoke(build.app, ['frontends'])
         self.assertEqual(1, result.exit_code)
@@ -123,6 +124,7 @@ class ReactorTokenGateTest(unittest.TestCase):
 
     def test_a_passing_check_lets_the_reactor_build(self):
         with patch.object(build, 'check_design_tokens', return_value=0), \
+                patch('org.metadatacenter.backend_freshness.settle_backend', return_value=0), \
                 patch.object(build, 'execute_build', side_effect=SystemExit(9)) as execute:
             result = self.runner.invoke(build.app, ['frontends'])
         self.assertEqual(9, result.exit_code)

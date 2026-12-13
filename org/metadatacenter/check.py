@@ -140,7 +140,9 @@ def ci(
             help="Start a run of every cross-repository contract no run covers yet.")):
     """Check GitHub CI at the exact develop commit of every repository a train would capture.
 
-    Also checks that each cross-repository contract has run since its consumers last changed.
+    Also checks that each cross-repository contract has run since its consumers last changed:
+    the design tokens' consumer workflows, and cedar-project's Error Prone and NullAway run over
+    every Java repository.
     """
     exit_on_failure(BuildTrainWorker.report_source_ci(
         show_all=show_all, dispatch_stale_contracts=dispatch_stale_contracts))
@@ -153,7 +155,9 @@ def unattended(
             help="The run releases npm packages, so it needs an npmjs sign-in.")):
     """Check what an unattended run, such as an overnight train and release, needs before it starts.
 
-    Refuses a red head, uncommitted or unpushed work, a checkout off develop, and missing GitHub,
+    Refuses a red head, a cross-repository contract (such as the estate-wide Error Prone run) that
+    has not checked the current heads, uncommitted or unpushed work, a checkout off develop, and
+    missing GitHub,
     Nexus or (with --npm) npmjs credentials. CI still running and a missing smoke record are
     reported but tolerated, because the run waits for CI and runs its own smoke.
     """
