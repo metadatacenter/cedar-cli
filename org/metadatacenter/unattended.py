@@ -2,8 +2,9 @@
 
 Nobody is at hand to repair a red head, push a stray commit or sign in again in the middle of
 the night, and each of those stopped or nearly stopped the overnight 3.0.5 release. These checks
-ask beforehand. They refuse only what the run cannot get past by itself: a red head, local work
-the run would not see or would trip over, and missing credentials. CI still running and a smoke
+ask beforehand. They refuse only what the run cannot get past by itself: a red head, a
+cross-repository contract that has not checked the current heads, local work the run would not
+see or would trip over, and missing credentials. CI still running and a smoke
 record that does not cover the current heads are reported but tolerated, because the run waits
 for CI and runs its own smoke.
 """
@@ -84,6 +85,26 @@ def ci_findings(verdicts) -> list[Finding]:
     return findings
 
 
+def contract_findings(verdicts) -> list[Finding]:
+    """A contract that has not checked the current heads refuses the run; one still running is waited for.
+
+    The train preflight refuses every contract that is not green, and nobody is at hand overnight
+    to dispatch a fresh run, so a stale or missing run is settled beforehand.
+    """
+    findings = []
+    for verdict in verdicts:
+        where = f"{verdict.repository} {verdict.workflow}"
+        link = f" ({verdict.url})" if verdict.url else ""
+        if verdict.state == "pending":
+            findings.append(Finding("note", f"{where}: {verdict.detail}"))
+        elif verdict.dispatchable:
+            findings.append(Finding("fail", f"{where}: {verdict.detail}; start a run with "
+                                            "cedarcli check ci --dispatch-stale-contracts"))
+        elif verdict.state != "green":
+            findings.append(Finding("fail", f"{where}: {verdict.detail}{link}"))
+    return findings
+
+
 def _command_findings(command, description, *, runner, environment, expect=None) -> list[Finding]:
     try:
         result = runner(command, capture_output=True, text=True, check=False, env=environment)
@@ -132,13 +153,16 @@ def smoke_findings(cedar_home) -> list[Finding]:
     return [Finding("note", "no passing whole-stack smoke run covers the current heads; the run must make one")]
 
 
-def unattended_findings(cedar_home, *, npm: bool, survey=None, runner=subprocess.run,
-                        environment=None) -> list[Finding]:
+def unattended_findings(cedar_home, *, npm: bool, survey=None, contracts=None,
+                        runner=subprocess.run, environment=None) -> list[Finding]:
     if survey is None:
         from org.metadatacenter.train_support.survey import source_ci_survey as survey
+    if contracts is None:
+        from org.metadatacenter.train_support.contracts import contract_survey as contracts
     environment = dict(invocation_environment() if environment is None else environment)
     findings = git_findings(cedar_home, repositories(cedar_home), runner=runner, environment=environment)
     findings += credential_findings(npm=npm, runner=runner, environment=environment)
     findings += ci_findings(survey())
+    findings += contract_findings(contracts())
     findings += smoke_findings(cedar_home)
     return findings

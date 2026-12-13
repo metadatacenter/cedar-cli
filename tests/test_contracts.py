@@ -31,6 +31,29 @@ READERS_WORKFLOW = """
 """
 
 
+ERROR_PRONE_WORKFLOW = """
+      - name: Check out cedar-parent
+        uses: actions/checkout@v7
+        with:
+          repository: metadatacenter/cedar-parent
+          ref: develop
+          path: cedar-parent
+
+      - name: Check out cedar-project
+        uses: actions/checkout@v7
+        with:
+          path: cedar-project
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+
+      - name: Check out cedar-terminology-server
+        uses: actions/checkout@v7
+        with:
+          repository: metadatacenter/cedar-terminology-server
+          ref: develop
+          path: cedar-terminology-server
+"""
+
+
 class FakeGithub:
     """Answer `gh api` routes from a table, and record `gh workflow run` dispatches."""
 
@@ -82,6 +105,18 @@ class ContractConsumersTest(unittest.TestCase):
             [("cedar-embeddable-editor", "develop"), ("cedar-embeddable-designer", "develop"),
              ("cedar-workspace", "develop"), ("cedar-cee-mcp", "main")],
             contract_consumers(READERS_WORKFLOW))
+
+    def test_checkout_steps_with_a_repository_and_ref_are_consumers(self):
+        # The workflow's own repository is checked out without `repository:`: the run's head
+        # already identifies it.
+        self.assertEqual(
+            [("cedar-parent", "develop"), ("cedar-terminology-server", "develop")],
+            contract_consumers(ERROR_PRONE_WORKFLOW))
+
+    def test_the_estate_wide_error_prone_run_is_a_contract(self):
+        # Release 3.0.7 found NullAway errors committed to the terminology server only when its
+        # own push to cedar-project ran this workflow.
+        self.assertIn(("cedar-project", "error-prone.yml"), contracts.CONTRACT_WORKFLOWS)
 
 
 class ContractVerdictTest(unittest.TestCase):

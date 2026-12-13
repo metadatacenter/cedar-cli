@@ -7,6 +7,7 @@ release's own push. Release 2.9.30 stopped exactly there: the term picker's new 
 never met the design tokens' consumer contract, whose last run predated it.
 """
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import base64
 import binascii
@@ -21,6 +22,7 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 CONTRACT_WORKFLOWS = (
     ("cedar-design-tokens", "consumers.yml"),
     ("cedar-design-tokens", "token-readers.yml"),
+    ("cedar-project", "error-prone.yml"),
 )
 
 # A scheduled run checks out the consumers as a pushed one does.
@@ -57,7 +59,8 @@ def contract_consumers(text: str) -> list[tuple[str, str]]:
 
     The design tokens' workflows name their consumers three ways: as a job matrix of `repo:`
     entries, as a shell loop over repository names, and as one clone of an explicit branch.
-    Matrix and loop entries check out `develop`.
+    Matrix and loop entries check out `develop`. The Error Prone workflow names each consumer as
+    an `actions/checkout` step whose `repository:` is followed by an explicit `ref:`.
     """
     consumers: list[tuple[str, str]] = []
 
@@ -74,6 +77,10 @@ def contract_consumers(text: str) -> list[tuple[str, str]]:
     for branch, repository in re.findall(
             r"git clone[^\n]*--branch (\S+) https://github\.com/metadatacenter/([\w.-]+?)(?:\.git)?\s",
             text):
+        add(repository, branch)
+    for repository, branch in re.findall(
+            r"^\s*repository:\s*metadatacenter/([\w.-]+)\s*\n\s*ref:\s*([\w./-]+)\s*$",
+            text, re.MULTILINE):
         add(repository, branch)
     return consumers
 
@@ -235,8 +242,12 @@ def contract_verdict(repository: str, workflow: str, *, runner=None, environment
         started = latest.get("created_at") or ""
         conclusion = latest.get("conclusion")
         later = []
-        for consumer, branch in consumers:
-            revision, pushed = _pushed_at(consumer, branch, runner, environment)
+        # The Error Prone contract checks out twenty-two repositories; reading their push times
+        # one at a time takes most of half a minute.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            pushes = list(pool.map(lambda consumer: _pushed_at(*consumer, runner, environment),
+                                   consumers))
+        for (consumer, branch), (revision, pushed) in zip(consumers, pushes):
             if pushed > started:
                 if conclusion in GREEN_CONCLUSIONS and not _push_affects_contract(
                     consumer, branch, started, runner, environment
