@@ -16,6 +16,7 @@ class Repos:
     def __init__(self):
         self.map = {}
         self.relations: List[RepoRelation] = []
+        self.companions: List[Repo] = []
 
     def add_repo(self, repo):
         name = repo.name
@@ -23,6 +24,13 @@ class Repos:
             console.log("Repo already present in registry:" + name)
         else:
             self.map[name] = repo
+
+    def add_companion(self, repo: Repo):
+        """Register a checkout the git commands keep in step but nothing builds or releases."""
+        self.companions.append(repo)
+
+    def get_companions(self) -> [Repo]:
+        return list(self.companions)
 
     def add_relation(self, relation: RepoRelation):
         self.relations.append(relation)
