@@ -159,7 +159,7 @@ from org.metadatacenter.release_support.follow_through import (
     _cli_runner,
     _git_runner,
     _refresh_baselines,
-    _refresh_keycloak,
+    refresh_keycloak,
     baseline_count_changes,
     follow_through_steps,
     run_follow_through,

@@ -412,6 +412,15 @@ def run_frontends(*, dry_run=False, dump_plan=False, reuse=True, deploy=False,
     if dry_run or dump_plan:
         return execute_build(plan, dry_run, dump_plan, frontend_only=True)
     with frontend_timings(Util.cedar_home, 'reactor' if deploy else 'checks') as timing:
+        if deploy:
+            # The smoke at the end refuses a stale backend, so settle it before the builds run.
+            with timing.phase('backend preflight'):
+                from org.metadatacenter.backend_freshness import settle_backend
+                smoke_will_run = force_smoke or not _smoke_already_covers_clean_heads(Util.cedar_home)
+                code = settle_backend(Util.cedar_home, smoke_will_run=smoke_will_run,
+                                      say=lambda line: console.print(line, markup=False, soft_wrap=True))
+                if code:
+                    raise typer.Exit(code)
         with timing.phase('design-token preflight'):
             require_design_token_adoption(True, False, False)
         with timing.phase('build and verification'):

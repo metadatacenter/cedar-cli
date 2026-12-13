@@ -262,23 +262,33 @@ def changes_during_run(cedar_home, repositories, runner, *, heads, dirty, proces
     return changes
 
 
-def stack_findings(cedar_home, runner=subprocess.run) -> list[str]:
+def native_rows(cedar_home, runner=subprocess.run) -> tuple[list[dict], str | None]:
+    """The controller's status rows, or no rows and the reason they cannot be read."""
+    controller = _home(cedar_home) / CONTROLLER
+    code, output, detail = _capture(runner, [str(controller), "status-tsv"])
+    if code != 0:
+        return [], ("cannot read native stack status"
+                    + (f": {detail.splitlines()[-1]}" if detail else ""))
+    try:
+        return ServerWorker.parse_native_status(output.splitlines()), None
+    except ValueError as error:
+        return [], str(error)
+
+
+def stack_findings(cedar_home, runner=subprocess.run, *, exclude: Iterable[str] = ()) -> list[str]:
     """Why the running stack cannot stand for its source, or nothing when it can.
 
     The controller's status is the only view that knows both whether a service answers and whether
     the process serving it predates its jar. A stale service passes every request and still makes a
     green run meaningless, and a frontend serving an Embeddable Editor other than the one its lock
-    names is stale in exactly the same sense.
+    names is stale in exactly the same sense. ``exclude`` leaves out the rows of services the
+    caller is about to restart itself, as the frontend reactor does with the frontends.
     """
-    controller = _home(cedar_home) / CONTROLLER
-    code, output, detail = _capture(runner, [str(controller), "status-tsv"])
-    if code != 0:
-        return ["cannot read native stack status"
-                + (f": {detail.splitlines()[-1]}" if detail else "")]
-    try:
-        rows = ServerWorker.parse_native_status(output.splitlines())
-    except ValueError as error:
-        return [str(error)]
+    rows, error = native_rows(cedar_home, runner)
+    if error is not None:
+        return [error]
+    excluded = set(exclude)
+    rows = [row for row in rows if row["service"] not in excluded]
     findings = []
     for row in rows:
         service = row["service"]

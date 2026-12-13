@@ -54,6 +54,7 @@ class DemoCommandsTest(unittest.TestCase):
 
     def test_conditional_failure_prevents_runtime_activation(self):
         with patch.object(build, 'execute_build', return_value={'cedar-embeddable-editor': 'hash'}), \
+                patch('org.metadatacenter.backend_freshness.settle_backend', return_value=0), \
                 patch.object(cee_demos, 'check_selection', side_effect=SystemExit(7)), \
                 patch.object(build.reactor, 'activate_runtime') as activate:
             result = self.runner.invoke(build.app, ['frontends'])
