@@ -343,6 +343,35 @@ class ComponentWorkerTest(unittest.TestCase):
             [(f.host, f.component) for f in undeclared])
         self.assertTrue(undeclared[0].is_failure)
 
+    def test_workspace_consumer_requires_a_matching_private_package_and_explicit_pin(self):
+        package = "@org.metadatacenter/cedar-design-tokens"
+        tokens = self._repo("cedar-design-tokens", {"name": package})
+        opt_in = {"name": "viewer", "private": True, "cedarWorkspacePins": [package],
+                  "dependencies": {package: "0.1.0"}}
+        viewer = self._repo("local-viewer", opt_in)
+        components = {"cedar-design-tokens": tokens, "viewer": viewer}
+        self._train_configuration({"components": [{
+            "publishedName": package,
+            "workspaceConsumers": [{"repository": "local-viewer", "name": "viewer"}],
+        }]})
+
+        def findings():
+            return ComponentWorker._undeclared_consumers(self.root, components)
+
+        self.assertEqual(1, len(findings()))
+        lock = viewer / "package-lock.json"
+        lock.write_text("{}")
+        self.assertEqual([], findings())
+        for change in ({"name": "other"}, {"private": False}, {"cedarWorkspacePins": []},
+                       {"cedarWorkspacePins": package}):
+            with self.subTest(change=change):
+                (viewer / "package.json").write_text(json.dumps({**opt_in, **change}))
+                self.assertEqual(1, len(findings()))
+        (viewer / "package.json").write_text(json.dumps(opt_in))
+        lock.unlink()
+        lock.symlink_to(tokens / "package.json")
+        self.assertEqual(1, len(findings()))
+
     def test_a_declared_consumer_and_the_reference_host_are_not_undeclared(self):
         self._repo("cedar-model-typescript-library",
                    {"name": "@org.metadatacenter/cedar-model-typescript-library",

@@ -245,6 +245,40 @@ class WorkspaceTest(unittest.TestCase):
             json.loads((self.host / "package.json").read_text())
             ["dependencies"]["cedar-embeddable-designer"])
 
+    def test_private_workspace_pin_uses_the_registry_plan_and_an_isolated_lock(self):
+        config = self.root / component_pins.CONFIG
+        declaration = json.loads(config.read_text())
+        item = declaration["components"][0]
+        package = item["publishedName"]
+        item["workspaceConsumers"] = [{"repository": "scratch", "name": "evidence"}]
+        config.write_text(json.dumps(declaration))
+        self.assertEqual(1, len(plan(self.root)[0].consumers))
+        private = self._repo("scratch", {
+            "name": "evidence", "private": True, "cedarWorkspacePins": [package],
+            "dependencies": {package: "0.1.0"},
+        })
+        lock = private / "package-lock.json"
+        lock.write_text("{}")
+        plans = plan(self.root)
+        self.assertEqual(["cedar-template-designer", "scratch"],
+                         [p.repository for p in plans[0].consumers])
+        isolated = []
+
+        def run(path, command):
+            self.assertNotEqual(private, path)
+            if "--package-lock-only" in command:
+                isolated.append(command)
+                self.assertNotIn(self.root, path.parents)
+                (path / "package-lock.json").write_text("refreshed")
+
+        with patch.object(component_pins, "console"):
+            moved, _ = _apply(self.root, plans, run=run)
+        self.assertEqual([["npm", "install", "--package-lock-only", "--ignore-scripts"]], isolated)
+        self.assertEqual({"package.json", "package-lock.json"}, moved["scratch"]["files"])
+        self.assertEqual(plans[0].target, json.loads((private / "package.json").read_text())
+                         ["dependencies"][package])
+        self.assertEqual("refreshed", lock.read_text())
+
     def test_pin_updates_preserve_an_active_development_reactor(self):
         (self.root / '.reactor').mkdir()
         (self.root / '.reactor/runtime.json').write_text('{"packages": {}}')

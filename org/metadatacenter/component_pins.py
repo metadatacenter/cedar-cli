@@ -99,6 +99,7 @@ class ConsumerPlan:
     current: str | None
     target: str
     restage: tuple[str, ...]
+    lock_only: bool = False
 
     @property
     def moves(self) -> bool:
@@ -255,11 +256,47 @@ def declared(cedar_home, only=None):
                 raise ComponentPinError(f"{CONFIG} component {item.get('id')!r} has no {field}")
         if only and item["id"] != only:
             continue
+        extra = workspace_consumers(cedar_home, item)
+        if extra:
+            item = dict(item, consumers=[*item.get("consumers", []), *extra])
         selected.append(item)
     if only and not selected:
         names = ", ".join(sorted(item["id"] for item in items if isinstance(item, dict)))
         raise ComponentPinError(f"no component is declared as {only!r}; declared: {names}")
     return selected
+
+
+def workspace_consumers(cedar_home, component):
+    """Private tools can opt into registry pins without joining the frontend build.
+
+    Only a named sibling and an explicit opt-in from its package can agree to an
+    update. The inventory check uses this same list, so a partial match cannot
+    hide an unmanaged dependency. Do not run install hooks in these checkouts.
+    """
+    package = component.get("publishedName")
+    consumers = []
+    for entry in component.get("workspaceConsumers", []):
+        repo = entry.get("repository") if isinstance(entry, dict) else None
+        if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", repo):
+            continue
+        root = Path(cedar_home) / repo
+        if root.is_symlink() or not (root / ".git").exists():
+            continue
+        if any(p.is_symlink() or not p.is_file()
+               for p in (root / "package.json", root / "package-lock.json")):
+            continue
+        manifest = _read_json(root / "package.json")
+        if not isinstance(manifest, dict) or manifest.get("private") is not True \
+                or not entry.get("name") or manifest.get("name") != entry["name"]:
+            continue
+        opted_in = manifest.get("cedarWorkspacePins")
+        dependencies = manifest.get("dependencies")
+        if not isinstance(opted_in, list) or package not in opted_in \
+                or not isinstance(dependencies, dict) or not dependencies.get(package):
+            continue
+        consumers.append(dict(repository=repo, dependency=package, manifest="package.json",
+                              lock="package-lock.json", lockOnly=True))
+    return consumers
 
 
 def _with_cee_model_pins(item, config):
@@ -473,6 +510,7 @@ def _consumer_plan(cedar_home, consumer, package, target):
         current=_version_of(declared_value, package),
         target=target,
         restage=tuple(consumer.get("restageCommand", [])),
+        lock_only=consumer.get("lockOnly", False),
     )
 
 
@@ -590,7 +628,7 @@ def _apply(cedar_home, plans, run=None):
             record["pins"][item.package.rsplit("/", 1)[-1]] = item.target
             consumer_directory = Path(cedar_home) / consumer.repository
             manifest = consumer_directory / consumer.manifest
-            if preserve_runtime:
+            if preserve_runtime or consumer.lock_only:
                 _repoint_with_isolated_lock(manifest, consumer.dependency, item.package, item.target, run)
                 continue
             _repoint(manifest, consumer.dependency, item.package, item.target)
