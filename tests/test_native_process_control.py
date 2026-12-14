@@ -62,7 +62,7 @@ class NativeProcessControlTest(unittest.TestCase):
             result = runner.invoke(cedar.app, [action, "--help"])
             self.assertEqual(2, result.exit_code, result.output)
 
-    def test_publish_replaces_deploy_as_top_level_command(self):
+    def test_deploy_targets_servers_and_cannot_publish_artifacts(self):
         import cedar
 
         runner = CliRunner()
@@ -70,7 +70,12 @@ class NativeProcessControlTest(unittest.TestCase):
         deploy_result = runner.invoke(cedar.app, ["deploy", "--help"])
 
         self.assertEqual(0, publish_result.exit_code, publish_result.output)
-        self.assertEqual(2, deploy_result.exit_code, deploy_result.output)
+        self.assertEqual(0, deploy_result.exit_code, deploy_result.output)
+        for target in ("staging", "production"):
+            self.assertIn(target, deploy_result.output)
+        for target in ("all", "java", "train", "components"):
+            result = runner.invoke(cedar.app, ["deploy", target])
+            self.assertEqual(2, result.exit_code, result.output)
 
     def test_legacy_java_and_uis_aliases_are_not_exposed(self):
         runner = CliRunner()

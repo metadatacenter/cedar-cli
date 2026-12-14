@@ -634,7 +634,8 @@ class ModeManager:
             cleanup = len(arguments) > 1 and arguments[1] == "stop"
             cls.apply_profile(surface, check_runtime=not cleanup)
             return
-        if surface in ("mode", "env"):
+        # Remote deployment uses the target server's profile, never the caller's.
+        if surface in ("mode", "env", "deploy"):
             return
         mode = cls.current()
         if mode is not None:

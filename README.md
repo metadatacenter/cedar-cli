@@ -190,6 +190,15 @@ and the
 Regenerate `assets/docs/cedar-cli.pdf` and `assets/docs/cedar-cli.png` rather than editing those
 artifacts directly.
 
+## Remote deployments
+
+`cedarcli deploy staging --plan` and `cedarcli deploy production --plan` show the remote
+procedure offline. See the [deployment runbook](https://github.com/metadatacenter/cedar-development/blob/develop/ops/DEPLOYMENT-RUNBOOK.md#automated-deployment)
+for personal SSH key setup, checks and recovery. Run deployments in a terminal. The CLI
+uses your SUNet login and one interactive `sudo -iu cedar` session, then follows a detached
+tmux job. Production also checks the latest successful staging release and requires typed
+confirmation. No server-side installer is needed.
+
 ## Native Restart Targets
 
 Use `cedarcli native restart microservice repo` or `restart frontend openview` for one application,
