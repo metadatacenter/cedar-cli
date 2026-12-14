@@ -1,11 +1,14 @@
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
-from org.metadatacenter.design_token_runtime import inspect_runtime
+from org.metadatacenter.component_pins import CONFIG
+from org.metadatacenter.design_token_runtime import TOKEN_PACKAGE, inspect_runtime
 from org.metadatacenter.reactor_evidence import source_identity
 
 
@@ -91,6 +94,67 @@ class TokenRuntimeTest(unittest.TestCase):
         report = inspect_runtime(self.home)
         self.assertEqual('invalid', report['state'])
         self.assertIn('cedar-workspace', report['errors'][0])
+
+    def _offline_viewer(self):
+        root = self.home / 'cedar-viewer'
+        (root / '.git').mkdir(parents=True)
+        inventory = self.home / CONFIG
+        inventory.parent.mkdir(parents=True)
+        inventory.write_text(json.dumps({'components': [{
+            'publishedName': TOKEN_PACKAGE,
+            'workspaceConsumers': [{'repository': root.name, 'name': 'viewer'}],
+        }]}))
+        dependency = {TOKEN_PACKAGE: '1.0.0'}
+        (root / 'package.json').write_text(json.dumps({
+            'private': True, 'name': 'viewer', 'dependencies': dependency, 'cedarWorkspacePins': [TOKEN_PACKAGE],
+        }))
+        (root / 'package-lock.json').write_text(json.dumps({'packages': {
+            '': {'dependencies': dependency}, 'node_modules/' + TOKEN_PACKAGE: {'version': '1.0.0'},
+        }}))
+        installed = root / 'node_modules' / TOKEN_PACKAGE
+        (installed / 'dist').mkdir(parents=True)
+        (installed / 'package.json').write_text(json.dumps({'name': TOKEN_PACKAGE, 'version': '1.0.0'}))
+        (installed / 'dist/base.css').write_bytes(b'body {}')
+        buffer = io.BytesIO()
+        metadata = {'name': TOKEN_PACKAGE, 'version': 'local', 'cedarBuildInfo': {'sourceDirty': False}}
+        with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+            for name, data in [('package.json', json.dumps(metadata).encode()), ('dist/base.css', b'body {}')]:
+                member = tarfile.TarInfo('package/' + name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        digest = hashlib.sha256(buffer.getvalue()).hexdigest()
+        (self.store / 'artifacts' / (digest + '.tgz')).write_bytes(buffer.getvalue())
+        self.record['packages']['cedar-design-tokens'] = digest
+        self.select()
+        return installed
+
+    def test_offline_pin_requires_selected_package_bytes_and_consistent_lock(self):
+        installed = self._offline_viewer()
+        report = inspect_runtime(self.home)
+        self.assertEqual('current', report['state'])
+        self.assertEqual([{'repo': 'cedar-viewer', 'version': '1.0.0', 'files': 1}], report['offlinePackages'])
+        for path, value in [(installed / 'dist/base.css', b'changed'), (installed / 'extra.css', b''),
+                            (installed / 'package.json', b'{}'), (self.home / 'cedar-viewer/package-lock.json', b'{}')]:
+            with self.subTest(path=path):
+                before = path.read_bytes() if path.exists() else None
+                path.write_bytes(value)
+                self.assertEqual('invalid', inspect_runtime(self.home)['state'])
+                if before is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(before)
+        (installed / 'dist/base.css').unlink()
+        self.assertEqual('invalid', inspect_runtime(self.home)['state'])
+
+    def test_offline_install_cannot_replace_missing_frontend_evidence(self):
+        self._offline_viewer()
+        inventory = self.home / CONFIG
+        config = json.loads(inventory.read_text())
+        config['frontends'] = [{'repository': 'cedar-viewer'}]
+        inventory.write_text(json.dumps(config))
+        report = inspect_runtime(self.home)
+        self.assertEqual('invalid', report['state'])
+        self.assertIn('no selected reactor', report['errors'][0])
 
 
 if __name__ == '__main__':
