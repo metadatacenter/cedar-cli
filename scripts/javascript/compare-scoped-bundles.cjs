@@ -72,11 +72,13 @@ try {
   let equivalent = a.text === b.text && a.scopeCount === b.scopeCount
     && a.variables.length === b.variables.length && a.bindingOccurrences === b.bindingOccurrences;
   let renames = 0;
+  // A minifier names bindings by frequency from a short alphabet. A bundle of CEE's size runs
+  // past the three-character names, so a rename may involve a four-character one such as n610.
   for (let index = 0; index < a.variables.length; index++) {
     if (a.variables[index] === b.variables[index]) continue;
     renames++;
-    if (!/^[A-Za-z_$][A-Za-z0-9_$]{0,2}$/.test(a.variables[index])
-        || !/^[A-Za-z_$][A-Za-z0-9_$]{0,2}$/.test(b.variables[index] || '')) equivalent = false;
+    if (!/^[A-Za-z_$][A-Za-z0-9_$]{0,3}$/.test(a.variables[index])
+        || !/^[A-Za-z_$][A-Za-z0-9_$]{0,3}$/.test(b.variables[index] || '')) equivalent = false;
   }
   // Direct eval can observe a lexical name through a string; alpha-renaming is not a proof there.
   if (renames && (a.directEvalScopes.length || b.directEvalScopes.length)) equivalent = false;

@@ -602,6 +602,23 @@ class CeePromotionTest(unittest.TestCase):
         )
         self.assertNotEqual(proof["bundleSha256"], proof["publicBundleSha256"])
 
+    def test_a_four_character_minified_name_may_take_part_in_a_rename(self):
+        # Train 3.0.9-dev.20261215.2124 and public CEE 2.0.49 swapped nq and n610.
+        dev, public = self._renamed_pair(
+            "var n610={a:1},nq=1;function f(t){return t in n610?nq:0}",
+            "var nq={a:1},n610=1;function f(t){return t in nq?n610:0}",
+        )
+        proof = compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
+        self.assertEqual(2, proof["minifiedIdentifierRenames"])
+
+    def test_a_five_character_name_is_not_a_minified_rename(self):
+        dev, public = self._renamed_pair(
+            "function abcde(t){return abcde(t)}",
+            "function abcdf(t){return abcdf(t)}",
+        )
+        with self.assertRaisesRegex(ReleaseError, "outside declared release provenance"):
+            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
+
     def test_one_name_renamed_two_ways_is_rejected(self):
         dev, public = self._renamed_pair(
             "function eB(t){return eB(t)}",
