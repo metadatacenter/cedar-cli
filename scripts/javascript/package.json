@@ -5,7 +5,7 @@
   "description": "Pinned JavaScript parsing tools for CEDAR release verification",
   "engines": {"node": "24.x"},
   "dependencies": {
-    "acorn": "8.19.0",
-    "eslint-scope": "9.1.2"
+    "acorn": "8.19.2",
+    "eslint-scope": "9.1.3"
   }
 }
