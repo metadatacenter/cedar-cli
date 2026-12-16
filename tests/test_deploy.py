@@ -376,6 +376,10 @@ def test_served_frontends_must_match_local_build_records(tmp_path, monkeypatch):
     server.verify_frontends(tmp_path, 'example.invalid', heads)
     assert [c.args[0][-1] for c in curl.call_args_list] == [
         f'https://{prefix}.example.invalid/config/build-info.json' for prefix in ('cedar', 'workspace', 'designer')]
+    for call, prefix in zip(curl.call_args_list, ('cedar', 'workspace', 'designer')):
+        arguments = call.args[0]
+        assert arguments[arguments.index('--resolve') + 1] == f'{prefix}.example.invalid:443:127.0.0.1'
+        assert '-k' not in arguments and '--insecure' not in arguments
     with pytest.raises(server.Refused, match='Served identity'):
         server.verify_frontends(tmp_path, 'example.invalid', heads)
 

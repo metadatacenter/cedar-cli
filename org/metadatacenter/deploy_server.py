@@ -162,9 +162,14 @@ def verify_frontends(home, domain, heads):
         require(info['application'] == repo and info['sourceDirty'] is False
                 and info['sourceCommit'] == heads[repo] and re.fullmatch(DIGEST, info['bundleSha256']),
                 f'Unexpected build identity for {repo}.')
+        # Ask this host's nginx, not the load balancer in front of it. Staging's balancer resets a
+        # connection from the host back to itself, and the /etc/hosts entry that used to route
+        # around it is not kept. TLS and certificate verification still apply.
+        host = f'{prefix}.{domain}'
         served = subprocess.check_output(['curl', '-q', '-fsS', '--max-time', '20', '--max-filesize', '65536',
+                                          '--resolve', f'{host}:443:127.0.0.1',
                                           '-H', 'Cache-Control: no-cache',
-                                          f'https://{prefix}.{domain}/config/build-info.json'])
+                                          f'https://{host}/config/build-info.json'])
         require(json.loads(served) == info, f'Served identity differs for {repo}.')
 
 
