@@ -13,7 +13,7 @@ from org.metadatacenter.worker.Worker import Worker
 console = Console()
 
 # As artifactServer.collections in cedar-main.yml names them
-ARTIFACT_COLLECTIONS = ["templates", "template-elements", "template-fields", "template-instances"]
+ARTIFACT_COLLECTIONS = ["templates", "template-elements", "template-fields", "template-instances", "value-constraints"]
 
 # Written for both the modern shell and the legacy one, so a host carrying either can answer:
 # ES5 only, and one tab-separated line per collection.
@@ -24,7 +24,8 @@ for (var i = 0; i < names.length; i++) {
   var unique = false;
   var indexes = db[name].getIndexes();
   for (var j = 0; j < indexes.length; j++) {
-    if (indexes[j].key && indexes[j].key["@id"] && indexes[j].unique) { unique = true; }
+    if (indexes[j].key && Object.keys(indexes[j].key).length === 1 &&
+        indexes[j].key["@id"] && indexes[j].unique && !indexes[j].partialFilterExpression) { unique = true; }
   }
   print(name + "\\t" + db[name].count() + "\\t" + (unique ? "unique" : "missing"));
 }
@@ -81,7 +82,7 @@ class StoreWorker(Worker):
         rows = []
         for line in output:
             parts = line.strip().split("\t")
-            if len(parts) == 3 and parts[0] in ARTIFACT_COLLECTIONS:
+            if len(parts) == 3 and parts[0] in ARTIFACT_COLLECTIONS and parts[1].isdigit():
                 rows.append((parts[0], parts[1], parts[2]))
         return rows
 
