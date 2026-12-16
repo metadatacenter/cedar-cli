@@ -83,7 +83,14 @@ def inspect_checkout(home, target, verify_runtime=False):
                 if row['health'] == 'healthy' and row['binary'] == 'current'}
         require(set(NativeWorker.MICROSERVICES) <= good, 'Check service health and binary freshness.')
     train = json.loads((home / 'cedar-development/ops/build/build-train.json').read_text())
+    from org.metadatacenter.release_support.toolchain_check import _keycloak_version
+    keycloak_home = env.get('CEDAR_KEYCLOAK_HOME')
+    pom = home / 'cedar-parent/pom.xml'
+    built_for = pom.is_file() and re.search(r'<keycloak\.version>([^<]+)</keycloak\.version>',
+                                            pom.read_text())
     return {
+        'keycloak': {'installed': _keycloak_version(Path(keycloak_home)) if keycloak_home else None,
+                     'listener': built_for.group(1).strip() if built_for else None},
         'repos': sorted(repo.get_fqn() for repo in GitWorker.workspace_repos()),
         'release': sorted(set(train['repositories']) - INDEPENDENT_RELEASE_REPOSITORIES),
         'modules': {repo.name: str(path.relative_to(repo)) for repo, path in ProdWorker.frontend_payload_files()},
@@ -233,9 +240,19 @@ class Deployment:
         require(re.fullmatch(r'\d+\.\d+\.\d+', version), 'Expected a stable CEE version.')
         subprocess.run(['node', self.home / 'cedar-development/ops/release/propagate-cee-release.mjs',
                         '--check', version], cwd=self.home, check=True)
+        # A listener built for another Keycloak major release cannot load there, and the listener
+        # command refuses to install it. The manual procedure keeps the installed listener and goes
+        # on, so the deployment does the same. An unknown version still runs the command.
+        keycloak = updated.get('keycloak') or {}
+        installed, listener = keycloak.get('installed'), keycloak.get('listener')
+        keep_listener = bool(installed and listener) and installed.split('.')[0] != listener.split('.')[0]
         for args in [('build', 'maven', 'clean', 'all'), ('build', 'java', '--skip-tests'),
                      ('dev', 'copy-keycloak-listener'), ('build', 'server-frontends', '--server-payload'),
                      ('prod', 'configure-frontends')]:
+            if keep_listener and args == ('dev', 'copy-keycloak-listener'):
+                self.step(job, f'Keep the installed Keycloak listener: Keycloak {installed} runs, '
+                               f'and the listener is built for Keycloak {listener}')
+                continue
             self.step(job, 'cedarcli ' + ' '.join(args))
             self.cli(*args)
         self.step(job, 'Check served frontend identities before stopping Java')

@@ -267,6 +267,28 @@ def test_staging_updates_real_git_preserves_overrides_and_gates_restart(deployme
     assert all('staging.metadatacenter.org' in p.read_text() for _, p in ProdWorker.frontend_payload_files())
 
 
+def test_listener_for_another_keycloak_major_is_kept_and_the_deployment_goes_on(deployment):
+    d = deployment
+    ProdWorker.configure_frontends()
+    inventory = dict(d.inspect.return_value, keycloak={'installed': '22.0.4', 'listener': '26.8.2'})
+    d.inspect.return_value = inventory
+    job = {'id': ID}
+    d.deploy(job)
+    assert job['state'] == 'succeeded'
+    assert ('dev', 'copy-keycloak-listener') not in d.commands
+    assert ('build', 'server-frontends', '--server-payload') in d.commands
+    assert ('native', 'restart', 'microservices') in d.commands
+
+
+def test_listener_is_installed_when_keycloak_major_matches(deployment):
+    d = deployment
+    ProdWorker.configure_frontends()
+    d.inspect.return_value = dict(d.inspect.return_value,
+                                  keycloak={'installed': '26.8.2', 'listener': '26.8.2'})
+    d.deploy({'id': ID})
+    assert ('dev', 'copy-keycloak-listener') in d.commands
+
+
 def test_mixed_domain_and_manual_patch_is_preserved(deployment):
     ProdWorker.configure_frontends()
     path = ProdWorker.frontend_payload_files()[0][1]
@@ -414,6 +436,14 @@ def test_server_profile_and_status_require_correct_origins_and_current_binaries(
     status = Mock(return_value=CommandOutput(lines, 0))
     monkeypatch.setattr(NativeWorker, 'execute', status)
     assert server.inspect_checkout(tmp_path, 'staging', True)['release'] == ['cedar-project']
+    assert server.inspect_checkout(tmp_path, 'staging')['keycloak'] == {'installed': None, 'listener': None}
+    (tmp_path / 'cedar-parent').mkdir()
+    (tmp_path / 'cedar-parent/pom.xml').write_text('<keycloak.version>26.8.2</keycloak.version>')
+    (tmp_path / 'keycloak').mkdir()
+    (tmp_path / 'keycloak/version.txt').write_text('Keycloak - Version 22.0.4\n')
+    monkeypatch.setenv('CEDAR_KEYCLOAK_HOME', str(tmp_path / 'keycloak'))
+    assert server.inspect_checkout(tmp_path, 'staging')['keycloak'] == {'installed': '22.0.4',
+                                                                       'listener': '26.8.2'}
     lines[1] = lines[1].replace('current', 'stale')
     status.return_value = CommandOutput(lines, 0)
     with pytest.raises(server.Refused, match='freshness'):
