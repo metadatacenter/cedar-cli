@@ -8,6 +8,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Column, Table
 
+from org.metadatacenter.component_pins import workspace_consumers
 from org.metadatacenter.util.ComponentFreshness import (
     ComponentFinding,
     ComponentState,
@@ -104,6 +105,7 @@ class ComponentWorker:
             if not name:
                 continue
             repositories = declared.setdefault(name, set())
+            repositories.update(c["repository"] for c in workspace_consumers(workspace, component))
             for consumer in component.get("consumers", []) or []:
                 if isinstance(consumer, dict) and consumer.get("repository"):
                     repositories.add(consumer["repository"])

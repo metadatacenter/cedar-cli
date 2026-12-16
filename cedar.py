@@ -6,7 +6,7 @@ from org.metadatacenter.util.ModeManager import ModeError, ModeManager
 from org.metadatacenter.util.OutputBuffering import line_buffer_when_redirected
 
 from org.metadatacenter import (
-    build, cert, check, dev, docker, env, git, mode, native, prod, publish,
+    build, cert, check, deploy, dev, docker, env, git, mode, native, prod, publish,
     release_train, repo, test_processes,
 )
 from org.metadatacenter.local_ci import cli as local_ci
@@ -49,6 +49,7 @@ def create_app():
     app.add_typer(publish.app, name="publish", help="Publish build artifacts...")
     app.add_typer(env.app, name="env", help="Inspect the effective CEDAR environment safely...")
     app.add_typer(release_train.app, name="release", help="Create a CEDAR release...")
+    app.command("deploy")(deploy.deploy)
     app.add_typer(check.app, name="check", help="Check repository and version consistency...")
     app.add_typer(local_ci.app, name="ci", help="Run repositories' CI locally and record it as evidence...")
     app.add_typer(docker.app, name="docker", help="Docker related operations...")
