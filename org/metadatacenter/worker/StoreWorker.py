@@ -22,7 +22,15 @@ var names = %s;
 for (var i = 0; i < names.length; i++) {
   var name = names[i];
   var unique = false;
-  var indexes = db[name].getIndexes();
+  var indexes;
+  try {
+    indexes = db[name].getIndexes();
+  } catch (error) {
+    // MongoDB raises NamespaceNotFound for an installation predating this collection.
+    if (error.code !== 26 && error.codeName !== "NamespaceNotFound") { throw error; }
+    print(name + "\\t-\\tabsent");
+    continue;
+  }
   for (var j = 0; j < indexes.length; j++) {
     if (indexes[j].key && Object.keys(indexes[j].key).length === 1 &&
         indexes[j].key["@id"] && indexes[j].unique && !indexes[j].partialFilterExpression) { unique = true; }
@@ -82,7 +90,8 @@ class StoreWorker(Worker):
         rows = []
         for line in output:
             parts = line.strip().split("\t")
-            if len(parts) == 3 and parts[0] in ARTIFACT_COLLECTIONS and parts[1].isdigit():
+            if (len(parts) == 3 and parts[0] in ARTIFACT_COLLECTIONS
+                    and (parts[1].isdigit() or parts[1:] == ["-", "absent"])):
                 rows.append((parts[0], parts[1], parts[2]))
         return rows
 
@@ -126,10 +135,13 @@ class StoreWorker(Worker):
             table.add_row(name, count, "yes" if state == "unique" else "[red]NO[/red]")
         console.print(table)
 
-        unprovisioned = [name for name, _count, state in rows if state != "unique"]
+        absent = [name for name, _count, state in rows if state == "absent"]
+        unprovisioned = [name for name, _count, state in rows if state not in ("unique", "absent")]
         reported = {name for name, _count, _state in rows}
         unanswered = [name for name in ARTIFACT_COLLECTIONS if name not in reported]
-        if unprovisioned or unanswered:
+        if absent or unprovisioned or unanswered:
+            for name in absent:
+                console.print(f"[red]The {name} collection does not exist.[/red]")
             for name in unprovisioned:
                 console.print(
                     f"[red]{name} enforces no uniqueness and answers every lookup by identifier "

@@ -55,6 +55,17 @@ class StoreCheckTest(unittest.TestCase):
     def test_a_missing_index_fails(self):
         self.assertEqual(1, self._check(UNPROVISIONED))
 
+    def test_absent_collection_is_distinct_from_an_empty_collection_or_unreachable_store(self):
+        rows = CommandOutput(PROVISIONED[:-1] + ["value-constraints\t-\tabsent"], 0)
+        with patch("org.metadatacenter.worker.StoreWorker.Table") as table, \
+                patch("org.metadatacenter.worker.StoreWorker.console") as console:
+            self.assertEqual(1, self._check(rows))
+            table.return_value.add_row.assert_any_call("templates", "4899", "yes")
+            table.return_value.add_row.assert_any_call("value-constraints", "-", "[red]NO[/red]")
+            printed = str(console.print.call_args_list)
+            self.assertIn("value-constraints collection does not exist", printed)
+            self.assertNotIn("store did not answer", printed)
+
     def test_a_collection_the_store_did_not_report_fails(self):
         partial = CommandOutput(["templates\t4899\tunique"], 0)
         self.assertEqual(1, self._check(partial))
