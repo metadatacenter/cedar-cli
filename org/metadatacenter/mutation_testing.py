@@ -23,6 +23,7 @@ import tempfile
 import time
 from typing import Callable, Optional
 import xml.etree.ElementTree as ET
+from xml.dom import minidom
 
 from org.metadatacenter.util.BuildSafety import embedded_mongo_processes
 
@@ -307,7 +308,9 @@ def build_plan(
         cmd = ["./mvnw", "-B", "-Djacoco.skip=true"]
         if resolved_modules:
             cmd.extend(["-pl", ",".join(resolved_modules), "-am"])
-        cmd.extend(["test-compile", "org.pitest:pitest-maven:mutationCoverage"])
+        # An explicit Maven goal also runs on every upstream project selected by -am.
+        # Bind PIT only to the projects whose scratch POMs receive the plugin.
+        cmd.append("process-test-classes")
         return MutationPlan(
             repo_name=repo_path.name,
             repo_path=repo_path,
@@ -359,6 +362,9 @@ def render_pit_plugin_xml(plan: MutationPlan) -> str:
         "        <groupId>org.pitest</groupId>\n"
         "        <artifactId>pitest-maven</artifactId>\n"
         f"        <version>{PIT_MAVEN_VERSION}</version>\n"
+        "        <inherited>false</inherited>\n"
+        "        <executions><execution><id>cedar-mutation</id><phase>process-test-classes</phase>\n"
+        "          <goals><goal>mutationCoverage</goal></goals></execution></executions>\n"
         "        <dependencies>\n"
         "          <dependency>\n"
         "            <groupId>org.pitest</groupId>\n"
@@ -382,16 +388,18 @@ def render_pit_plugin_xml(plan: MutationPlan) -> str:
 
 def inject_pit_into_pom(pom_path: Path, plugin_xml: str) -> None:
     """Inject PIT plugin into a scratch copy's POM without touching the real checkout."""
-    text = pom_path.read_text(encoding="utf-8")
-    if "<build>" in text and "<plugins>" in text:
-        updated = text.replace("</plugins>", f"{plugin_xml}    </plugins>", 1)
-    elif "<build>" in text:
-        updated = text.replace("</build>", f"    <plugins>\n{plugin_xml}    </plugins>\n  </build>", 1)
-    else:
-        updated = text.replace(
-            "</project>", f"  <build>\n    <plugins>\n{plugin_xml}    </plugins>\n  </build>\n</project>", 1
-        )
-    pom_path.write_text(updated, encoding="utf-8")
+    # A profile or pluginManagement block can contain the first <plugins> in the file.
+    # Only project/build/plugins is active unconditionally.
+    with minidom.parse(str(pom_path)) as document, minidom.parseString(plugin_xml) as plugin:
+        parent = document.documentElement
+        for name in ("build", "plugins"):
+            child = next((node for node in parent.childNodes if node.localName == name), None)
+            if child is None:
+                child = document.createElement(name)
+                parent.appendChild(child)
+            parent = child
+        parent.appendChild(document.importNode(plugin.documentElement, deep=True))
+        pom_path.write_bytes(document.toxml(encoding="utf-8"))
 
 
 def write_stryker_scratch_configs(scratch: Path, plan: MutationPlan) -> None:
@@ -532,7 +540,7 @@ def run_mutation(
                 rel_mod = pit_dir.parent.parent.relative_to(scratch)
                 dest = plan.report_dir / ("pit-reports" if str(rel_mod) == "." else f"pit-reports-{rel_mod}")
                 shutil.copytree(pit_dir, dest, dirs_exist_ok=True)
-                xml_file = dest / "mutations.xml"
+                xml_file = pit_dir / "mutations.xml"
                 if xml_file.is_file():
                     summaries.append((str(rel_mod), parse_pit_summary(xml_file)))
 
@@ -543,6 +551,12 @@ def run_mutation(
                     f"survived={summary.survived}, no_coverage={summary.no_coverage}, total={summary.total})"
                 )
             printer(f"Reports saved to {plan.report_dir}")
+            if proc.returncode == 0:
+                reported = {mod for mod, summary in summaries if summary.total > 0}
+                missing = {str(Path(mod)) for mod in (plan.modules or (".",))} - reported
+                if missing:
+                    printer("PIT produced no mutations report for " + ", ".join(sorted(missing)))
+                    return 1
             return proc.returncode
 
         # TypeScript (Stryker)
