@@ -114,13 +114,13 @@ def _activate_release_toolchain():
 
 
 def dispatch(resume=None, dry_run=False, release_version=None, next_version=None, cee_version=None,
-             accept_main_only=None, ced_version=None, cetp_version=None,
+             accept_main_only=None, ced_version=None, cevcd_version=None,
              skip_local_smoke=False, full_verify=False):
     from org.metadatacenter.train_support.release_intent import validate_intent, preflight
     try:
         intent = validate_intent(
             release_version, next_version, cee_version,
-            ced_version=ced_version, cetp_version=cetp_version,
+            ced_version=ced_version, cevcd_version=cevcd_version,
         )
         if accept_main_only and not intent:
             raise ValueError('--accept-main-only requires a release-intended train')
@@ -137,7 +137,7 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
         try:
             validate_intent(
                 release_version, next_version, cee_version, selected,
-                ced_version=ced_version, cetp_version=cetp_version,
+                ced_version=ced_version, cevcd_version=cevcd_version,
             )
             source = BuildTrain._read(f'trains/{selected}.json') if resume else None
             _activate_release_toolchain()

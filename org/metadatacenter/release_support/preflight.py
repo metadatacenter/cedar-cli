@@ -889,7 +889,7 @@ class ReleasePreflight:
         return []
 
     def check_component_promotion_rehearsal(self) -> list[PreflightFinding]:
-        """Rehearse CED and CETP promotion proofs before dispatching a release-intended train."""
+        """Rehearse CED and CEVCD promotion proofs before dispatching a release-intended train."""
         revisions = self.manifest.get("sourceRepositories", {})
         findings: list[PreflightFinding] = []
         for component in PUBLIC_COMPONENTS:

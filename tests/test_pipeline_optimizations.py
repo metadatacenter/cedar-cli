@@ -259,14 +259,14 @@ class NpmReleaseGuardsAndParallelTest(unittest.TestCase):
         self.assertIn(("npm", "run", "package:npm:prebuilt"), PACKAGES["cee"].main_build)
         self.assertNotIn(("npm", "run", "test:ci"), PACKAGES["cee"].development_check)
 
-    def test_reactor_tasks_cover_cetp_and_template_designer(self):
-        self.assertIn("dist", reactor_tasks.definitions(Path("/x/cedar-embeddable-term-picker")))
+    def test_reactor_tasks_cover_cevcd_and_template_designer(self):
+        self.assertIn("dist", reactor_tasks.definitions(Path("/x/cedar-embeddable-value-constraint-designer")))
         self.assertIn(
             "npm run prepare:components",
             reactor_tasks.definitions(Path("/x/cedar-template-designer")),
         )
 
-    def test_parallel_drive_runs_cee_ced_cetp_concurrently_after_model_verify(self):
+    def test_parallel_drive_runs_cee_ced_cevcd_concurrently_after_model_verify(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = NpmReleaseState(root / "state")

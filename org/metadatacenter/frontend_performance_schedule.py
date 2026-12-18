@@ -24,7 +24,7 @@ IDLE_SECONDS = 600
 OTHER_CPU_LIMIT = 60  # macOS ps: 100 is one fully occupied logical CPU.
 REPOSITORIES = ('cedar-workspace', 'cedar-template-designer', 'cedar-openview', 'cedar-monitoring',
                 'cedar-bridging', 'cedar-content-distribution', 'cedar-embeddable-editor',
-                'cedar-embeddable-designer', 'cedar-embeddable-term-picker',
+                'cedar-embeddable-designer', 'cedar-embeddable-value-constraint-designer',
                 'cedar-model-typescript-library', 'cedar-design-tokens', 'cedar-development', 'cedar-cli')
 
 

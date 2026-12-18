@@ -1,4 +1,4 @@
-"""The release's proof that a public CED or CETP package is the one its train tested."""
+"""The release's proof that a public CED or CEVCD package is the one its train tested."""
 import json
 import tempfile
 import unittest
@@ -23,7 +23,7 @@ from tests.test_release_train import (
 )
 
 CED = next(component for component in PUBLIC_COMPONENTS if component.id == "ced")
-CETP = next(component for component in PUBLIC_COMPONENTS if component.id == "cetp")
+CEVCD = next(component for component in PUBLIC_COMPONENTS if component.id == "cevcd")
 DEV_MODEL = "1.0.28-dev.20261108.g99988bcea5c1.t2032"
 PUBLIC_MODEL = "1.0.28"
 
@@ -59,9 +59,9 @@ class ComponentPromotionTest(unittest.TestCase):
             model_runtime_loader=(models or {}).__getitem__)
 
     def test_identical_bundles_promote_with_only_their_build_fingerprints_set_aside(self):
-        proof = self.compare(CETP, *self.pair(CETP))
+        proof = self.compare(CEVCD, *self.pair(CEVCD))
 
-        bundle = proof["provenBundles"]["cedar-embeddable-term-picker.js"]
+        bundle = proof["provenBundles"]["cedar-embeddable-value-constraint-designer.js"]
         self.assertEqual(bundle["bundleSha256"], bundle["publicBundleSha256"])
         self.assertEqual([
             "package.json:name",
@@ -102,54 +102,54 @@ class ComponentPromotionTest(unittest.TestCase):
             self.compare(CED, dev, public)
 
     def test_a_manifest_naming_other_build_inputs_is_refused(self):
-        dev, public = self.pair(CETP, public_kwargs={"inputs": ("dist/browser/other.js",)})
+        dev, public = self.pair(CEVCD, public_kwargs={"inputs": ("dist/browser/other.js",)})
         with self.assertRaisesRegex(ReleaseError, "outside allowed channel metadata: "
                                                   "bundle-manifest.json"):
-            self.compare(CETP, dev, public)
+            self.compare(CEVCD, dev, public)
 
     def test_a_changelog_changed_outside_the_release_entry_is_refused(self):
-        dev, public = self.pair(CETP, public_kwargs={
+        dev, public = self.pair(CEVCD, public_kwargs={
             "changelog": COMPONENT_RELEASED_CHANGELOG.replace(b"- Pending.", b"- Moved.")})
         with self.assertRaisesRegex(ReleaseError, "CHANGELOG.md outside the one current-release"):
-            self.compare(CETP, dev, public)
+            self.compare(CEVCD, dev, public)
 
     def test_a_train_that_already_carries_the_release_entry_is_a_promotion(self):
-        dev, public = self.pair(CETP, dev_kwargs={"changelog": COMPONENT_RELEASED_CHANGELOG})
-        proof = self.compare(CETP, dev, public)
+        dev, public = self.pair(CEVCD, dev_kwargs={"changelog": COMPONENT_RELEASED_CHANGELOG})
+        proof = self.compare(CEVCD, dev, public)
         self.assertNotIn("CHANGELOG.md:0.1.0 release entry", proof["allowedMetadataChanges"])
 
     def test_a_public_package_with_a_nexus_publish_config_is_refused(self):
-        dev, _ = self.pair(CETP)
+        dev, _ = self.pair(CEVCD)
         public = component_tarball(
-            CETP, COMPONENT_PUBLIC_VERSION, development=True, bundle=component_bundle(),
+            CEVCD, COMPONENT_PUBLIC_VERSION, development=True, bundle=component_bundle(),
             changelog=COMPONENT_RELEASED_CHANGELOG)
         with self.assertRaisesRegex(ReleaseError, "identifies @org.metadatacenter/"
-                                                  "cedar-embeddable-term-picker@0.1.0"):
-            self.compare(CETP, dev, public)
+                                                  "cedar-embeddable-value-constraint-designer@0.1.0"):
+            self.compare(CEVCD, dev, public)
 
     def test_a_file_only_one_package_ships_is_refused(self):
-        dev, public = self.pair(CETP, public_kwargs={"extra_files": {"extra.js": b"1"}})
+        dev, public = self.pair(CEVCD, public_kwargs={"extra_files": {"extra.js": b"1"}})
         with self.assertRaisesRegex(ReleaseError, "file set: development-only=\\[\\], "
                                                   "public-only=\\['extra.js'\\]"):
-            self.compare(CETP, dev, public)
+            self.compare(CEVCD, dev, public)
 
     def test_the_integration_model_runtime_must_be_the_one_the_train_built_against(self):
         module = b'export function integrate(){return 1}'
         models = {DEV_MODEL: model_tarball(DEV_MODEL), PUBLIC_MODEL: model_tarball(PUBLIC_MODEL)}
         dev, public = self.pair(
-            CETP, dev_kwargs={"integration": (module, runtimes(DEV_MODEL))},
+            CEVCD, dev_kwargs={"integration": (module, runtimes(DEV_MODEL))},
             public_kwargs={"integration": (module, runtimes(PUBLIC_MODEL))})
-        proof = self.compare(CETP, dev, public, models)
+        proof = self.compare(CEVCD, dev, public, models)
         self.assertIn("integration-manifest.json:source and verified model package provenance",
                       proof["allowedMetadataChanges"])
 
         models[PUBLIC_MODEL] = model_tarball(PUBLIC_MODEL, b"export const model = 2;")
         dev, public = self.pair(
-            CETP, dev_kwargs={"integration": (module, runtimes(DEV_MODEL))},
+            CEVCD, dev_kwargs={"integration": (module, runtimes(DEV_MODEL))},
             public_kwargs={"integration": (
                 module, runtimes(PUBLIC_MODEL, b"export const model = 2;"))})
-        with self.assertRaisesRegex(ReleaseError, "CETP promotion changes integration runtime"):
-            self.compare(CETP, dev, public, models)
+        with self.assertRaisesRegex(ReleaseError, "CEVCD promotion changes integration runtime"):
+            self.compare(CEVCD, dev, public, models)
 
     def test_the_integration_module_may_differ_only_in_its_reported_version(self):
         models = {DEV_MODEL: model_tarball(DEV_MODEL), PUBLIC_MODEL: model_tarball(PUBLIC_MODEL)}
@@ -164,9 +164,9 @@ class ComponentPromotionTest(unittest.TestCase):
                       proof["allowedMetadataChanges"])
 
     def test_a_public_changelog_without_its_release_entry_is_refused(self):
-        dev, public = self.pair(CETP, public_kwargs={"changelog": COMPONENT_CHANGELOG})
+        dev, public = self.pair(CEVCD, public_kwargs={"changelog": COMPONENT_CHANGELOG})
         with self.assertRaisesRegex(ReleaseError, "exactly one dated CHANGELOG.md entry for 0.1.0"):
-            self.compare(CETP, dev, public)
+            self.compare(CEVCD, dev, public)
 
 
 class ComponentPinAcceptanceTest(unittest.TestCase):

@@ -81,7 +81,7 @@ PIN_NAMES = {
     "cedar-model-typescript-library": "model library",
     "cedar-embeddable-editor": "CEE",
     "cedar-embeddable-designer": "CED",
-    "cedar-embeddable-term-picker": "CETP",
+    "cedar-embeddable-value-constraint-designer": "CEVCD",
     "cedar-design-tokens": "shared token",
 }
 

@@ -481,7 +481,7 @@ class ReleasePlanner:
             development_design_tokens_spec=token_spec,
             model_runtime_loader=lambda version: load_model_runtime(self.http, version),
         )
-        # The CED and CETP loop below reuses the names this record is built from, so the record is
+        # The CED and CEVCD loop below reuses the names this record is built from, so the record is
         # complete before that loop runs.
         cee_record = {
             "development": {
@@ -505,7 +505,7 @@ class ReleasePlanner:
         }
 
         # Carry the train's shared-component graph through release preparation too.
-        # Otherwise replacing CEE alone silently restores old tokens/CED/CETP locks.
+        # Otherwise replacing CEE alone silently restores old tokens/CED/CEVCD locks.
         # The release pins the train's own copy in the retained registry: the same version and
         # bytes, at an address Nexus does not clean up three days after the train.
         component_wiring = []
@@ -541,7 +541,7 @@ class ReleasePlanner:
         def retained_copy(published: dict) -> dict:
             return retained_payload(published)[0]
 
-        # CED and CETP release to npmjs on versions of their own. The release pins the public
+        # CED and CEVCD release to npmjs on versions of their own. The release pins the public
         # package the operator named, once it is proved a promotion of the one the train tested.
         public_components = {}
         by_repository = {component.repository: component for component in PUBLIC_COMPONENTS}
@@ -702,7 +702,7 @@ class ReleasePlanner:
 
 
 def _verify_public_records(manifest: dict, fetched: dict[str, dict]) -> None:
-    """Refuse a manifest whose public CEE, CED or CETP record holds another package's values.
+    """Refuse a manifest whose public CEE, CED or CEVCD record holds another package's values.
 
     Each record must name the tarball, integrity and SHA-256 its own package downloaded as, and a
     proof of its own bundles, and no two proofs may be one. Release 2.9.35's plan recorded CED's

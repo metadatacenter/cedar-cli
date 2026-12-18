@@ -1345,11 +1345,11 @@ class ReleasePlannerTest(unittest.TestCase):
             release_version="2.9.3", next_version="2.9.4-SNAPSHOT",
             train=TRAIN, cee_version=PUBLIC_VERSION, component_versions=versions)
 
-    def test_release_pins_proven_public_ced_and_cetp_into_their_consumers(self):
-        fixtures = [public_component_fixture("ced"), public_component_fixture("cetp")]
+    def test_release_pins_proven_public_ced_and_cevcd_into_their_consumers(self):
+        fixtures = [public_component_fixture("ced"), public_component_fixture("cevcd")]
         manifest = self.build_with_components(
             self.make_planner(public_components=fixtures),
-            ced=COMPONENT_PUBLIC_VERSION, cetp=COMPONENT_PUBLIC_VERSION)
+            ced=COMPONENT_PUBLIC_VERSION, cevcd=COMPONENT_PUBLIC_VERSION)
 
         for fixture in fixtures:
             record = manifest["publicComponents"][fixture["id"]]
@@ -1372,26 +1372,26 @@ class ReleasePlannerTest(unittest.TestCase):
         self.assertIn("cedar-embeddable-designer.js:CED version",
                       manifest["publicComponents"]["ced"]["promotionProof"]["allowedMetadataChanges"])
 
-    def test_the_cee_record_is_the_same_beside_ced_and_cetp(self):
+    def test_the_cee_record_is_the_same_beside_ced_and_cevcd(self):
         # Preparation pins the public CEE tarball and integrity this record names, and OpenView's
         # distribution check reads its proof, so a component's value in any of its fields stops
         # the release before it publishes anything.
         alone = self.make_planner().build(
             release_version="2.9.3", next_version="2.9.4-SNAPSHOT",
             train=TRAIN, cee_version=PUBLIC_VERSION)
-        fixtures = [public_component_fixture("ced"), public_component_fixture("cetp")]
+        fixtures = [public_component_fixture("ced"), public_component_fixture("cevcd")]
         beside = self.build_with_components(
             self.make_planner(public_components=fixtures),
-            ced=COMPONENT_PUBLIC_VERSION, cetp=COMPONENT_PUBLIC_VERSION)
+            ced=COMPONENT_PUBLIC_VERSION, cevcd=COMPONENT_PUBLIC_VERSION)
 
         self.assertEqual(alone["cee"], beside["cee"])
         self.assertIn("publicBundleSha256", beside["cee"]["promotionProof"])
 
     def test_a_record_holding_another_package_s_values_is_refused(self):
-        fixtures = [public_component_fixture("ced"), public_component_fixture("cetp")]
+        fixtures = [public_component_fixture("ced"), public_component_fixture("cevcd")]
         manifest = self.build_with_components(
             self.make_planner(public_components=fixtures),
-            ced=COMPONENT_PUBLIC_VERSION, cetp=COMPONENT_PUBLIC_VERSION)
+            ced=COMPONENT_PUBLIC_VERSION, cevcd=COMPONENT_PUBLIC_VERSION)
         records = {"cedar-embeddable-editor": manifest["cee"]["public"],
                    **{record["public"]["name"]: record["public"]
                       for record in manifest["publicComponents"].values()}}
@@ -1406,7 +1406,7 @@ class ReleasePlannerTest(unittest.TestCase):
                 {key: ced["public"][key] for key in ("tarball", "integrity", "tarballSha256")}),
             "does not prove cedar-embeddable-editor.js": lambda m: m["cee"].update(
                 promotionProof=ced["promotionProof"]),
-            "are one proof": lambda m: m["publicComponents"]["cetp"]["promotionProof"].update(
+            "are one proof": lambda m: m["publicComponents"]["cevcd"]["promotionProof"].update(
                 normalizedPayloadSha256=ced["promotionProof"]["normalizedPayloadSha256"]),
         }
         for message, corrupt in cases.items():
@@ -1425,8 +1425,8 @@ class ReleasePlannerTest(unittest.TestCase):
         self.assertEqual({"frontend-bridging"}, wired)
 
     def test_release_requires_the_public_version_of_each_component_its_train_built(self):
-        planner = self.make_planner(public_components=[public_component_fixture("cetp")])
-        with self.assertRaisesRegex(ReleaseError, "tested CETP .*--cetp-version"):
+        planner = self.make_planner(public_components=[public_component_fixture("cevcd")])
+        with self.assertRaisesRegex(ReleaseError, "tested CEVCD .*--cevcd-version"):
             self.build_with_components(planner)
 
     def test_release_refuses_a_public_component_its_train_did_not_test(self):
@@ -1437,9 +1437,9 @@ class ReleasePlannerTest(unittest.TestCase):
 
     def test_release_refuses_a_component_version_its_train_did_not_build(self):
         planner = self.make_planner(public_components=[public_component_fixture("ced")])
-        with self.assertRaisesRegex(ReleaseError, "built no CETP"):
+        with self.assertRaisesRegex(ReleaseError, "built no CEVCD"):
             self.build_with_components(
-                planner, ced=COMPONENT_PUBLIC_VERSION, cetp=COMPONENT_PUBLIC_VERSION)
+                planner, ced=COMPONENT_PUBLIC_VERSION, cevcd=COMPONENT_PUBLIC_VERSION)
 
     def test_release_refuses_a_public_component_missing_from_npmjs(self):
         planner = self.make_planner(public_components=[public_component_fixture("ced")])
@@ -1775,7 +1775,7 @@ class ReleaseStateAndCliTest(unittest.TestCase):
                 "--next-version", "2.9.4-SNAPSHOT",
                 "--from-train", TRAIN,
                 "--cee-version", PUBLIC_VERSION,
-                "--ced-version", "0.1.0", "--cetp-version", "0.1.0",
+                "--ced-version", "0.1.0", "--cevcd-version", "0.1.0",
             ])
             self.assertEqual(0, result.exit_code, result.output)
             self.assertIn("No changes made.", result.output)
@@ -1810,7 +1810,7 @@ class ReleaseStateAndCliTest(unittest.TestCase):
                 "--next-version", "2.9.4-SNAPSHOT",
                 "--from-train", TRAIN,
                 "--cee-version", PUBLIC_VERSION,
-                "--ced-version", "0.1.0", "--cetp-version", "0.1.0",
+                "--ced-version", "0.1.0", "--cevcd-version", "0.1.0",
             ])
             self.assertEqual(0, start.exit_code, start.output)
             self.assertIn("Phase:               accepted", start.output)
@@ -6106,7 +6106,7 @@ class ReleaseAcceptanceRecordTest(unittest.TestCase):
                 "--next-version", "2.9.4-SNAPSHOT",
                 "--from-train", TRAIN,
                 "--cee-version", PUBLIC_VERSION,
-                "--ced-version", "0.1.0", "--cetp-version", "0.1.0",
+                "--ced-version", "0.1.0", "--cevcd-version", "0.1.0",
                 "--accept-red-develop", "cedar-repo-server=33211136456",
                 "--accept-main-only", "cedar-template-editor",
                 "--accept-main-only", " cedar-workspace ",
@@ -6997,7 +6997,7 @@ class ToolchainResolverTest(unittest.TestCase):
             result = runner.invoke(release_train.app, [
                 "plan", "--version", "2.9.9", "--next-version", "2.9.10-SNAPSHOT",
                 "--from-train", "2.9.9-dev.20260905.1200", "--cee-version", "2.0.6",
-                "--ced-version", "0.1.0", "--cetp-version", "0.1.0",
+                "--ced-version", "0.1.0", "--cevcd-version", "0.1.0",
             ])
         self.assertEqual(1, result.exit_code, result.output)
         self.assertIn("Toolchain:           Java 17 from /jdk17; the shell offered Java 23",

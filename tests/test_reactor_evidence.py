@@ -150,7 +150,7 @@ class EvidenceTest(unittest.TestCase):
         refs = self.home / '.reactor/refs'
         artifacts.mkdir(parents=True)
         refs.mkdir()
-        for name in ('cedar-embeddable-editor', 'cedar-embeddable-term-picker'):
+        for name in ('cedar-embeddable-editor', 'cedar-embeddable-value-constraint-designer'):
             content = name.encode()
             packed = io.BytesIO()
             with tarfile.open(fileobj=packed, mode='w:gz') as archive:
@@ -167,7 +167,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(2, len(inputs))
         self.assertFalse(Path(environment['CEF_BUNDLE']).is_relative_to(self.repo))
         self.assertEqual(b'cedar-embeddable-editor', Path(environment['CEF_BUNDLE']).read_bytes())
-        self.assertEqual(b'cedar-embeddable-term-picker', Path(environment['PICKER_BUNDLE']).read_bytes())
+        self.assertEqual(b'cedar-embeddable-value-constraint-designer', Path(environment['PICKER_BUNDLE']).read_bytes())
         with reactor.session(self.home, ['cedar-embeddable-editor']):
             with self.assertRaisesRegex(reactor.ReactorError, 'require a completed'):
                 reactor.prepare_checks(repo, self.repo, self.home, environment, ['npm run test:ci'])

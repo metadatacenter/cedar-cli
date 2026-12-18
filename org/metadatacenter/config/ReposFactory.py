@@ -90,14 +90,15 @@ class ReposFactory:
         # the release train. Registered after design-tokens and the model library, which they
         # consume, and each publishes the package staged under dist-npm/ rather than its checkout
         # root, which is why the publish command names that directory.
-        term_picker = Repo("cedar-embeddable-term-picker", RepoType.ANGULAR,
-                           [V.PACKAGE_OWN, V.PACKAGE_LOCK_OWN, V.PACKAGE_LOCK_PACKAGES_OWN],
-                           is_frontend=True, allow_different_version=True, skip_from_release=True,
-                           published_package_path="dist-npm/cedar-embeddable-term-picker",
-                           build_command_list=['npm ci', 'npm run dist'],
-                           publish_command_list=[
-                               'npm publish ./dist-npm/cedar-embeddable-term-picker --tag=dev'])
-        repos.add_repo(term_picker)
+        value_constraint_designer = Repo(
+            "cedar-embeddable-value-constraint-designer", RepoType.ANGULAR,
+            [V.PACKAGE_OWN, V.PACKAGE_LOCK_OWN, V.PACKAGE_LOCK_PACKAGES_OWN],
+            is_frontend=True, allow_different_version=True, skip_from_release=True,
+            published_package_path="dist-npm/cedar-embeddable-value-constraint-designer",
+            build_command_list=['npm ci', 'npm run dist'],
+            publish_command_list=[
+                'npm publish ./dist-npm/cedar-embeddable-value-constraint-designer --tag=dev'])
+        repos.add_repo(value_constraint_designer)
 
         embeddable_designer = Repo("cedar-embeddable-designer", RepoType.ANGULAR,
                                    [V.PACKAGE_OWN, V.PACKAGE_LOCK_OWN, V.PACKAGE_LOCK_PACKAGES_OWN],

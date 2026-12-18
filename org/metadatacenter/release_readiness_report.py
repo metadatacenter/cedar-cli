@@ -176,7 +176,7 @@ class ReadinessReport:
                 component_versions=component_versions),
                 'cedarcli publish train-status; repair source issues and create a fresh train if needed')
             if self.rows[-1]['status'] == 'pass':
-                self.rows[-1]['detail'] = ('Train artifact contracts and public CEE, CED and CETP '
+                self.rows[-1]['detail'] = ('Train artifact contracts and public CEE, CED and CEVCD '
                                            'equivalence verified')
             if source:
                 def aligned():

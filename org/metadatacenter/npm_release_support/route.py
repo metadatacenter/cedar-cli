@@ -161,7 +161,7 @@ class NpmReleaseRoute:
 
         When the TypeScript model library is part of the run, it runs through `verify` first so
         npmjs serves it to downstream packages. Afterwards, its tail stages (`tag`..`development-checks`)
-        and any independent components (`cee`, `ced`, `cetp`) run concurrently in separate checkouts.
+        and any independent components (`cee`, `ced`, `cevcd`) run concurrently in separate checkouts.
         """
         run["failure"] = None
         run["waiting"] = None
