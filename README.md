@@ -115,7 +115,8 @@ manifest, and `cedarcli env status` summarises the servers in one line. A declar
 a found one by its leading parts, so `8.4` accepts `8.4.13` and `7.2.7` accepts only `7.2.7`.
 
 ```bash
-cedarcli check toolchain   # every entry, declared against found; fails on any difference
+cedarcli check toolchain        # host binaries and installed tools
+cedarcli check infrastructure   # offline source checks across all train repositories
 ```
 
 `check toolchain` also holds what the CLI does not run itself to the manifest. Every
@@ -123,17 +124,22 @@ cedarcli check toolchain   # every entry, declared against found; fails on any d
 its Docker image must name the declared tag, and the local image under that tag must be the pinned
 digest; the workstation commands pull that digest and point the tag at it when it is not, so a
 republished tag never reaches the visual tests. Docker Desktop must be at least the declared
-version. The server versions in `cedar-docker-build/bin/cedar-images-base.sh` must equal the native
-ones, except where `dockerImages.differences` declares a difference and why; today that is Keycloak,
-whose image stays at 22.0.4, the version production runs, until the 26.8.2 rollout.
+version. The six server pins in `cedar-docker-build/bin/cedar-images-base.sh` must match the
+manifest exactly. MySQL has an exact image patch within its native 8.4 series. Keycloak's
+image uses a separate, reviewed version in `dockerImages.differences`.
 
-The OpenSearch formula version and archive URL must agree with the native lock.
-The OpenSearch images in both Java workflows, local CI and the
-large-store Compose file must use the server patch and `dockerImages.opensearchDigest`. Check
-the manifest list on Docker Hub and public ECR when updating the digest. The client compatibility
-check compares major and minor versions separately. Release preflight reads the lock and all
-OpenSearch server pins from the train's exact Git commits. This comparison is self-contained
-and never queries staging or production.
+`cedarcli check infrastructure` checks local source files across the development train.
+Release preflight applies the same rules to the lock and files at the captured commits.
+Both paths are offline. Neither requires a running stack or contacts a deployment or registry.
+The checks cover the build arguments, Dockerfiles, Compose services, native formula selectors,
+Java CI and local CI, embedded test dependencies and large-store images. The OpenSearch
+workflows and large-store image also require `dockerImages.opensearchDigest`.
+Client libraries have their own compatibility rules.
+
+A difference in `testDifferences` applies only to the named test environment and server.
+Each exception records its native baseline, reason and exact package or engine pins. Review
+the exception whenever that baseline changes. Update the source and manifest together and
+run `cedarcli check infrastructure` before capturing a new train.
 
 The CLI's own packages must match `requirements.lock`. The file `requirements.txt` states what the CLI needs, and
 the lock, with a hash for every distribution, is what `cli.sh`, the setup below and CI install.

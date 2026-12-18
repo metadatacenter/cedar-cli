@@ -317,12 +317,12 @@ def statuses(environment: dict, toolchain: Toolchain = TOOLCHAIN) -> list[ToolSt
         rows.append(ToolStatus(name, declared, found, True, where))
     rows.extend(opensearch_pins(cedar_home, toolchain))
     pins = docker_image_pins(cedar_home, toolchain)
-    for name, native in toolchain.servers.items():
-        declared = toolchain.docker_differences.get(name, native)
+    for name in toolchain.servers:
+        declared = toolchain.image_version(name)
         reason = toolchain.docker_difference_reasons.get(name)
         rows.append(ToolStatus(f"image:{name}", declared, pins.get(name), False,
                                "intended difference, below" if reason else toolchain.docker_pins,
-                               kind="checked"))
+                               verdict=pins.get(name) == declared, kind="checked"))
     return rows
 
 

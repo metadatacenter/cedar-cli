@@ -56,8 +56,40 @@
     "differences": {
       "keycloak": {
         "version": "22.0.4",
-        "reason": "Production runs Keycloak 22.0.4 until the 26.8.2 rollout in BACKEND-ROADMAP.md; the workstation runs 26.8.2 to rehearse it."
+        "reason": "Production runs Keycloak 22.0.4 until the 26.8.2 rollout in BACKEND-ROADMAP.md; the workstation runs 26.8.2 to rehearse it.",
+        "native": "26.8.2"
       }
+    },
+    "mysqlVersion": "8.4.11",
+    "keycloakSha256": "d00d88fc9dd73b022e0109f09353374049955de18dd089d2e2da927f1ba52434"
+  },
+  "testDifferences": {
+    "large-store.mongodb": {
+      "native": "8.0.38",
+      "version": "5.0.31",
+      "reason": "Keep the existing benchmark volume readable until it is rebuilt for MongoDB 8."
+    },
+    "large-store.neo4j": {
+      "native": "5.26.32",
+      "version": "5.26.0",
+      "reason": "Keep the retained benchmark store with its original Neo4j and matching APOC until it is reloaded."
+    },
+    "embedded.mongodb": {
+      "native": "8.0.38",
+      "packageVersion": "5.0.0",
+      "selector": "8.0",
+      "reason": "Flapdoodle selects MongoDB 8.0.23 for V8_0 in this package. Review the resolved binary whenever the package changes."
+    },
+    "embedded.mysql": {
+      "native": "8.4",
+      "packageVersion": "3.3.1",
+      "version": "11.4.5",
+      "reason": "MariaDB4j supplies MariaDB binaries for isolated SQL tests in place of a running MySQL service."
+    },
+    "embedded.redis": {
+      "native": "7.2.7",
+      "packageVersion": "1.4.4",
+      "reason": "The embedded-redis package bundles platform-specific binaries including Redis 6.2.6 on macOS and Linux x64 and 6.2.7 on Linux ARM."
     }
   }
 }

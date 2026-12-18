@@ -230,3 +230,17 @@ def toolchain():
     """
     from org.metadatacenter.worker.ToolchainWorker import ToolchainWorker
     exit_on_failure(ToolchainWorker.check())
+
+
+@app.command("infrastructure")
+def infrastructure():
+    """Check all six servers' source pins across local train repositories, entirely offline."""
+    from pathlib import Path
+    from org.metadatacenter.infrastructure_pins import working_tree
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+    errors = working_tree(Path(invocation_environment()["CEDAR_HOME"]))
+    for error in errors:
+        typer.echo(error, err=True)
+    if errors:
+        raise typer.Exit(1)
+    typer.echo("Infrastructure pins match toolchain.json for MongoDB, MySQL, Redis, OpenSearch, Neo4j and Keycloak.")
