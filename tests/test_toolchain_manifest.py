@@ -77,6 +77,7 @@ def test_a_declared_version_matches_by_leading_parts(declared, found, expected):
 
 
 @pytest.mark.parametrize("change, message", [
+    (lambda d: d["dockerImages"].update(opensearchDigest="abc"), "dockerImages.opensearchDigest"),
     (lambda d: d["maven"].update(sha512="abc"), "maven.sha512"),
     (lambda d: d["servers"].pop("redis"), "servers lacks redis"),
     (lambda d: d["python"].update(version="latest"), "python.version"),
@@ -398,6 +399,30 @@ def test_the_docker_pins_are_read_by_server(tmp_path):
     assert toolchain_check.docker_image_pins(tmp_path) == {"mongodb": "8.0.38", "keycloak": "22.0.4"}
 
 
+def test_opensearch_consumer_pins_require_the_server_patch_and_digest(tmp_path):
+    version = TOOLCHAIN.servers["opensearch"]
+    image = f"opensearchproject/opensearch:{version}@{TOOLCHAIN.opensearch_digest}"
+    for relative in toolchain_check.OPENSEARCH_CONSUMERS:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'image="{image}"\n')
+    formula = tmp_path / "cedar-development/ops/runtime/cedar-opensearch.rb"
+    formula.parent.mkdir(parents=True)
+    url = f"https://example.org/{version}/opensearch-min-{version}-linux-arm64.tar.gz"
+    formula.write_text(f'version "{version}"\nurl "{url}"\n')
+    rows = toolchain_check.opensearch_pins(tmp_path)
+    assert len(rows) == 5 and all(row.ok for row in rows)
+    for stale in [image.replace(version, "2.19.0"), image.split("@")[0],
+                  image.split("@")[0] + "@sha256:" + "0" * 64, ""]:
+        path.write_text(f"# {image}\nimage: {stale}\n")
+        assert [row.where for row in toolchain_check.opensearch_pins(tmp_path) if not row.ok] == [relative]
+    path.unlink()
+    assert [row.where for row in toolchain_check.opensearch_pins(tmp_path) if not row.ok] == [relative]
+    path.write_text(f"image: {image}\n")
+    formula.write_text(f'version "{version}"\nurl "https://example.org/stale.tar.gz"\n')
+    assert [row.name for row in toolchain_check.opensearch_pins(tmp_path) if not row.ok] == ["opensearch-formula"]
+
+
 def test_the_production_keycloak_pin_is_a_declared_difference():
     assert TOOLCHAIN.docker_differences["keycloak"] != TOOLCHAIN.servers["keycloak"]
     assert "Production" in TOOLCHAIN.docker_difference_reasons["keycloak"]
@@ -469,3 +494,48 @@ def test_an_unknown_keycloak_is_refused(tmp_path):
     (keycloak / "version.txt").unlink()
     with pytest.raises(DevError, match="Cannot tell which Keycloak"):
         DevWorker.require_listener_matches_keycloak(home, keycloak)
+
+
+def test_release_checks_captured_opensearch_lock_and_sources_without_live_probes(tmp_path):
+    from org.metadatacenter.release_support.preflight import ReleasePreflight
+
+    data = manifest_data()
+    data["servers"]["opensearch"] = version = "2.19.123"
+    data["dockerImages"]["opensearchDigest"] = digest = "sha256:" + "d" * 64
+    lock = "cedar-cli/org/metadatacenter/release_support/toolchain.json"
+    docker = data["dockerImages"]["pins"]
+    formula = "cedar-development/ops/runtime/cedar-opensearch.rb"
+    sources = {
+        lock: json.dumps(data),
+        docker: ("export IMAGE_VERSION=1-SNAPSHOT\nexport CEDAR_MAVEN_VERSION=1-SNAPSHOT\n"
+                 f"export OPENSEARCH_VERSION={version}"),
+        formula: (f'version "{version}"\n'
+                  f'url "https://example.org/{version}/opensearch-min-{version}-linux-arm64.tar.gz"'),
+        **{path: f"image=opensearchproject/opensearch:{version}@{digest}"
+           for path in toolchain_check.OPENSEARCH_CONSUMERS},
+    }
+    revisions = {path.split("/")[0]: hashlib.sha1(path.encode()).hexdigest() for path in sources}
+
+    def git(args, **kwargs):
+        assert args[:2] == ["git", "-C"] and args[3] == "show"
+        repo = Path(args[2]).name
+        sha, relative = args[4].split(":", 1)
+        assert sha == revisions[repo]
+        content = sources.get(f"{repo}/{relative}")
+        return subprocess.CompletedProcess(args, int(content is None), content or "", "")
+
+    preflight = ReleasePreflight(
+        {"sourceRepositories": revisions, "releaseRepositories": ["cedar-docker-build"],
+         "sourceVersion": "1-SNAPSHOT", "frontendSurfaces": []},
+        environment={"CEDAR_HOME": str(tmp_path)}, command_runner=git,
+    )
+    assert preflight.check_source_contract() == []
+    for path in [docker, formula, *toolchain_check.OPENSEARCH_CONSUMERS, lock]:
+        original = sources[path]
+        for invalid in (original.replace(version, "2.19.122"), None):
+            sources[path] = invalid
+            findings = preflight.check_source_contract()
+            assert any(f.fatal and (path in f.message or path == lock) for f in findings)
+        sources[path] = original
+    sources[docker] += f"\nexport OPENSEARCH_VERSION={version}"
+    assert preflight.check_source_contract()[0].fatal

@@ -1,6 +1,8 @@
 """CEDAR release preflight."""
 from __future__ import annotations
 from org.metadatacenter import smoke_gate
+from org.metadatacenter.release_support import toolchain_manifest
+from org.metadatacenter.release_support.toolchain_check import opensearch_source_pins
 from org.metadatacenter.worker.ComponentWorker import (
     COMPONENT_REMEDY, ComponentGateError, ComponentWorker,
 )
@@ -1207,9 +1209,40 @@ class ReleasePreflight:
             for finding in findings if finding.is_failure
         ]
 
+    def _opensearch_findings(self) -> list[PreflightFinding]:
+        """Use the train's own lock, never the installed CLI, live nodes or registry."""
+        lock = "org/metadatacenter/release_support/toolchain.json"
+        data = self._source_json("cedar-cli", lock)
+        remedy = "align the OpenSearch pins with the train's toolchain.json and build a new train"
+        try:
+            toolchain = toolchain_manifest.parse(data or {})
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            return [PreflightFinding("source", "fail", f"invalid train source cedar-cli/{lock}: {exc}", remedy)]
+
+        def read(relative):
+            return self._source_content(*relative.split("/", 1))
+
+        version = toolchain.servers["opensearch"]
+        findings = []
+        docker = "cedar-docker-build/bin/cedar-images-base.sh"
+        exports = re.findall(r"(?m)^export OPENSEARCH_VERSION=(\S+)", read(docker) or "")
+        if toolchain.docker_pins != docker or exports != [version]:
+            findings.append(PreflightFinding(
+                "source", "fail", f"train source {docker} must declare OPENSEARCH_VERSION={version} "
+                f"exactly once (found {exports})", remedy))
+        for row in opensearch_source_pins(read, toolchain):
+            if not row.ok:
+                expected = version if row.name == "opensearch-formula" else f"{version}@{toolchain.opensearch_digest}"
+                findings.append(PreflightFinding(
+                    "source", "fail", f"train source {row.where} requires OpenSearch {expected} "
+                    f"(found {row.found or 'no pin'})", remedy))
+        return findings
+
     def check_source_contract(self) -> list[PreflightFinding]:
         """Validate build and publication topology in the exact immutable train commits."""
         findings = []
+        if "cedar-docker-build" in self.manifest.get("releaseRepositories", []):
+            findings.extend(self._opensearch_findings())
         source_version = self.manifest.get("sourceVersion")
         required: dict[str, set[str]] = {}
         for phase in self.manifest.get("mavenPhases", []):

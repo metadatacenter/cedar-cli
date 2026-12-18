@@ -306,6 +306,8 @@ from org.metadatacenter.release_support.toolchain_check import (
     _walk,
     docker_image_pins,
     locked_drift,
+    opensearch_pins,
+    opensearch_source_pins,
     playwright_image_references,
     playwright_lock_versions,
     python_lock_drift,

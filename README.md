@@ -125,8 +125,17 @@ digest; the workstation commands pull that digest and point the tag at it when i
 republished tag never reaches the visual tests. Docker Desktop must be at least the declared
 version. The server versions in `cedar-docker-build/bin/cedar-images-base.sh` must equal the native
 ones, except where `dockerImages.differences` declares a difference and why; today that is Keycloak,
-whose image stays at 22.0.4, the version production runs, until the 26.8.2 rollout. The CLI's own
-packages must be those `requirements.lock` names: `requirements.txt` states what the CLI needs, and
+whose image stays at 22.0.4, the version production runs, until the 26.8.2 rollout.
+
+The OpenSearch formula version and archive URL must agree with the native lock.
+The OpenSearch images in both Java workflows, local CI and the
+large-store Compose file must use the server patch and `dockerImages.opensearchDigest`. Check
+the manifest list on Docker Hub and public ECR when updating the digest. The client compatibility
+check compares major and minor versions separately. Release preflight reads the lock and all
+OpenSearch server pins from the train's exact Git commits. This comparison is self-contained
+and never queries staging or production.
+
+The CLI's own packages must match `requirements.lock`. The file `requirements.txt` states what the CLI needs, and
 the lock, with a hash for every distribution, is what `cli.sh`, the setup below and CI install.
 
 `cedarcli dev copy-keycloak-listener` refuses to install a listener built for another Keycloak major

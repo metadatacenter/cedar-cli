@@ -46,11 +46,12 @@
     "mongodb": "8.0.38",
     "mysql": "8.4",
     "redis": "7.2.7",
-    "opensearch": "2.19.1",
+    "opensearch": "2.19.9",
     "neo4j": "5.26.32",
     "keycloak": "26.8.2"
   },
   "dockerImages": {
+    "opensearchDigest": "sha256:a18d1ba5245830372a50c159074e35caefbd9bf8300a3183815a5b6bae181b43",
     "pins": "cedar-docker-build/bin/cedar-images-base.sh",
     "differences": {
       "keycloak": {

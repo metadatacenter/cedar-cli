@@ -63,6 +63,7 @@ class Toolchain:
     playwright_image_digest: str
     docker_minimum_desktop: str
     servers: dict
+    opensearch_digest: str
     docker_pins: str
     docker_differences: dict
     docker_difference_reasons: dict
@@ -123,6 +124,8 @@ def parse(data: dict) -> Toolchain:
         raise ToolchainManifestError("playwright.imageDigest must be a sha256: image digest")
     if not str(playwright.get("image", "")).endswith(f":v{playwright.get('version')}-noble"):
         raise ToolchainManifestError("playwright.image must be the v<version>-noble tag of playwright.version")
+    if not isinstance(images.get("opensearchDigest"), str) or not _DIGEST.fullmatch(images["opensearchDigest"]):
+        raise ToolchainManifestError("dockerImages.opensearchDigest must be a sha256: image digest")
     differences = images.get("differences") or {}
     unknown = [name for name in differences if name not in SERVERS]
     if unknown:
@@ -148,6 +151,7 @@ def parse(data: dict) -> Toolchain:
         playwright_image=playwright["image"],
         playwright_image_digest=playwright["imageDigest"],
         docker_minimum_desktop=_version("docker.minimumDesktop", docker.get("minimumDesktop")),
+        opensearch_digest=images["opensearchDigest"],
         docker_pins=images.get("pins", "cedar-docker-build/bin/cedar-images-base.sh"),
         docker_differences={name: _version(f"dockerImages.differences.{name}", entry.get("version"))
                             for name, entry in differences.items()},

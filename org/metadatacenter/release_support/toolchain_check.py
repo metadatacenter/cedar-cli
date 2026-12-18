@@ -9,6 +9,7 @@ provisioning failed.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import os
@@ -164,6 +165,51 @@ def docker_image_pins(cedar_home: Path, toolchain: Toolchain = TOOLCHAIN) -> dic
     return pins
 
 
+# These run the upstream engine directly, outside cedar-docker-build. A missing
+# reference in a checked-out consumer must fail too, even when the host is current.
+OPENSEARCH_CONSUMERS = (
+    "cedar-microservice-libraries/.github/workflows/ci.yml",
+    "cedar-resource-server/.github/workflows/ci.yml",
+    "cedar-development/ops/checks/local-ci.json",
+    "cedar-development/ops/e2e/rest-perf/large-store/compose.yml",
+)
+
+
+def opensearch_source_pins(read: Callable[[str], str | None], toolchain: Toolchain) -> list[ToolStatus]:
+    """Compare declared inputs only. The caller selects a working tree or immutable Git objects."""
+    version = toolchain.servers["opensearch"]
+    expected = f"{version}@{toolchain.opensearch_digest}"
+    rows = []
+    for relative in OPENSEARCH_CONSUMERS:
+        lines = (read(relative) or "").splitlines()
+        refs = {ref for line in lines if not line.lstrip().startswith("#")
+                for ref in re.findall(r"""opensearchproject/opensearch:([^\s'"\\]+)""", line)}
+        ok = refs == {expected}
+        rows.append(ToolStatus("opensearch-image", version, version if ok else ", ".join(sorted(refs)),
+                               False, relative, verdict=ok, kind="checked"))
+    formula = "cedar-development/ops/runtime/cedar-opensearch.rb"
+    source = read(formula) or ""
+    declared = re.findall(r'(?m)^\s*version "([^"]+)"', source)
+    urls = re.findall(r'(?m)^\s*url "([^"]+)"', source)
+    archive = f"/{version}/opensearch-min-{version}-linux-arm64.tar.gz"
+    matches = declared == [version] and len(urls) == 1 and urls[0].endswith(archive)
+    rows.append(ToolStatus("opensearch-formula", version, version if matches else "check version and URL",
+                           False, formula, verdict=matches, kind="checked"))
+    return rows
+
+
+def opensearch_pins(home: Path, toolchain: Toolchain = TOOLCHAIN) -> list[ToolStatus]:
+    def read(relative):
+        try:
+            return (home / relative).read_text()
+        except OSError:
+            return None
+
+    # A workstation may have only a subset of the repositories, a release needs all inputs.
+    return [row for row in opensearch_source_pins(read, toolchain)
+            if (home / Path(row.where).parts[0]).is_dir()]
+
+
 def python_lock_drift(lock: Path) -> list[str]:
     """Each package the running interpreter has at a version other than the lock names."""
     from importlib import metadata
@@ -269,6 +315,7 @@ def statuses(environment: dict, toolchain: Toolchain = TOOLCHAIN) -> list[ToolSt
     for name, declared in toolchain.servers.items():
         found, where = servers[name]
         rows.append(ToolStatus(name, declared, found, True, where))
+    rows.extend(opensearch_pins(cedar_home, toolchain))
     pins = docker_image_pins(cedar_home, toolchain)
     for name, native in toolchain.servers.items():
         declared = toolchain.docker_differences.get(name, native)
