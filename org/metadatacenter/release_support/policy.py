@@ -101,8 +101,9 @@ PUBLIC_COMPONENTS = (
         "ced", "CED", "cedar-embeddable-designer",
         "@org.metadatacenter/cedar-embeddable-designer", "cedar-embeddable-designer"),
     PublicComponent(
-        "cetp", "CETP", "cedar-embeddable-term-picker",
-        "@org.metadatacenter/cedar-embeddable-term-picker", "cedar-embeddable-term-picker"),
+        "cevcd", "CEVCD", "cedar-embeddable-value-constraint-designer",
+        "@org.metadatacenter/cedar-embeddable-value-constraint-designer",
+        "cedar-embeddable-value-constraint-designer"),
 )
 
 

@@ -78,8 +78,8 @@ class SplitFrontendRegistrationTest(unittest.TestCase):
     def test_angular_publication_builds_staged_output_before_explicit_publish(self, repos):
         for name, expected in (
             ("cedar-workspace", ['npm ci', 'npm run build', NPM_PUBLISH]),
-            ("cedar-embeddable-term-picker", ['npm ci', 'npm run dist',
-                'npm publish ./dist-npm/cedar-embeddable-term-picker --tag=dev']),
+            ("cedar-embeddable-value-constraint-designer", ['npm ci', 'npm run dist',
+                'npm publish ./dist-npm/cedar-embeddable-value-constraint-designer --tag=dev']),
         ):
             with self.subTest(repository=name):
                 task = PlanTask("Publish", TaskType.PUBLISH, repos.map[name])

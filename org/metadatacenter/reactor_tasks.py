@@ -56,13 +56,13 @@ def definitions(repo):
             'package': task('package', reads=['dist']),
             'browser': task('browser', reads=['dist']),
         }
-    if name == 'cedar-embeddable-term-picker':
+    if name == 'cedar-embeddable-value-constraint-designer':
         return {
             'dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'unit': task('unit'), 'lint': task('all'), 'format': task('all'), 'types': task('all'),
             'packaging': task('all'),
-            'browser': task('browser', reads=['dist-bundle/cedar-embeddable-term-picker.js']),
-            'npm run test:visual': task('browser', reads=['dist-bundle/cedar-embeddable-term-picker.js']),
+            'browser': task('browser', reads=['dist-bundle/cedar-embeddable-value-constraint-designer.js']),
+            'npm run test:visual': task('browser', reads=['dist-bundle/cedar-embeddable-value-constraint-designer.js']),
         }
     if name == 'cedar-template-designer':
         return {

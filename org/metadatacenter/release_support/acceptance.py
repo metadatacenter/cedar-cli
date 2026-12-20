@@ -192,7 +192,7 @@ class ReleaseAcceptance:
         return checks
 
     def _consumers_pin_the_proven_components(self, manifest: dict) -> list[dict]:
-        """Each released consumer of CED or CETP installs the public package the plan proved."""
+        """Each released consumer of CED or CEVCD installs the public package the plan proved."""
         components = manifest.get("publicComponents") or {}
         if not components:
             return []

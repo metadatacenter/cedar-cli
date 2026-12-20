@@ -77,6 +77,7 @@ def test_a_declared_version_matches_by_leading_parts(declared, found, expected):
 
 
 @pytest.mark.parametrize("change, message", [
+    (lambda d: d["dockerImages"].update(opensearchDigest="abc"), "dockerImages.opensearchDigest"),
     (lambda d: d["maven"].update(sha512="abc"), "maven.sha512"),
     (lambda d: d["servers"].pop("redis"), "servers lacks redis"),
     (lambda d: d["python"].update(version="latest"), "python.version"),
@@ -396,6 +397,30 @@ def test_the_docker_pins_are_read_by_server(tmp_path):
     pins.parent.mkdir(parents=True)
     pins.write_text("export MONGO_VERSION=8.0.38\nexport KEYCLOAK_VERSION=22.0.4\nexport NGINX_VERSION=1.30.7\n")
     assert toolchain_check.docker_image_pins(tmp_path) == {"mongodb": "8.0.38", "keycloak": "22.0.4"}
+
+
+def test_opensearch_consumer_pins_require_the_server_patch_and_digest(tmp_path):
+    version = TOOLCHAIN.servers["opensearch"]
+    image = f"opensearchproject/opensearch:{version}@{TOOLCHAIN.opensearch_digest}"
+    for relative in toolchain_check.OPENSEARCH_CONSUMERS:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'image="{image}"\n')
+    formula = tmp_path / "cedar-development/ops/runtime/cedar-opensearch.rb"
+    formula.parent.mkdir(parents=True)
+    url = f"https://example.org/{version}/opensearch-min-{version}-linux-arm64.tar.gz"
+    formula.write_text(f'version "{version}"\nurl "{url}"\n')
+    rows = toolchain_check.opensearch_pins(tmp_path)
+    assert len(rows) == 5 and all(row.ok for row in rows)
+    for stale in [image.replace(version, "2.19.0"), image.split("@")[0],
+                  image.split("@")[0] + "@sha256:" + "0" * 64, ""]:
+        path.write_text(f"# {image}\nimage: {stale}\n")
+        assert [row.where for row in toolchain_check.opensearch_pins(tmp_path) if not row.ok] == [relative]
+    path.unlink()
+    assert [row.where for row in toolchain_check.opensearch_pins(tmp_path) if not row.ok] == [relative]
+    path.write_text(f"image: {image}\n")
+    formula.write_text(f'version "{version}"\nurl "https://example.org/stale.tar.gz"\n')
+    assert [row.name for row in toolchain_check.opensearch_pins(tmp_path) if not row.ok] == ["opensearch-formula"]
 
 
 def test_the_production_keycloak_pin_is_a_declared_difference():

@@ -1,4 +1,4 @@
-"""`cedarcli release npm`: publish the model library, CEE, CED and CETP to public npmjs."""
+"""`cedarcli release npm`: publish the model library, CEE, CED and CEVCD to public npmjs."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -21,9 +21,9 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 
 app = typer.Typer(no_args_is_help=True)
 
-PACKAGES_HELP = "Packages to release, as <package>@<version>: model, cee, ced or cetp"
+PACKAGES_HELP = "Packages to release, as <package>@<version>: model, cee, ced or cevcd"
 NEXT_HELP = "Each package's next development base, as <package>@<version>"
-MODEL_HELP = "Public model version CEE, CED and CETP pin, when the model is not released in the run"
+MODEL_HELP = "Public model version CEE, CED and CEVCD pin, when the model is not released in the run"
 DEV_MODEL_HELP = "Development model version develop returns to, instead of the one it pinned before"
 NOTES_HELP = "Markdown bullets for a package's changelog entry and release draft, as <package>=<file>"
 DEFER_HELP = "Leave the lock baseline refresh in cedar-development to the operator"
@@ -113,7 +113,7 @@ def _render_next_steps(run: dict) -> None:
         _say("Publishing is not deployment. Pin the public CEE in its consumers with:")
         _say(f"  node $CEDAR_HOME/cedar-development/ops/release/propagate-cee-release.mjs --apply {version}")
     for record in run["packages"]:
-        if record["package"] in ("ced", "cetp"):
+        if record["package"] in ("ced", "cevcd"):
             _say(f"Name {PACKAGES[record['package']].title} {record['version']} in the next platform "
                  f"release: cedarcli release plan ... --{record['package']}-version {record['version']}")
     _say("Once CI has published each advanced develop head: cedarcli publish components --apply")
@@ -166,7 +166,7 @@ def start(
         help="Run full browser/visual local CI on the mechanical post-release develop version advance"),
     serial: bool = typer.Option(
         False, "--serial",
-        help="Run CEE, CED and CETP sequentially instead of concurrently after the model verifies"),
+        help="Run CEE, CED and CEVCD sequentially instead of concurrently after the model verifies"),
 ):
     """Release packages to npmjs through a recorded, resumable route."""
     state = NpmReleaseState()

@@ -12,8 +12,8 @@ from org.metadatacenter.release_support.preflight import ReleasePreflight
 
 
 def validate_intent(version, next_version, cee_version, train=None, *,
-                    ced_version=None, cetp_version=None):
-    if not any((version, next_version, cee_version, ced_version, cetp_version)):
+                    ced_version=None, cevcd_version=None):
+    if not any((version, next_version, cee_version, ced_version, cevcd_version)):
         return None
     if not all((version, next_version, cee_version)):
         raise ValueError('Release-intended trains require --release-version, --next-version and --cee-version together')
@@ -22,8 +22,8 @@ def validate_intent(version, next_version, cee_version, train=None, *,
         _validate_stable_version(cee_version, 'CEE version')
         if ced_version is not None:
             _validate_stable_version(ced_version, 'CED version')
-        if cetp_version is not None:
-            _validate_stable_version(cetp_version, 'CETP version')
+        if cevcd_version is not None:
+            _validate_stable_version(cevcd_version, 'CEVCD version')
         if not NEXT_VERSION_RE.fullmatch(next_version):
             raise ReleaseError('next version must be MAJOR.MINOR.PATCH-SNAPSHOT')
         if _stable_version_key(next_version.removesuffix('-SNAPSHOT')) <= _stable_version_key(version):
@@ -35,8 +35,8 @@ def validate_intent(version, next_version, cee_version, train=None, *,
     result = dict(releaseVersion=version, nextDevelopmentVersion=next_version, ceeVersion=cee_version)
     if ced_version is not None:
         result['cedVersion'] = ced_version
-    if cetp_version is not None:
-        result['cetpVersion'] = cetp_version
+    if cevcd_version is not None:
+        result['cevcdVersion'] = cevcd_version
     return result
 
 

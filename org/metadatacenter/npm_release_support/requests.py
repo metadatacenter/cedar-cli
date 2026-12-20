@@ -151,7 +151,7 @@ def parse_run_request(
         _stable(pinned_model, "model version")
     if development_model_version:
         if not consumers:
-            raise NpmReleaseError("--dev-model-version applies only to CEE, CED and CETP")
+            raise NpmReleaseError("--dev-model-version applies only to CEE, CED and CEVCD")
         if not DEV_MODEL_VERSION.fullmatch(development_model_version):
             raise NpmReleaseError(
                 f"--dev-model-version {development_model_version!r} is not a model development version")

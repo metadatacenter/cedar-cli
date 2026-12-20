@@ -127,12 +127,12 @@ PACKAGES: dict[str, NpmPackage] = {
             changelog="CHANGELOG.md",
         ),
         NpmPackage(
-            id="cetp",
-            title="CETP",
-            repository="cedar-embeddable-term-picker",
-            public_name="cedar-embeddable-term-picker",
-            dev_name="@org.metadatacenter/cedar-embeddable-term-picker",
-            stage_directory="dist-npm/cedar-embeddable-term-picker",
+            id="cevcd",
+            title="CEVCD",
+            repository="cedar-embeddable-value-constraint-designer",
+            public_name="cedar-embeddable-value-constraint-designer",
+            dev_name="@org.metadatacenter/cedar-embeddable-value-constraint-designer",
+            stage_directory="dist-npm/cedar-embeddable-value-constraint-designer",
             installs=(".", "browser"),
             gate=(
                 ("npm", "run", "lint"),
@@ -152,4 +152,4 @@ PACKAGES: dict[str, NpmPackage] = {
 
 # The model is compiled into the other three, so it is released first. The other three do not
 # build against one another, so their relative order is only a convention.
-RELEASE_ORDER = ("model", "cee", "ced", "cetp")
+RELEASE_ORDER = ("model", "cee", "ced", "cevcd")

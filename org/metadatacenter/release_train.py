@@ -306,6 +306,8 @@ from org.metadatacenter.release_support.toolchain_check import (
     _walk,
     docker_image_pins,
     locked_drift,
+    opensearch_pins,
+    opensearch_source_pins,
     playwright_image_references,
     playwright_lock_versions,
     python_lock_drift,
@@ -354,11 +356,11 @@ def _build_or_exit(
     from_train: str,
     cee_version: str,
     ced_version: str | None = None,
-    cetp_version: str | None = None,
+    cevcd_version: str | None = None,
 ) -> dict:
     component_versions = {
         identifier: version
-        for identifier, version in (("ced", ced_version), ("cetp", cetp_version))
+        for identifier, version in (("ced", ced_version), ("cevcd", cevcd_version))
         if version
     }
     try:
@@ -426,7 +428,7 @@ def readiness(
     model_version: str = typer.Option(None, "--model-version", help="Expected public TypeScript model version"),
     cee_version: str = typer.Option(None, "--cee-version", help="Expected public CEE version"),
     ced_version: str = typer.Option(None, "--ced-version", help="Expected public CED version"),
-    cetp_version: str = typer.Option(None, "--cetp-version", help="Expected public CETP version"),
+    cevcd_version: str = typer.Option(None, "--cevcd-version", help="Expected public CEVCD version"),
     from_train: str = typer.Option(None, "--from-train", help="Completed train whose artifacts and source should be checked"),
     release_version: str = typer.Option(
         None, "--version", help="Intended CEDAR release version, to check the arithmetic"),
@@ -453,14 +455,14 @@ def readiness(
             model_version=model_version, cee_version=cee_version, train=from_train,
             packaging=not skip_packaging,
             component_versions={identifier: version for identifier, version in
-                                (("ced", ced_version), ("cetp", cetp_version)) if version})
+                                (("ced", ced_version), ("cevcd", cevcd_version)) if version})
         for row in rows:
             console.print(f"{row['status'].upper()} — {row['check']}: {row['detail']}", markup=False)
             if row['next']:
                 console.print(f"  Next: {row['next']}", markup=False)
         console.print('Readiness is advisory; release plan/start still enforce every release gate.')
         raise typer.Exit(0 if all(row['status'] == 'pass' for row in rows) else 1)
-    if model_version or cee_version or ced_version or cetp_version or from_train:
+    if model_version or cee_version or ced_version or cevcd_version or from_train:
         console.print('Package and train options require --full.')
         raise typer.Exit(1)
     try:
@@ -489,7 +491,7 @@ def plan(
     from_train: str = typer.Option(..., "--from-train", help="Completed development build train"),
     cee_version: str = typer.Option(..., "--cee-version", help="Exact public npmjs CEE version"),
     ced_version: str = typer.Option(..., "--ced-version", help="Exact public npmjs CED version"),
-    cetp_version: str = typer.Option(..., "--cetp-version", help="Exact public npmjs CETP version"),
+    cevcd_version: str = typer.Option(..., "--cevcd-version", help="Exact public npmjs CEVCD version"),
     accept_red_develop: list[str] = typer.Option(
         None, "--accept-red-develop", help=ACCEPT_RED_DEVELOP_HELP),
     accept_main_only: list[str] = typer.Option(
@@ -498,7 +500,7 @@ def plan(
     """Settle every release precondition without changing release state."""
     _activate_toolchain()
     manifest = _build_or_exit(
-        release_version, next_version, from_train, cee_version, ced_version, cetp_version)
+        release_version, next_version, from_train, cee_version, ced_version, cevcd_version)
     _render_plan(manifest)
     _release_gate_or_exit(
         manifest,
@@ -515,7 +517,7 @@ def start(
     from_train: str = typer.Option(..., "--from-train", help="Completed development build train"),
     cee_version: str = typer.Option(..., "--cee-version", help="Exact public npmjs CEE version"),
     ced_version: str = typer.Option(..., "--ced-version", help="Exact public npmjs CED version"),
-    cetp_version: str = typer.Option(..., "--cetp-version", help="Exact public npmjs CETP version"),
+    cevcd_version: str = typer.Option(..., "--cevcd-version", help="Exact public npmjs CEVCD version"),
     accept_red_develop: list[str] = typer.Option(
         None, "--accept-red-develop", help=ACCEPT_RED_DEVELOP_HELP),
     accept_main_only: list[str] = typer.Option(
@@ -539,7 +541,7 @@ def start(
         with state.exclusive():
             _activate_toolchain()
             manifest = _build_or_exit(
-                release_version, next_version, from_train, cee_version, ced_version, cetp_version)
+                release_version, next_version, from_train, cee_version, ced_version, cevcd_version)
             defaults = host_release_concurrency()
             manifest["buildConcurrency"] = {
                 "jobs": defaults["jobs"] if jobs is None else jobs,
@@ -757,4 +759,4 @@ from org.metadatacenter import npm_release  # noqa: E402  (registered after the 
 
 app.add_typer(
     npm_release.app, name="npm",
-    help="Publish the model library, CEE, CED and CETP to public npmjs through a resumable route")
+    help="Publish the model library, CEE, CED and CEVCD to public npmjs through a resumable route")

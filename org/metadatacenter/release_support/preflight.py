@@ -1,6 +1,6 @@
 """CEDAR release preflight."""
 from __future__ import annotations
-from org.metadatacenter import smoke_gate
+from org.metadatacenter import infrastructure_pins, smoke_gate
 from org.metadatacenter.worker.ComponentWorker import (
     COMPONENT_REMEDY, ComponentGateError, ComponentWorker,
 )
@@ -889,7 +889,7 @@ class ReleasePreflight:
         return []
 
     def check_component_promotion_rehearsal(self) -> list[PreflightFinding]:
-        """Rehearse CED and CETP promotion proofs before dispatching a release-intended train."""
+        """Rehearse CED and CEVCD promotion proofs before dispatching a release-intended train."""
         revisions = self.manifest.get("sourceRepositories", {})
         findings: list[PreflightFinding] = []
         for component in PUBLIC_COMPONENTS:
@@ -1207,9 +1207,25 @@ class ReleasePreflight:
             for finding in findings if finding.is_failure
         ]
 
+    def _infrastructure_findings(self) -> list[PreflightFinding]:
+        """The lock and all consumers come from the same immutable train."""
+        def read(relative):
+            return self._source_content(*relative.split("/", 1))
+
+        revisions = self.manifest.get("sourceRepositories", {})
+        remedy = "align the infrastructure pins with the train's toolchain.json and build a new train"
+        if not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) for sha in revisions.values()):
+            return [PreflightFinding("source", "fail", "missing or invalid train source revision", remedy)]
+        return [
+            PreflightFinding("source", "fail", f"train source {error}", remedy)
+            for error in infrastructure_pins.findings(read, revisions, self._root, self._capture)
+        ]
+
     def check_source_contract(self) -> list[PreflightFinding]:
         """Validate build and publication topology in the exact immutable train commits."""
         findings = []
+        if "cedar-docker-build" in self.manifest.get("releaseRepositories", []):
+            findings.extend(self._infrastructure_findings())
         source_version = self.manifest.get("sourceVersion")
         required: dict[str, set[str]] = {}
         for phase in self.manifest.get("mavenPhases", []):

@@ -17,6 +17,7 @@ PROVISIONED = CommandOutput([
     "template-elements\t5612\tunique",
     "template-fields\t141773\tunique",
     "template-instances\t150583\tunique",
+    "value-constraints\t17\tunique",
 ], 0)
 
 UNPROVISIONED = CommandOutput([
@@ -24,6 +25,7 @@ UNPROVISIONED = CommandOutput([
     "template-elements\t5612\tmissing",
     "template-fields\t141773\tmissing",
     "template-instances\t150583\tunique",
+    "value-constraints\t17\tunique",
 ], 0)
 
 
@@ -37,8 +39,32 @@ class StoreCheckTest(unittest.TestCase):
     def test_a_provisioned_store_passes(self):
         self.assertEqual(0, self._check(PROVISIONED))
 
+    def test_definitions_need_a_count_and_a_unique_index_even_when_empty(self):
+        legacy = PROVISIONED[:-1]
+        self.assertEqual(1, self._check(CommandOutput(legacy, 0)))
+        for count, state, code in (("0", "unique", 0), ("?", "unique", 1), ("17", "missing", 1)):
+            row = f"value-constraints\t{count}\t{state}"
+            self.assertEqual(code, self._check(CommandOutput(legacy + [row], 0)))
+
+    def test_definition_count_is_reported_separately(self):
+        with patch("org.metadatacenter.worker.StoreWorker.Table") as table, \
+                patch("org.metadatacenter.worker.StoreWorker.console"):
+            self.assertEqual(0, self._check(PROVISIONED))
+            table.return_value.add_row.assert_any_call("value-constraints", "17", "yes")
+
     def test_a_missing_index_fails(self):
         self.assertEqual(1, self._check(UNPROVISIONED))
+
+    def test_absent_collection_is_distinct_from_an_empty_collection_or_unreachable_store(self):
+        rows = CommandOutput(PROVISIONED[:-1] + ["value-constraints\t-\tabsent"], 0)
+        with patch("org.metadatacenter.worker.StoreWorker.Table") as table, \
+                patch("org.metadatacenter.worker.StoreWorker.console") as console:
+            self.assertEqual(1, self._check(rows))
+            table.return_value.add_row.assert_any_call("templates", "4899", "yes")
+            table.return_value.add_row.assert_any_call("value-constraints", "-", "[red]NO[/red]")
+            printed = str(console.print.call_args_list)
+            self.assertIn("value-constraints collection does not exist", printed)
+            self.assertNotIn("store did not answer", printed)
 
     def test_a_collection_the_store_did_not_report_fails(self):
         partial = CommandOutput(["templates\t4899\tunique"], 0)

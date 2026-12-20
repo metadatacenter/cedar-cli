@@ -177,7 +177,7 @@ def run_review(*, plan=False, output=None, review=None, seal_review=False, diagn
 # captures fresh evidence for a later independent review. The model library decides what the
 # editors render and accept, so it counts as much as the applications do.
 REVIEWED_SOURCES = ('cedar-embeddable-designer', 'cedar-template-designer', 'cedar-workspace',
-                    'cedar-embeddable-editor', 'cedar-embeddable-term-picker', 'cedar-openview',
+                    'cedar-embeddable-editor', 'cedar-embeddable-value-constraint-designer', 'cedar-openview',
                     'cedar-design-tokens', 'cedar-model-typescript-library')
 AUTOMATIC_PACKETS_KEPT = 5
 

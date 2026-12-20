@@ -2,6 +2,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
@@ -127,6 +128,42 @@ class MutationTestingTest(unittest.TestCase):
             self.assertIn("<mutator>STRONGER</mutator>", content)
             self.assertIn("<param>org.metadatacenter.model.validation.CedarValidator</param>", content)
             self.assertIn("<CEDAR_REDIS_PERSISTENT_PORT>1</CEDAR_REDIS_PERSISTENT_PORT>", content)
+            self.assertIn("<phase>process-test-classes</phase>", content)
+            self.assertIn("<goal>mutationCoverage</goal>", content)
+
+    def test_pit_only_uses_the_active_build_plugins(self):
+        profile = "<profiles><profile><build><plugins/></build></profile></profiles>"
+        managed = "<build><pluginManagement><plugins/></pluginManagement></build>"
+        with tempfile.TemporaryDirectory() as tmp:
+            pom = Path(tmp) / "pom.xml"
+            for children in (profile, managed, profile + managed):
+                with self.subTest(children=children):
+                    pom.write_text(f'<project xmlns="http://maven.apache.org/POM/4.0.0">{children}</project>')
+                    mt.inject_pit_into_pom(pom, "<plugin><artifactId>pitest-maven</artifactId></plugin>")
+                    root = ET.parse(pom).getroot()
+                    self.assertEqual(len(root.findall("{*}build")), 1)
+                    self.assertEqual(len(root.findall(".//{*}plugin")), 1)
+                    self.assertEqual(root.findtext("{*}build/{*}plugins/{*}plugin/{*}artifactId"), "pitest-maven")
+
+    def test_successful_maven_exit_without_a_fresh_pit_report_is_inconclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = mt.MutationPlan(
+                repo_name="example", repo_path=root, kind="java", tool="pit", revision="abcd1234",
+                short_sha="abcd1234", targets=("example.Answer",), modules=("search",),
+                report_dir=root / "reports", threads=1, command=("mvn", "process-test-classes"),
+            )
+
+            def archive(repo, revision, scratch):
+                (scratch / "search/target/pit-reports").mkdir(parents=True)
+                (scratch / "search/pom.xml").write_text("<project/>")
+
+            old_report = plan.report_dir / "pit-reports-search/mutations.xml"
+            old_report.parent.mkdir(parents=True)
+            old_report.write_text('<mutations><mutation status="KILLED"/></mutations>')
+            with patch.object(mt, "archive_commit", archive), patch.object(mt.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(mt.run_mutation(plan, cedar_home=root, printer=lambda line: None), 1)
 
     def test_write_stryker_scratch_configs_generates_jest_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp:

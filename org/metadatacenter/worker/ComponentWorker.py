@@ -128,12 +128,21 @@ class ComponentWorker:
 
     @staticmethod
     def _undeclared_consumers(workspace, components):
-        """Every repository that pins a component without appearing in its inventory."""
+        """Every active repository that pins a component without appearing in its inventory."""
         declared = ComponentWorker._declared_consumers(workspace)
         if declared is None:
             return []
+        train_config = ComponentWorker._read_json(
+            Path(workspace) / "cedar-development" / "ops" / "build" / "build-train.json")
+        train_repos = (
+            set(train_config.get("repositories", []))
+            if isinstance(train_config, dict) and isinstance(train_config.get("repositories"), list)
+            else None
+        )
         findings = []
         for host, directory in sorted(components.items()):
+            if train_repos is not None and directory.name not in train_repos:
+                continue
             package = ComponentWorker._read_json(directory / "package.json")
             if not isinstance(package, dict):
                 continue
@@ -286,7 +295,7 @@ class ComponentWorker:
         if not isinstance(assets, dict):
             return False
         for name, expected in assets.items():
-            if not re.fullmatch(r"cedar-rdf-(jsonld|n3)-[a-f0-9]{12}\.js", name) or not isinstance(expected, dict):
+            if not re.fullmatch(r"cedar-(?:rdf-(?:jsonld|n3)|terminology)-[a-f0-9]{12}\.js", name) or not isinstance(expected, dict):
                 return False
             path = directory / name
             if not path.is_file() or path.stat().st_size != expected.get("bytes") \

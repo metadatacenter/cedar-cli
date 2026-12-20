@@ -289,6 +289,15 @@ class ComponentWorkerTest(unittest.TestCase):
         [finding] = ComponentWorker._evaluate_staged("cedar-template-designer", host)
         self.assertEqual(ComponentState.MISMATCHED, finding.state)
 
+    def test_shared_delivery_checks_the_terminology_script(self):
+        name = "cedar-terminology-123456abcdef.js"
+        asset = self.root / name
+        asset.write_bytes(b"picker")
+        delivery = {"assets": {name: {"bytes": 6, "sha256": sha256(b"picker").hexdigest()}}}
+        self.assertTrue(ComponentWorker._delivery_assets_match(self.root, delivery))
+        asset.write_bytes(b"broken")
+        self.assertFalse(ComponentWorker._delivery_assets_match(self.root, delivery))
+
     def test_shared_delivery_requires_unchanged_deferred_processors(self):
         module, served, processor = b"// module", b"// runtime", b"// processor"
         name = "cedar-rdf-jsonld-123456abcdef.js"
@@ -399,6 +408,23 @@ class ComponentWorkerTest(unittest.TestCase):
 
         self.assertEqual([], [f for f in findings if f.state == ComponentState.UNDECLARED])
 
+    def test_retired_repository_outside_build_train_is_ignored_as_undeclared_consumer(self):
+        tokens = self._repo("cedar-design-tokens", {"name": "@org.metadatacenter/cedar-design-tokens", "version": "0.1.0"})
+        retired = self._repo("cedar-embeddable-term-picker", {
+            "name": "cedar-embeddable-term-picker",
+            "devDependencies": {"@org.metadatacenter/cedar-design-tokens": "0.1.0"},
+        })
+        self._train_configuration({"components": [{
+            "id": "tokens",
+            "repository": "cedar-design-tokens",
+            "publishedName": "@org.metadatacenter/cedar-design-tokens",
+            "consumers": [],
+        }]})
+        build_train = self.root / "cedar-development" / "ops" / "build" / "build-train.json"
+        build_train.write_text(json.dumps({"repositories": ["cedar-design-tokens"]}))
+        components = {"cedar-design-tokens": tokens, "cedar-embeddable-term-picker": retired}
+        self.assertEqual([], ComponentWorker._undeclared_consumers(self.root, components))
+
     def test_an_unreadable_inventory_reports_nothing_rather_than_everything(self):
         self._repo("cedar-model-typescript-library",
                    {"name": "@org.metadatacenter/cedar-model-typescript-library",
@@ -412,6 +438,23 @@ class ComponentWorkerTest(unittest.TestCase):
             findings = ComponentWorker.findings()
 
         self.assertEqual([], [f for f in findings if f.state == ComponentState.UNDECLARED])
+
+    def test_retired_repository_outside_build_train_is_ignored_as_undeclared_consumer(self):
+        tokens = self._repo("cedar-design-tokens", {"name": "@org.metadatacenter/cedar-design-tokens", "version": "0.1.0"})
+        retired = self._repo("cedar-embeddable-term-picker", {
+            "name": "cedar-embeddable-term-picker",
+            "devDependencies": {"@org.metadatacenter/cedar-design-tokens": "0.1.0"},
+        })
+        self._train_configuration({"components": [{
+            "id": "tokens",
+            "repository": "cedar-design-tokens",
+            "publishedName": "@org.metadatacenter/cedar-design-tokens",
+            "consumers": [],
+        }]})
+        build_train = self.root / "cedar-development" / "ops" / "build" / "build-train.json"
+        build_train.write_text(json.dumps({"repositories": ["cedar-design-tokens"]}))
+        components = {"cedar-design-tokens": tokens, "cedar-embeddable-term-picker": retired}
+        self.assertEqual([], ComponentWorker._undeclared_consumers(self.root, components))
 
     def test_a_component_is_not_asked_about_the_elements_it_defines_itself(self):
         self._repo("cedar-embeddable-designer",

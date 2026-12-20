@@ -40,10 +40,10 @@ def _notes(tmp_path, text="- Fixes a thing.\n"):
 def test_a_run_orders_the_model_first_and_pins_it_in_every_consumer(tmp_path):
     notes = _notes(tmp_path)
     request = parse_run_request(
-        ["cetp@0.2.0", "cee@2.0.34", "model@1.0.28"],
-        ["model@1.0.29", "cee@2.0.35", "cetp@0.2.1"], None, None,
-        [f"cee={notes}", f"cetp={notes}"])
-    assert [row.package for row in request.packages] == ["model", "cee", "cetp"]
+        ["cevcd@1.0.0", "cee@2.0.34", "model@1.0.28"],
+        ["model@1.0.29", "cee@2.0.35", "cevcd@1.0.1"], None, None,
+        [f"cee={notes}", f"cevcd={notes}"])
+    assert [row.package for row in request.packages] == ["model", "cee", "cevcd"]
     assert [row.model_version for row in request.packages] == [None, "1.0.28", "1.0.28"]
     assert request.model_in_run
 
@@ -1056,13 +1056,13 @@ def test_packages_advancing_in_parallel_run_their_local_ci_one_at_a_time(world, 
 
     from org.metadatacenter.local_ci.run import RepositoryOutcome
     _make_repository(world.home, world.origins, PACKAGES["ced"], _component_files("cedar-embeddable-designer"))
-    _make_repository(world.home, world.origins, PACKAGES["cetp"], _component_files("cedar-embeddable-term-picker"))
+    _make_repository(world.home, world.origins, PACKAGES["cevcd"], _component_files("cedar-embeddable-value-constraint-designer"))
     state = NpmReleaseState(tmp_path / "state")
     ced_notes = _notes(tmp_path, "- Designer notes.\n")
-    cetp_notes = tmp_path / "cetp-notes.md"
-    cetp_notes.write_text("- Picker notes.\n")
-    request = parse_run_request(["ced@0.1.0", "cetp@0.1.0"], ["ced@0.1.1", "cetp@0.1.1"], "1.0.28", None,
-                                [f"ced={ced_notes}", f"cetp={cetp_notes}"])
+    cevcd_notes = tmp_path / "cevcd-notes.md"
+    cevcd_notes.write_text("- Value constraint designer notes.\n")
+    request = parse_run_request(["ced@0.1.0", "cevcd@1.0.0"], ["ced@0.1.1", "cevcd@1.0.1"], "1.0.28", None,
+                                [f"ced={ced_notes}", f"cevcd={cevcd_notes}"])
     run = _run(world, state, request.packages)
     guard = threading.Lock()
     active = []

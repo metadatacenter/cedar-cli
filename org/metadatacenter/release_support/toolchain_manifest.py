@@ -63,9 +63,18 @@ class Toolchain:
     playwright_image_digest: str
     docker_minimum_desktop: str
     servers: dict
+    mysql_image_version: str
+    keycloak_sha256: str
+    test_differences: dict
+    opensearch_digest: str
     docker_pins: str
     docker_differences: dict
     docker_difference_reasons: dict
+
+    def image_version(self, server: str) -> str:
+        if server == "mysql":
+            return self.mysql_image_version
+        return self.docker_differences.get(server, self.servers[server])
 
     @property
     def npm_tools_lock_digest(self) -> str:
@@ -96,7 +105,7 @@ def version_at_least(minimum: str, found: str | None) -> bool:
 
 
 def _version(section: str, value) -> str:
-    if not isinstance(value, str) or not _VERSION.match(value):
+    if not isinstance(value, str) or not _VERSION.fullmatch(value):
         raise ToolchainManifestError(f"{section}: {value!r} is not a dotted version")
     return value
 
@@ -123,13 +132,59 @@ def parse(data: dict) -> Toolchain:
         raise ToolchainManifestError("playwright.imageDigest must be a sha256: image digest")
     if not str(playwright.get("image", "")).endswith(f":v{playwright.get('version')}-noble"):
         raise ToolchainManifestError("playwright.image must be the v<version>-noble tag of playwright.version")
-    differences = images.get("differences") or {}
-    unknown = [name for name in differences if name not in SERVERS]
-    if unknown:
-        raise ToolchainManifestError(f"dockerImages.differences names no server: {', '.join(unknown)}")
+    if not isinstance(images.get("opensearchDigest"), str) or not _DIGEST.fullmatch(images["opensearchDigest"]):
+        raise ToolchainManifestError("dockerImages.opensearchDigest must be a sha256: image digest")
     missing = [name for name in SERVERS if name not in servers]
     if missing:
         raise ToolchainManifestError(f"servers lacks {', '.join(missing)}")
+
+    def exact(key, value, parts=3):
+        if len(_version(key, value).split(".")) != parts:
+            raise ToolchainManifestError(f"{key} must have {parts} version components")
+
+    for name in SERVERS:
+        exact(f"servers.{name}", servers[name], 2 if name == "mysql" else 3)
+    exact("dockerImages.mysqlVersion", images.get("mysqlVersion"))
+    if not images["mysqlVersion"].startswith(servers["mysql"] + "."):
+        raise ToolchainManifestError("dockerImages.mysqlVersion must match servers.mysql")
+    if not isinstance(images.get("keycloakSha256"), str) or not _SHA256.fullmatch(images["keycloakSha256"]):
+        raise ToolchainManifestError("dockerImages.keycloakSha256 must be the archive SHA-256")
+    if images.get("pins") != "cedar-docker-build/bin/cedar-images-base.sh":
+        raise ToolchainManifestError("dockerImages.pins must name cedar-docker-build/bin/cedar-images-base.sh")
+
+    def difference(scope, server, entry, fields):
+        if not isinstance(entry, dict) or set(entry) != {"native", "reason", *fields}:
+            raise ToolchainManifestError(f"{scope} requires native, reason and {', '.join(fields)}")
+        if not isinstance(entry["reason"], str) or not entry["reason"].strip():
+            raise ToolchainManifestError(f"{scope} requires a reason")
+        if entry["native"] != servers[server]:
+            raise ToolchainManifestError(f"review {scope} against servers.{server} {servers[server]}")
+        for field in fields:
+            exact(f"{scope}.{field}", entry[field], 2 if field == "selector" else 3)
+        if fields == ("version",) and entry["version"] == servers[server]:
+            raise ToolchainManifestError(f"remove redundant difference {scope}")
+
+    differences = images.get("differences", {})
+    if not isinstance(differences, dict):
+        raise ToolchainManifestError("dockerImages.differences must be a mapping")
+    for name, entry in differences.items():
+        if name not in SERVERS:
+            raise ToolchainManifestError(f"dockerImages.differences names no server: {name}")
+        if name == "mysql":
+            raise ToolchainManifestError("use dockerImages.mysqlVersion for the MySQL patch")
+        difference(f"dockerImages.differences.{name}", name, entry, ("version",))
+    scopes = {
+        "large-store.mongodb": ("version",), "large-store.neo4j": ("version",),
+        "embedded.mongodb": ("packageVersion", "selector"),
+        "embedded.mysql": ("packageVersion", "version"),
+        "embedded.redis": ("packageVersion",),
+    }
+    tests = data.get("testDifferences")
+    required = {name for name in scopes if name.startswith("embedded.")}
+    if not isinstance(tests, dict) or tests.keys() - scopes.keys() or required - tests.keys():
+        raise ToolchainManifestError(f"testDifferences must declare the embedded providers and only use {', '.join(scopes)}")
+    for scope, entry in tests.items():
+        difference(scope, scope.split(".")[1], entry, scopes[scope])
     return Toolchain(
         java_major=java_major,
         node_version=_version("node.version", node.get("version")),
@@ -148,7 +203,11 @@ def parse(data: dict) -> Toolchain:
         playwright_image=playwright["image"],
         playwright_image_digest=playwright["imageDigest"],
         docker_minimum_desktop=_version("docker.minimumDesktop", docker.get("minimumDesktop")),
-        docker_pins=images.get("pins", "cedar-docker-build/bin/cedar-images-base.sh"),
+        mysql_image_version=images["mysqlVersion"],
+        keycloak_sha256=images["keycloakSha256"],
+        test_differences=tests,
+        opensearch_digest=images["opensearchDigest"],
+        docker_pins=images["pins"],
         docker_differences={name: _version(f"dockerImages.differences.{name}", entry.get("version"))
                             for name, entry in differences.items()},
         docker_difference_reasons={name: entry.get("reason", "") for name, entry in differences.items()},

@@ -45,7 +45,7 @@ class DesignTokensRegistrationTest(unittest.TestCase):
         names = [repo.name for repo in ReposFactory.build_repos().get_frontends()]
         tokens = names.index("cedar-design-tokens")
 
-        for consumer in ("cedar-embeddable-editor", "cedar-embeddable-term-picker",
+        for consumer in ("cedar-embeddable-editor", "cedar-embeddable-value-constraint-designer",
                          "cedar-embeddable-designer", "cedar-workspace", "cedar-openview",
                          "cedar-monitoring", "cedar-bridging", "cedar-template-designer"):
             self.assertLess(tokens, names.index(consumer),
