@@ -33,7 +33,7 @@ EDGES = {
         "cedar-template-editor", "cedar-workspace", "cedar-template-designer",
         "cedar-bridging", "cedar-openview", "cedar-component-demo",
     ),
-    "cedar-embeddable-value-constraint-designer": ("cedar-template-designer",),
+    "cedar-embeddable-value-constraint-designer": ("cedar-workspace", "cedar-template-designer"),
     "cedar-embeddable-designer": ("cedar-template-designer",),
 }
 
