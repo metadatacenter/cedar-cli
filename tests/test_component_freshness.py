@@ -289,6 +289,15 @@ class ComponentWorkerTest(unittest.TestCase):
         [finding] = ComponentWorker._evaluate_staged("cedar-template-designer", host)
         self.assertEqual(ComponentState.MISMATCHED, finding.state)
 
+    def test_shared_delivery_checks_the_terminology_script(self):
+        name = "cedar-terminology-123456abcdef.js"
+        asset = self.root / name
+        asset.write_bytes(b"picker")
+        delivery = {"assets": {name: {"bytes": 6, "sha256": sha256(b"picker").hexdigest()}}}
+        self.assertTrue(ComponentWorker._delivery_assets_match(self.root, delivery))
+        asset.write_bytes(b"broken")
+        self.assertFalse(ComponentWorker._delivery_assets_match(self.root, delivery))
+
     def test_shared_delivery_requires_unchanged_deferred_processors(self):
         module, served, processor = b"// module", b"// runtime", b"// processor"
         name = "cedar-rdf-jsonld-123456abcdef.js"

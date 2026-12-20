@@ -295,7 +295,7 @@ class ComponentWorker:
         if not isinstance(assets, dict):
             return False
         for name, expected in assets.items():
-            if not re.fullmatch(r"cedar-rdf-(jsonld|n3)-[a-f0-9]{12}\.js", name) or not isinstance(expected, dict):
+            if not re.fullmatch(r"cedar-(?:rdf-(?:jsonld|n3)|terminology)-[a-f0-9]{12}\.js", name) or not isinstance(expected, dict):
                 return False
             path = directory / name
             if not path.is_file() or path.stat().st_size != expected.get("bytes") \
