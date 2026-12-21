@@ -325,12 +325,12 @@ def queue_runner(exit_code=124):
 
 
 def search_payload():
-    families = ("content", "access", "paging", "protocol", "lifecycle", "journey")
+    families = ("content", "access", "paging", "protocol", "lifecycle", "valueConstraint", "journey")
     return {"tier": "all", "status": "IMPLEMENTED_CASES_PASS_WITH_DECLARED_GAPS",
             "finishedAt": "2026-10-17T10:03:00Z", "runToken": "unique", "harnessDigest": "h", "corpusDigest": "c",
             "cleanupErrors": [], "browserErrors": [],
             "matrixCells": dict.fromkeys(families, 1),
-            "cells": {family: ["lifecycle/cell"] if family == "lifecycle" else
+            "cells": {family: [f"{family}/cell"] if family in ("lifecycle", "valueConstraint") else
                       [{"id": "cell" if family == "journey" else f"{family}/cell"}] for family in families},
             "checks": [{"id": f"{family}/cell", "status": "pass"} for family in families],
             "completion": {"complete": True, "missing": [], "unexpected": [], "failed": []}}
@@ -650,6 +650,11 @@ class RunSmokeTest(unittest.TestCase):
             "incomplete": lambda r: r["completion"].update(complete=False),
             "missing completion": lambda r: r.pop("completion"),
             "no journeys": lambda r: r["cells"].pop("journey"),
+            "missing value constraint checks": lambda r: r.update(checks=[c for c in r["checks"]
+                                                                         if not c["id"].startswith("valueConstraint/")]),
+            "old inventory": lambda r: (r["cells"].pop("valueConstraint"), r["matrixCells"].pop("valueConstraint"),
+                                        r.update(checks=[c for c in r["checks"]
+                                                         if not c["id"].startswith("valueConstraint/")])),
             "no protocol inventory": lambda r: r["cells"].pop("protocol"),
             "missing protocol check": lambda r: r.update(checks=[c for c in r["checks"]
                                                                  if not c["id"].startswith("protocol/")]),
