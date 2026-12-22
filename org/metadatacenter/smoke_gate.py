@@ -1730,12 +1730,12 @@ def _search_details(path: Path) -> dict:
             raise ValueError("search evidence is not an object")
         expected = []
         cells, counts = payload["cells"], payload["matrixCells"]
-        for family in ("content", "access", "paging", "protocol", "lifecycle", "journey"):
+        for family in ("content", "access", "paging", "protocol", "lifecycle", "valueConstraint", "journey"):
             rows = cells[family]
             if (not isinstance(rows, list) or type(counts[family]) is not int
                     or counts[family] <= 0 or counts[family] != len(rows)):
                 raise ValueError(f"invalid {family} inventory")
-            expected.extend(rows if family == "lifecycle" else
+            expected.extend(rows if family in ("lifecycle", "valueConstraint") else
                             [("journey/" if family == "journey" else "") + row["id"] for row in rows])
         if any(not isinstance(key, str) or not key for key in expected) or len(set(expected)) != len(expected):
             raise ValueError("search inventory contains invalid or duplicate identities")
