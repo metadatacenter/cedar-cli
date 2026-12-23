@@ -373,6 +373,44 @@ def test_starting_a_container_mounts_only_the_file_commands_and_puts_the_work_wh
     assert "--user" in prepared and "/__w/cedar-sample/cedar-sample" in prepared
 
 
+def test_each_ubuntu_release_keeps_browsers_of_its_own(tmp_path):
+    """Playwright's WebKit is linked to one release's libraries and cannot start on another's."""
+    def docker(command, **kwargs):
+        calls.append(command)
+        text = "sha256:img\nPATH=/usr/bin\n" if command[1:3] == ["container", "inspect"] else "1001:1001\n"
+        return subprocess.CompletedProcess(command, 0, text, "")
+
+    mounted = {}
+    for release in containers.BASES:
+        calls = []
+        cache = containers.browser_cache(tmp_path, release)
+        container = containers.start(name="cedar-local-ci-x", image=f"runner:{release}", kind="runner",
+                                     repository="cedar-sample", commands=tmp_path / "meta",
+                                     maven_repository=tmp_path / "m2", runner_image=f"runner:{release}",
+                                     playwright_cache=cache, environment={}, runner=docker)
+        assert f"{cache}:{cache}" in calls[0] and cache.is_dir()
+        mounted[release] = container.browsers
+    assert len(set(mounted.values())) == len(containers.BASES)
+
+
+@pytest.mark.parametrize("label, release", [("ubuntu-latest", "26.04"), ("ubuntu-24.04-arm", "24.04")])
+def test_a_runner_leg_is_given_its_own_release_s_browsers(tmp_path, local_container, label, release):
+    home = tmp_path / "home"
+    revision = repository(home, STEPS.replace("runs-on: ubuntu-24.04-arm", f"runs-on: {label}"))
+    coverage = repository_coverage(home, "cedar-sample", revision,
+                                   registry({"ci.yml:test": {"linux": "arm64 Ubuntu, as on GitHub"},
+                                             "ci.yml:check": {"linux": "arm64 Ubuntu, as on GitHub"}}))
+    runner = JobRunner(cedar_home=home, repository="cedar-sample", revision=revision, parent=None,
+                       run_directory=local_container.run, environment={"PATH": "/usr/bin:/bin"},
+                       secrets={"BMIR_NEXUS_PASSWORD": "hunter2"}, maven_repository=tmp_path / "ci" / "m2" / "repo",
+                       command_runner=local_container.docker.popen, run_id="test")
+    local_container.leg["slug"] = "ci.yml-test"
+    runner.run(coverage.legs[0], {})
+    started = local_container.started[0]
+    assert started["image"] == f"runner:{release}"
+    assert started["playwright_cache"] == containers.browser_cache(tmp_path / "ci", release)
+
+
 def test_the_runner_image_keeps_github_s_paths():
     where = containers.places("runner", "cedar-cli")
     assert where.workspace == "/home/runner/work/cedar-cli/cedar-cli"

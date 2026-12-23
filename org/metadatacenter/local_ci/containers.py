@@ -275,6 +275,16 @@ def job_container(definition: dict) -> dict | None:
     return dict(value) if isinstance(value, dict) else {"image": value}
 
 
+def browser_cache(root: Path, release: str) -> Path:
+    """The Playwright browser cache the legs of one Ubuntu release share.
+
+    Playwright builds WebKit for each release and links it to that release's libraries, but names
+    both builds' directory for the browser's revision alone. A release that finds the other's build
+    there takes it as installed, and WebKit then fails to start for want of its libraries.
+    """
+    return root / f"ms-playwright-{release}"
+
+
 def runner_image_tag(release: str) -> str:
     digest = hashlib.sha256(DOCKERFILE.read_bytes() + BASES[release].encode("utf-8")).hexdigest()
     return f"cedar-local-ci-runner:{release}-{digest[:12]}"
@@ -342,6 +352,7 @@ class Container:
     client_environment: dict
     image_id: str = ""
     owner: str = "0:0"
+    browsers: str = ""  # the Playwright browser cache mounted here, or nothing when there is none
     ended: str = ""
     runner: object = field(default=subprocess.run, repr=False)
 
@@ -432,9 +443,11 @@ def start(*, name: str, image: str, kind: str, repository: str, commands: Path,
     if npm_cache is not None:
         npm_cache.mkdir(parents=True, exist_ok=True)
         arguments += ["--volume", f"{npm_cache}:{npm_cache}"]
+    browsers = ""
     if kind == "runner" and playwright_cache is not None:
         playwright_cache.mkdir(parents=True, exist_ok=True)
         arguments += ["--volume", f"{playwright_cache}:{playwright_cache}"]
+        browsers = str(playwright_cache)
     if kind == "runner":
         # GitHub's runner is a virtual machine in which sudo can mount a file system.
         arguments += ["--cap-add", "SYS_ADMIN"]
@@ -453,7 +466,7 @@ def start(*, name: str, image: str, kind: str, repository: str, commands: Path,
         container = Container(name, image, kind, where, "", environment, runner=runner)
         container.end("start was interrupted or failed")
         raise
-    container = Container(name, image, kind, where, "", environment, runner=runner)
+    container = Container(name, image, kind, where, "", environment, browsers=browsers, runner=runner)
     try:
         inspected = docker(["container", "inspect", "--format",
                             "{{.Image}}\n{{range .Config.Env}}{{println .}}{{end}}", name],
