@@ -15,7 +15,9 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -32,6 +34,9 @@ PIT_MAVEN_VERSION = "1.30.2"
 PIT_JUNIT5_VERSION = "1.2.3"
 STRYKER_VERSION = "10.1.1"
 VALID_MUTATORS = ("DEFAULTS", "STRONGER", "ALL")
+# The builder behind `ng test`. It compiles the specs and starts Angular's test environment itself,
+# so Stryker's Vitest runner, which starts Vitest directly, finds neither done.
+ANGULAR_TEST_BUILDER = "@angular/build:unit-test"
 
 _MVN_NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 _PROP_REF = re.compile(r"\$\{([^}]+)\}")
@@ -56,7 +61,9 @@ class MutationPlan:
     report_dir: Path
     threads: int
     mutators: str = "DEFAULTS"
-    ts_runner: Optional[str] = None  # "jest" or "vitest"
+    ts_runner: Optional[str] = None  # "jest", "vitest" or "angular"
+    specs: tuple[str, ...] = ()  # the spec files each Angular mutant runs; empty runs the whole suite
+    unimported: tuple[str, ...] = ()  # the targets no spec imports, which is why the whole suite runs
     since: Optional[str] = None
     surefire: Optional[SurefireConfig] = None
     command: tuple[str, ...] = field(default_factory=tuple)
@@ -84,6 +91,10 @@ class MutationPlan:
         else:
             data["strykerVersion"] = STRYKER_VERSION
             data["testRunner"] = self.ts_runner
+            if self.ts_runner == "angular":
+                data["specs"] = list(self.specs) or "whole suite"
+                if self.unimported:
+                    data["targetsNoSpecImports"] = list(self.unimported)
         return data
 
 
@@ -105,15 +116,18 @@ class MutationSummary:
         return 0.0 if self.total == 0 else round((self.detected * 100.0) / self.total, 2)
 
 
-def default_threads(kind: str) -> int:
+def default_threads(kind: str, ts_runner: Optional[str] = None, specs: tuple[str, ...] = ()) -> int:
     cpus = os.cpu_count() or 4
     if kind == "java":
         return min(8, max(2, cpus // 2))
+    if ts_runner == "angular":
+        # Each mutant is a build and a Vitest run of its own, and a whole suite fills the machine.
+        return min(6, max(1, cpus // 2)) if specs else max(1, cpus // 8)
     return min(14, max(1, cpus - 2))
 
 
 def detect_repo_kind(repo_path: Path) -> tuple[str, Optional[str]]:
-    """Return ``('java', None)`` or ``('typescript', 'jest'|'vitest')``."""
+    """Return ``('java', None)`` or ``('typescript', 'jest'|'vitest'|'angular')``."""
     if (repo_path / "pom.xml").is_file():
         return ("java", None)
     pkg_json = repo_path / "package.json"
@@ -122,6 +136,8 @@ def detect_repo_kind(repo_path: Path) -> tuple[str, Optional[str]]:
         deps = {}
         deps.update(data.get("dependencies") or {})
         deps.update(data.get("devDependencies") or {})
+        if angular_test_source(repo_path) is not None:
+            return ("typescript", "angular")
         if "vitest" in deps:
             return ("typescript", "vitest")
         if "jest" in deps:
@@ -131,6 +147,19 @@ def detect_repo_kind(repo_path: Path) -> tuple[str, Optional[str]]:
             "Stryker supports CEDAR's Jest and Vitest suites."
         )
     raise ValueError(f"{repo_path} contains neither pom.xml nor package.json.")
+
+
+def angular_test_source(repo_path: Path) -> Optional[str]:
+    """The source directory whose specs `ng test` runs through Angular's builder, or None without one."""
+    workspace = repo_path / "angular.json"
+    if not workspace.is_file():
+        return None
+    projects = json.loads(workspace.read_text(encoding="utf-8")).get("projects") or {}
+    for project in projects.values():
+        targets = project.get("architect") or project.get("targets") or {}
+        if (targets.get("test") or {}).get("builder") == ANGULAR_TEST_BUILDER:
+            return project.get("sourceRoot") or posixpath.join(project.get("root") or "", "src")
+    return None
 
 
 def _resolve_props(text: str, props: dict[str, str]) -> str:
@@ -231,13 +260,57 @@ def ts_targets_from_paths(paths: list[str]) -> tuple[str, ...]:
         norm = raw.replace("\\", "/")
         if not norm.endswith(".ts"):
             continue
-        if norm.endswith((".spec.ts", ".test.ts", ".d.ts")):
+        if norm.endswith((".spec.ts", ".test.ts", ".testing.ts", ".d.ts")):
             continue
         if not (norm.startswith("src/") or "/src/" in norm):
             continue
         if norm not in selected:
             selected.append(norm)
     return tuple(selected)
+
+
+_RELATIVE_IMPORT = r"""(from|import)[[:space:]]*[(]?[[:space:]]*['"][.]{1,2}/[^'"]+['"]"""
+_IMPORTED_PATH = re.compile(r"""(?:from|import)\s*\(?\s*['"](\.{1,2}/[^'"]+)['"]""")
+_LINE_RANGE = re.compile(r":\d+(?::\d+)?-\d+(?::\d+)?$")
+
+
+def angular_specs(repo_path: Path, revision: str, targets: list[str],
+                  runner=None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The specs that import a target at a commit, and the targets that no spec imports.
+
+    Only a direct import counts. Following imports further reaches most of an application's suite
+    through its top-level component. A target can be a glob or carry Stryker's line range.
+    """
+    run = runner or subprocess.run
+
+    def grep(*arguments: str) -> list[str]:
+        proc = run(["git", "-C", str(repo_path), "grep", *arguments], capture_output=True, text=True, check=False)
+        if proc.returncode > 1:  # 1 says that nothing matched
+            raise ValueError(f"Could not search {repo_path.name} at {revision}: {proc.stderr.strip()}")
+        return [line.removeprefix(f"{revision}:") for line in proc.stdout.splitlines()]
+
+    importers: dict[str, set[str]] = {}
+    specs = posixpath.join(angular_test_source(repo_path) or "", "**", "*.spec.ts")
+    for line in grep("--no-line-number", "-E", "-e", _RELATIVE_IMPORT, revision, "--", f":(glob){specs}"):
+        spec, _, text = line.partition(":")
+        for imported in _IMPORTED_PATH.findall(text):
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(spec), imported))
+            importers.setdefault(path.removesuffix(".js").removesuffix(".ts"), set()).add(spec)
+
+    chosen: set[str] = set()
+    unimported: list[str] = []
+    for target in targets:
+        if target.startswith("!"):
+            continue
+        files = grep("--files-with-matches", "-e", "", revision, "--", f":(glob){_LINE_RANGE.sub('', target)}")
+        if not files:
+            raise ValueError(f"Target {target} matches no file in {repo_path.name} at {revision[:10]}.")
+        for file in files:
+            found = importers.get(file.removesuffix(".ts"), set())
+            chosen |= found
+            if not found and not file.endswith((".spec.ts", ".d.ts")):
+                unimported.append(file)
+    return tuple(sorted(chosen)), tuple(unimported)
 
 
 def build_plan(
@@ -248,6 +321,7 @@ def build_plan(
     since: Optional[str] = None,
     targets: Optional[list[str]] = None,
     modules: Optional[list[str]] = None,
+    specs: Optional[list[str]] = None,
     mutators: str = "DEFAULTS",
     threads: Optional[int] = None,
     output_dir: Optional[Path] = None,
@@ -295,7 +369,17 @@ def build_plan(
             "(Java class/glob or TypeScript source path/glob)."
         )
 
-    worker_count = threads if threads is not None else default_threads(kind)
+    if specs and ts_runner != "angular":
+        raise ValueError("--spec applies only to a repository whose unit suite runs through `ng test`; "
+                         "elsewhere the runner itself picks the tests that cover each mutant.")
+    resolved_specs, unimported = tuple(specs or ()), ()
+    if ts_runner == "angular" and not specs:
+        resolved_specs, unimported = angular_specs(repo_path, full_sha, resolved_targets, runner=runner)
+        if unimported:
+            # Scoping to the other targets' specs would report every mutant in these as surviving.
+            resolved_specs = ()
+
+    worker_count = threads if threads is not None else default_threads(kind, ts_runner, resolved_specs)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report_dir = (
         output_dir
@@ -343,6 +427,8 @@ def build_plan(
         report_dir=report_dir,
         threads=worker_count,
         ts_runner=ts_runner,
+        specs=resolved_specs,
+        unimported=unimported,
         since=since,
         command=tuple(cmd),
     )
@@ -402,6 +488,15 @@ def inject_pit_into_pom(pom_path: Path, plugin_xml: str) -> None:
         pom_path.write_bytes(document.toxml(encoding="utf-8"))
 
 
+def angular_test_command(specs: tuple[str, ...]) -> str:
+    """The command line that runs the given specs, or the whole suite, for one mutant.
+
+    Naming the reporter replaces the ones in angular.json, which write a report for each run.
+    """
+    return shlex.join(["npx", "ng", "test", "--watch=false", "--reporters=default",
+                       *(f"--include={spec}" for spec in specs)])
+
+
 def write_stryker_scratch_configs(scratch: Path, plan: MutationPlan) -> None:
     """Write ``stryker.config.json`` (and Jest wrapper if needed) inside the scratch copy."""
     config: dict = {
@@ -415,6 +510,17 @@ def write_stryker_scratch_configs(scratch: Path, plan: MutationPlan) -> None:
         "timeoutMS": 30000,
         "reporters": ["json", "html", "clear-text", "progress-append-only"],
     }
+    if plan.ts_runner == "angular":
+        # Stryker learns only whether the command passed. It cannot tell which tests cover a mutant,
+        # so nothing that depends on that coverage applies.
+        for option in ("ignoreStatic", "incremental", "incrementalFile"):
+            del config[option]
+        config |= {
+            "testRunner": "command",
+            "commandRunner": {"command": angular_test_command(plan.specs)},
+            "coverageAnalysis": "off",
+            "ignorers": ["angular"],
+        }
     if plan.ts_runner == "jest":
         jest_base = "jest.config.js" if (scratch / "jest.config.js").is_file() else "jest.config.cjs"
         (scratch / "jest.stryker.config.js").write_text(
@@ -506,6 +612,17 @@ def archive_commit(repo_path: Path, revision: str, dest: Path) -> None:
         )
 
 
+def describe_angular_specs(plan: MutationPlan) -> str:
+    """Say which specs each mutant runs, because the score means nothing without them."""
+    if plan.specs:
+        return (f"Each mutant runs {', '.join(plan.specs)}. "
+                "A mutant that survives these could still be caught by another spec.")
+    if plan.unimported:
+        return (f"Each mutant runs the whole suite, because no spec imports {', '.join(plan.unimported)}. "
+                "Pass --spec to choose the specs.")
+    return "Each mutant runs the whole suite."
+
+
 def run_mutation(
     plan: MutationPlan,
     *,
@@ -560,7 +677,9 @@ def run_mutation(
             return proc.returncode
 
         # TypeScript (Stryker)
-        runner_pkg = f"@stryker-mutator/{plan.ts_runner}-runner@{STRYKER_VERSION}"
+        packages = [f"@stryker-mutator/core@{STRYKER_VERSION}"]
+        if plan.ts_runner != "angular":
+            packages.append(f"@stryker-mutator/{plan.ts_runner}-runner@{STRYKER_VERSION}")
         write_stryker_scratch_configs(scratch, plan)
         printer(f"Installing dependencies + Stryker {STRYKER_VERSION} in scratch copy...")
         with log_path.open("w", encoding="utf-8") as log_file:
@@ -569,7 +688,7 @@ def run_mutation(
                 printer(f"npm ci failed in scratch copy; see {log_path}")
                 return install_ci.returncode
             install_stryker = subprocess.run(
-                ["npm", "install", "--no-save", f"@stryker-mutator/core@{STRYKER_VERSION}", runner_pkg],
+                ["npm", "install", "--no-save", *packages],
                 cwd=scratch,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
@@ -577,6 +696,8 @@ def run_mutation(
             if install_stryker.returncode != 0:
                 printer(f"Installing Stryker failed; see {log_path}")
                 return install_stryker.returncode
+            if plan.ts_runner == "angular":
+                printer(describe_angular_specs(plan))
             printer(f"Running Stryker ({plan.ts_runner}, concurrency={plan.threads}) on {len(plan.targets)} target(s)...")
             proc = subprocess.run(list(plan.command), cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT)
 

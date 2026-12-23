@@ -43,6 +43,7 @@ class MutationTestingTest(unittest.TestCase):
             "src/org/metadatacenter/model/InstanceValidator.ts",
             "src/org/metadatacenter/model/InstanceValidator.spec.ts",
             "src/org/metadatacenter/model/types.d.ts",
+            "src/app/core/field-cases.testing.ts",
             "test/Something.spec.ts",
             "scripts/build.ts",
             "projects/demo/src/app/foo.ts",
@@ -192,6 +193,85 @@ class MutationTestingTest(unittest.TestCase):
             wrapper = (scratch / "jest.stryker.config.js").read_text(encoding="utf-8")
             self.assertIn("reporters: ['default']", wrapper)
             self.assertIn("maxWorkers: 1", wrapper)
+
+    ANGULAR_FILES = {
+        "angular.json": json.dumps({"projects": {"app": {"root": "", "sourceRoot": "src", "architect": {
+            "test": {"builder": "@angular/build:unit-test"}}}}}),
+        "package.json": json.dumps({"devDependencies": {"vitest": "5.1.2"}}),
+        "src/app/filters.ts": "export const one = 1;\n",
+        "src/app/filters.spec.ts": 'import { one } from "./filters";\n',
+        "src/app/list/list.ts": "export const two = 2;\n",
+        "src/app/list/list.spec.ts": 'import {\n  two,\n} from "./list";\nimport { one } from "../filters";\n',
+        "src/app/lazy.spec.ts": "it('loads', () => import('./list/list'));\n",
+        "src/app/filters-extra.spec.ts": 'import { extra } from "./filters-extra";\n',
+        "src/main.ts": "start();\n",
+        "browser/journey.spec.ts": 'import { one } from "../src/app/filters";\n',
+    }
+
+    def angular_repository(self, home):
+        repo = home / "sample-angular"
+        for name, text in self.ANGULAR_FILES.items():
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text, encoding="utf-8")
+        for command in (["init", "-q"], ["add", "."],
+                        ["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-q", "-m", "start"]):
+            subprocess.run(["git", "-C", str(repo), *command], check=True, capture_output=True)
+        return repo
+
+    def test_angular_mutants_run_the_specs_that_import_a_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = self.angular_repository(home)
+            self.assertEqual(("typescript", "angular"), mt.detect_repo_kind(repo))
+
+            def specs(*targets):
+                return mt.build_plan(home, repo.name, targets=list(targets)).specs
+
+            both = ("src/app/filters.spec.ts", "src/app/list/list.spec.ts")
+            self.assertEqual(both, specs("src/app/filters.ts"))
+            self.assertEqual(both, specs("src/app/filters.ts:1-1"))
+            self.assertEqual(("src/app/lazy.spec.ts", "src/app/list/list.spec.ts"), specs("src/app/list/*.ts"))
+            with self.assertRaisesRegex(ValueError, "src/app/gone.ts matches no file"):
+                specs("src/app/gone.ts")
+
+            # A spec written after the mutated commit is not in the copy that is tested.
+            (repo / "src/app/late.spec.ts").write_text('import { one } from "./filters";\n', encoding="utf-8")
+            self.assertEqual(both, specs("src/app/filters.ts"))
+
+    def test_an_angular_target_no_spec_imports_runs_the_whole_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = self.angular_repository(home)
+            plan = mt.build_plan(home, repo.name, targets=["src/app/filters.ts", "src/main.ts"])
+            self.assertEqual(((), ("src/main.ts",)), (plan.specs, plan.unimported))
+            self.assertEqual("whole suite", plan.to_dict()["specs"])
+            self.assertIn("no spec imports src/main.ts", mt.describe_angular_specs(plan))
+            named = mt.build_plan(home, repo.name, targets=["src/main.ts"], specs=["src/app/*.spec.ts"])
+            self.assertEqual((("src/app/*.spec.ts",), ()), (named.specs, named.unimported))
+            self.assertGreaterEqual(named.threads, plan.threads)
+
+    def test_angular_is_mutated_through_ng_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = self.angular_repository(home)
+            plan = mt.build_plan(home, repo.name, targets=["src/main.ts"], specs=["src/app/*.spec.ts"])
+            mt.write_stryker_scratch_configs(home, plan)
+            config = json.loads((home / "stryker.config.json").read_text(encoding="utf-8"))
+            self.assertEqual("command", config["testRunner"])
+            self.assertEqual("npx ng test --watch=false --reporters=default '--include=src/app/*.spec.ts'",
+                             config["commandRunner"]["command"])
+            self.assertEqual("off", config["coverageAnalysis"])
+            self.assertFalse({"ignoreStatic", "incremental", "incrementalFile"} & set(config))
+
+    def test_specs_are_chosen_only_for_angular(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = self.angular_repository(home)
+            (repo / "angular.json").write_text(json.dumps({"projects": {"app": {"architect": {
+                "test": {"builder": "@angular-devkit/build-angular:karma"}}}}}), encoding="utf-8")
+            self.assertEqual(("typescript", "vitest"), mt.detect_repo_kind(repo))
+            with self.assertRaisesRegex(ValueError, "--spec applies only"):
+                mt.build_plan(home, repo.name, targets=["src/main.ts"], specs=["src/app/filters.spec.ts"])
 
     def test_parse_pit_and_stryker_summaries(self):
         with tempfile.TemporaryDirectory() as tmp:
