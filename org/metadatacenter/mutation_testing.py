@@ -37,6 +37,18 @@ VALID_MUTATORS = ("DEFAULTS", "STRONGER", "ALL")
 # The builder behind `ng test`. It compiles the specs and starts Angular's test environment itself,
 # so Stryker's Vitest runner, which starts Vitest directly, finds neither done.
 ANGULAR_TEST_BUILDER = "@angular/build:unit-test"
+# Stryker names the active mutant in an environment variable, which the page of a browser suite cannot
+# read. This Vitest configuration hands it over in a script that runs before any of the page's modules.
+BROWSER_MUTANT_CONFIG = """\
+const mutant = process.env.__STRYKER_ACTIVE_MUTANT__;
+const script = `globalThis.__stryker__ = { activeMutant: ${JSON.stringify(mutant)} };`;
+export default {
+  plugins: mutant === undefined ? [] : [{
+    name: 'stryker-active-mutant',
+    transformIndexHtml: () => [{ tag: 'script', children: script, injectTo: 'head-prepend' }],
+  }],
+};
+"""
 
 _MVN_NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 _PROP_REF = re.compile(r"\$\{([^}]+)\}")
@@ -136,7 +148,7 @@ def detect_repo_kind(repo_path: Path) -> tuple[str, Optional[str]]:
         deps = {}
         deps.update(data.get("dependencies") or {})
         deps.update(data.get("devDependencies") or {})
-        if angular_test_source(repo_path) is not None:
+        if angular_suite(repo_path) is not None:
             return ("typescript", "angular")
         if "vitest" in deps:
             return ("typescript", "vitest")
@@ -149,16 +161,23 @@ def detect_repo_kind(repo_path: Path) -> tuple[str, Optional[str]]:
     raise ValueError(f"{repo_path} contains neither pom.xml nor package.json.")
 
 
-def angular_test_source(repo_path: Path) -> Optional[str]:
-    """The source directory whose specs `ng test` runs through Angular's builder, or None without one."""
+@dataclass(frozen=True)
+class AngularSuite:
+    source: str  # the directory that holds the specs `ng test` runs
+    in_browser: bool  # whether they run in a real browser, not in Node
+
+
+def angular_suite(repo_path: Path) -> Optional[AngularSuite]:
+    """The unit suite `ng test` runs through Angular's builder, or None without one."""
     workspace = repo_path / "angular.json"
     if not workspace.is_file():
         return None
     projects = json.loads(workspace.read_text(encoding="utf-8")).get("projects") or {}
     for project in projects.values():
-        targets = project.get("architect") or project.get("targets") or {}
-        if (targets.get("test") or {}).get("builder") == ANGULAR_TEST_BUILDER:
-            return project.get("sourceRoot") or posixpath.join(project.get("root") or "", "src")
+        test = (project.get("architect") or project.get("targets") or {}).get("test") or {}
+        if test.get("builder") == ANGULAR_TEST_BUILDER:
+            source = project.get("sourceRoot") or posixpath.join(project.get("root") or "", "src")
+            return AngularSuite(source, bool((test.get("options") or {}).get("browsers")))
     return None
 
 
@@ -222,7 +241,7 @@ def resolve_commit(repo_path: Path, revision: str, runner=None) -> tuple[str, st
 def changed_files_since(repo_path: Path, since: str, revision: str, runner=None) -> list[str]:
     run = runner or subprocess.run
     proc = run(
-        ["git", "-C", str(repo_path), "diff", "--name-only", "--diff-filter=ACMR", f"{since}..{revision}"],
+        ["git", "-C", str(repo_path), "diff", "--name-only", "--relative", "--diff-filter=ACMR", f"{since}..{revision}"],
         capture_output=True,
         text=True,
         check=False,
@@ -290,7 +309,8 @@ def angular_specs(repo_path: Path, revision: str, targets: list[str],
         return [line.removeprefix(f"{revision}:") for line in proc.stdout.splitlines()]
 
     importers: dict[str, set[str]] = {}
-    specs = posixpath.join(angular_test_source(repo_path) or "", "**", "*.spec.ts")
+    suite = angular_suite(repo_path)
+    specs = posixpath.join(suite.source if suite else "", "**", "*.spec.ts")
     for line in grep("--no-line-number", "-E", "-e", _RELATIVE_IMPORT, revision, "--", f":(glob){specs}"):
         spec, _, text = line.partition(":")
         for imported in _IMPORTED_PATH.findall(text):
@@ -332,6 +352,10 @@ def build_plan(
         repo_path = cedar_home / repo
     if not repo_path.is_dir():
         raise ValueError(f"Repository directory does not exist: {repo_path}")
+    # OpenView, Monitoring and Bridging keep the application one directory down, beside its built copy.
+    nested = repo_path / f"{repo_path.name}-src"
+    if (nested / "package.json").is_file():
+        repo_path = nested
 
     mutators_upper = mutators.upper()
     if mutators_upper not in VALID_MUTATORS:
@@ -488,12 +512,13 @@ def inject_pit_into_pom(pom_path: Path, plugin_xml: str) -> None:
         pom_path.write_bytes(document.toxml(encoding="utf-8"))
 
 
-def angular_test_command(specs: tuple[str, ...]) -> str:
+def angular_test_command(specs: tuple[str, ...], runner_config: Optional[str] = None) -> str:
     """The command line that runs the given specs, or the whole suite, for one mutant.
 
     Naming the reporter replaces the ones in angular.json, which write a report for each run.
     """
     return shlex.join(["npx", "ng", "test", "--watch=false", "--reporters=default",
+                       *([f"--runner-config={runner_config}"] if runner_config else []),
                        *(f"--include={spec}" for spec in specs)])
 
 
@@ -515,9 +540,15 @@ def write_stryker_scratch_configs(scratch: Path, plan: MutationPlan) -> None:
         # so nothing that depends on that coverage applies.
         for option in ("ignoreStatic", "incremental", "incrementalFile"):
             del config[option]
+        runner_config = None
+        suite = angular_suite(scratch)
+        if suite is not None and suite.in_browser:
+            # Without this every run tests the original code, and each mutant is reported as surviving.
+            runner_config = "vitest.stryker.config.mjs"
+            (scratch / runner_config).write_text(BROWSER_MUTANT_CONFIG, encoding="utf-8")
         config |= {
             "testRunner": "command",
-            "commandRunner": {"command": angular_test_command(plan.specs)},
+            "commandRunner": {"command": angular_test_command(plan.specs, runner_config)},
             "coverageAnalysis": "off",
             "ignorers": ["angular"],
         }
@@ -713,6 +744,11 @@ def run_mutation(
                     f"(killed={summary.killed}, timed_out={summary.timed_out}, "
                     f"survived={summary.survived}, no_coverage={summary.no_coverage}, total={summary.total})"
                 )
+                if summary.total and not summary.detected:
+                    printer("No mutant was caught, so this run is inconclusive: either these tests check nothing "
+                            "in the targets, or they never ran the changed code.")
+                    printer(f"Reports saved to {plan.report_dir}")
+                    return proc.returncode or 1
         printer(f"Reports saved to {plan.report_dir}")
         return proc.returncode
     finally:

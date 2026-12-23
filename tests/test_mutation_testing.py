@@ -263,6 +263,55 @@ class MutationTestingTest(unittest.TestCase):
             self.assertEqual("off", config["coverageAnalysis"])
             self.assertFalse({"ignoreStatic", "incremental", "incrementalFile"} & set(config))
 
+    def test_a_browser_suite_is_told_the_active_mutant_in_its_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = self.angular_repository(home)
+            workspace = json.loads((repo / "angular.json").read_text(encoding="utf-8"))
+            workspace["projects"]["app"]["architect"]["test"]["options"] = {"browsers": ["chromiumHeadless"]}
+            (repo / "angular.json").write_text(json.dumps(workspace), encoding="utf-8")
+            plan = mt.build_plan(home, repo.name, targets=["src/app/filters.ts"])
+            mt.write_stryker_scratch_configs(repo, plan)
+            config = json.loads((repo / "stryker.config.json").read_text(encoding="utf-8"))
+            self.assertIn("--runner-config=vitest.stryker.config.mjs", config["commandRunner"]["command"])
+            self.assertIn("transformIndexHtml", (repo / "vitest.stryker.config.mjs").read_text(encoding="utf-8"))
+
+    def test_an_application_kept_one_directory_down_is_found_by_its_repository_s_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = home / "sample"
+            self.angular_repository(repo).rename(repo / "sample-src")
+            source = repo / "sample-src"
+            (source / ".git").rename(repo / ".git")
+            commit = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+            subprocess.run([*commit, "add", "."], check=True, capture_output=True)
+            subprocess.run([*commit, "commit", "-q", "-m", "nest"], check=True, capture_output=True)
+            (source / "src/app/filters.ts").write_text("export const one = 2;\n", encoding="utf-8")
+            subprocess.run([*commit, "commit", "-q", "-a", "-m", "change"], check=True, capture_output=True)
+
+            plan = mt.build_plan(home, "sample", since="HEAD~1")
+            self.assertEqual((source, ("src/app/filters.ts",)), (plan.repo_path, plan.targets))
+            self.assertEqual(("src/app/filters.spec.ts", "src/app/list/list.spec.ts"), plan.specs)
+
+    def test_a_run_that_catches_no_mutant_is_inconclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = self.angular_repository(home)
+            plan = mt.build_plan(home, repo.name, targets=["src/app/filters.ts"], output_dir=home / "report")
+            for status, expected in (("Survived", 1), ("Killed", 0)):
+                def fake_run(command, cwd=None, **_kwargs):
+                    if command[:2] == ["npx", "stryker"]:
+                        report = Path(cwd) / "reports" / "mutation" / "mutation.json"
+                        report.parent.mkdir(parents=True)
+                        report.write_text(json.dumps({"files": {"a.ts": {"mutants": [{"status": status}]}}}),
+                                          encoding="utf-8")
+                    return subprocess.CompletedProcess(command, 0)
+
+                said = []
+                with patch.object(mt.subprocess, "run", side_effect=fake_run):
+                    self.assertEqual(expected, mt.run_mutation(plan, cedar_home=home, printer=said.append))
+                self.assertEqual(expected == 1, any("inconclusive" in line for line in said))
+
     def test_specs_are_chosen_only_for_angular(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
