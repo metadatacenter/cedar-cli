@@ -37,7 +37,7 @@ from org.metadatacenter.local_ci.expressions import (
 from org.metadatacenter.local_ci.workflows import git, step_key
 from org.metadatacenter.release_support.policy import REQUIRED_JAVA_MAJOR
 
-REQUIRED_NODE = "v24.22.1"
+REQUIRED_NODE = "v24.24.0"
 DEFAULT_JOB_MINUTES = 360
 SAFE_VARIABLES = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "SHELL", "DOCKER_HOST",
                   "DOCKER_CONFIG", "SSH_AUTH_SOCK", "TZ")

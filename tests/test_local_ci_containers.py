@@ -216,7 +216,7 @@ def local_container(tmp_path, monkeypatch):
     leg = {"slug": None}
     root = tmp_path / "container"
     tool_cache = root / "toolcache"
-    for tool in ("node/24.22.1/bin/node", "java/21/bin/java"):
+    for tool in ("node/24.24.0/bin/node", "java/21/bin/java"):
         (tool_cache / tool).parent.mkdir(parents=True)
         (tool_cache / tool).write_text("#!/bin/sh\n")
 
@@ -257,7 +257,7 @@ STEPS = textwrap.dedent("""\
           - uses: actions/checkout@v4
           - uses: actions/setup-node@v4
             with:
-              node-version: 24.22.1
+              node-version: 24.24.0
           - uses: actions/setup-java@v6
             with:
               java-version: "21"
@@ -273,7 +273,7 @@ STEPS = textwrap.dedent("""\
               test "$SECRET" = hunter2
               test "$MULTI" = "$(printf 'first\\nsecond')"
               test "$JAVA_HOME" = "$RUNNER_TOOL_CACHE/java/21"
-              case ":$PATH:" in *":$RUNNER_TOOL_CACHE/node/24.22.1/bin:"*) ;; *) exit 9 ;; esac
+              case ":$PATH:" in *":$RUNNER_TOOL_CACHE/node/24.24.0/bin:"*) ;; *) exit 9 ;; esac
               test -f README.md
               mkdir -p out/deep && echo built > out/deep/file.txt
           - uses: actions/upload-artifact@v4

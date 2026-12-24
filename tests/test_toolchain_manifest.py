@@ -237,7 +237,7 @@ def test_infrastructure_start_accepts_the_declared_servers(monkeypatch):
 
 
 def test_env_status_judges_the_locked_servers_alone():
-    rows = [toolchain_check.ToolStatus("node", "24.22.1", "26.13.1", False),
+    rows = [toolchain_check.ToolStatus("node", "24.24.0", "26.13.1", False),
             toolchain_check.ToolStatus("mongodb", "8.0.38", "8.0.38", True)]
     assert toolchain_check.summary(rows, servers_only=True).startswith("all 1 locked servers match")
     rows.append(toolchain_check.ToolStatus("mysql", "8.4", "9.6.0", True))

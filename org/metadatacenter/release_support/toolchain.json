@@ -3,13 +3,13 @@
     "major": 21
   },
   "node": {
-    "version": "24.22.1",
+    "version": "24.24.0",
     "dist": "https://nodejs.org/dist",
     "sha256": {
-      "darwin-arm64": "654ba79de6155647e22321932b45f2a1ccb705976cc337c9b8e278beb085a628",
-      "darwin-x64": "65e450f90a6eaacd5000f611861c4ce65fadc87f813795dc4ed0c0e5f2fca2d4",
-      "linux-arm64": "dbabf7a1cbf947e6059ffad2c27b80041db97dea1e553b62afdee7f13fca336e",
-      "linux-x64": "6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6"
+      "darwin-arm64": "b44dda7ea8b483f634fc68905757ce3f75f20a52467d748a12dfc364eb605960",
+      "darwin-x64": "9f749d88dc6e897408052afabe47634f9543b3f79a1e019324cbc8adba4c4862",
+      "linux-arm64": "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31",
+      "linux-x64": "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
     }
   },
   "python": {

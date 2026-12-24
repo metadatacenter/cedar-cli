@@ -78,8 +78,8 @@ class ReleaseIntentTest(unittest.TestCase):
 
     def test_activating_the_toolchain_reports_each_substitution(self):
         with patch('org.metadatacenter.release_support.toolchain.ToolchainResolver.resolve',
-                   return_value=['Node v24.22.1 from /opt/homebrew/opt/node@24/bin']), \
+                   return_value=['Node v24.24.0 from /opt/homebrew/opt/node@24/bin']), \
              patch.object(dispatch._output_component.console,'print') as printed:
             dispatch._activate_release_toolchain()
         printed.assert_called_once_with(
-            'Toolchain: Node v24.22.1 from /opt/homebrew/opt/node@24/bin', markup=False)
+            'Toolchain: Node v24.24.0 from /opt/homebrew/opt/node@24/bin', markup=False)

@@ -66,7 +66,7 @@ class FrontendPerformanceTest(unittest.TestCase):
         def put_pinned_node_first():
             resolved = self.resolver.call_args.args[0]
             resolved["PATH"] = "/cedar/.cedar/toolchains/node/bin:" + resolved["PATH"]
-            return ["Node 24.22.1 from /cedar/.cedar/toolchains/node/bin (the shell offered 26.13.1)"]
+            return ["Node 24.24.0 from /cedar/.cedar/toolchains/node/bin (the shell offered 26.13.1)"]
         self.resolver.return_value.resolve.side_effect = put_pinned_node_first
         with patch.object(perf.Util, "cedar_home", "/tmp/cedar"), patch.object(perf.console, "print") as say:
             perf.run_paired(component="cee", baseline="/a.js", candidate="/b.js", output="/c")
@@ -75,7 +75,7 @@ class FrontendPerformanceTest(unittest.TestCase):
         for call in (*node.call_args_list, *run.call_args_list):
             checked = call.args[1] if call in node.call_args_list else call.kwargs["env"]
             self.assertTrue(checked["PATH"].startswith("/cedar/.cedar/toolchains/node/bin:"))
-        self.assertIn("Toolchain: Node 24.22.1", say.call_args.args[0])
+        self.assertIn("Toolchain: Node 24.24.0", say.call_args.args[0])
         self.assertEqual(environment.return_value, {"PATH": "/opt/homebrew/bin"})
 
     @patch.object(perf.subprocess, "run", return_value=Mock(returncode=0))
