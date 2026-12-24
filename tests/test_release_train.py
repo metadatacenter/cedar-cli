@@ -6928,10 +6928,10 @@ class ToolchainResolverTest(unittest.TestCase):
         self.assertEqual([], resolver.resolve())
         self.assertEqual({"PATH": "/usr/bin"}, environment)
 
-    def test_a_java_home_that_is_not_seventeen_is_not_trusted(self):
+    def test_a_java_home_of_another_major_is_not_trusted(self):
         commands = self._commands()
         commands.answers[(f"{self.JAVA_HOME_21}/bin/java", "-version")] = FakeCompletedProcess(
-            stderr='java version "21.0.2" 2024-01-16 LTS')
+            stderr='java version "17.0.12" 2024-07-16 LTS')
         environment = {"PATH": "/usr/bin"}
         resolver = release_train.ToolchainResolver(
             environment, command_runner=commands, system="Darwin", exists=lambda _path: True)
@@ -6945,7 +6945,7 @@ class ToolchainResolverTest(unittest.TestCase):
     def test_linux_searches_the_jvm_directory(self):
         home = "/usr/lib/jvm/java-21-openjdk-amd64"
         commands = FakeCommands({
-            ("java", "-version"): FakeCompletedProcess(stderr='openjdk version "21.0.2"'),
+            ("java", "-version"): FakeCompletedProcess(stderr='openjdk version "17.0.12"'),
             (f"{home}/bin/java", "-version"): FakeCompletedProcess(
                 stderr='openjdk version "21.0.13" 2024-10-15'),
             ("node", "--version"): FakeCompletedProcess(stdout="v24.22.1"),
