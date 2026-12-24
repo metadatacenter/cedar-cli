@@ -419,7 +419,7 @@ def report_coverage(started: float, *, gate=False):
     home = Path(Util.cedar_home).resolve()
     repository = Path(environment.get('HOME') or Path.home()).expanduser() / '.m2' / 'repository'
     return report(java_checkouts(), started, home, repository,
-                  lambda: Path(ModeManager.java_17_home(environment)) / 'bin' / 'java', gate=gate)
+                  lambda: Path(ModeManager.java_home(environment)) / 'bin' / 'java', gate=gate)
 
 
 def main(argv=None):
@@ -435,7 +435,7 @@ def main(argv=None):
         prog='python -m org.metadatacenter.coverage',
         description="Report each module's coverage by its own tests, by its repository's tests and by any test.")
     parser.add_argument('workspace', type=Path, help='The directory holding the checkouts, cedar-parent among them')
-    parser.add_argument('--java', type=Path, required=True, help='The Java 17 executable')
+    parser.add_argument('--java', type=Path, required=True, help='The java executable that runs the report')
     parser.add_argument('--repository', type=Path, default=Path.home() / '.m2' / 'repository',
                         help='The local Maven repository; default ~/.m2/repository')
     arguments = parser.parse_args(argv)

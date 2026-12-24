@@ -216,7 +216,7 @@ def local_container(tmp_path, monkeypatch):
     leg = {"slug": None}
     root = tmp_path / "container"
     tool_cache = root / "toolcache"
-    for tool in ("node/24.22.1/bin/node", "java/17/bin/java"):
+    for tool in ("node/24.22.1/bin/node", "java/21/bin/java"):
         (tool_cache / tool).parent.mkdir(parents=True)
         (tool_cache / tool).write_text("#!/bin/sh\n")
 
@@ -260,7 +260,7 @@ STEPS = textwrap.dedent("""\
               node-version: 24.22.1
           - uses: actions/setup-java@v6
             with:
-              java-version: "17"
+              java-version: "21"
           - name: Read what the container hands the step
             env:
               SECRET: ${{ secrets.BMIR_NEXUS_PASSWORD }}
@@ -272,7 +272,7 @@ STEPS = textwrap.dedent("""\
               test -z "${CEDAR_SHOULD_NOT_LEAK:-}"
               test "$SECRET" = hunter2
               test "$MULTI" = "$(printf 'first\\nsecond')"
-              test "$JAVA_HOME" = "$RUNNER_TOOL_CACHE/java/17"
+              test "$JAVA_HOME" = "$RUNNER_TOOL_CACHE/java/21"
               case ":$PATH:" in *":$RUNNER_TOOL_CACHE/node/24.22.1/bin:"*) ;; *) exit 9 ;; esac
               test -f README.md
               mkdir -p out/deep && echo built > out/deep/file.txt

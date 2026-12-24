@@ -63,7 +63,7 @@ class ReleaseIntentTest(unittest.TestCase):
             run.assert_not_called()
 
     def test_release_prerequisites_run_with_the_release_toolchain(self):
-        # release plan and start put Java 17 and Node 24 first on PATH; the train's release check
+        # release plan and start put Java 21 and Node 24 first on PATH; the train's release check
         # must judge the same toolchain, or it refuses a shell the release itself accepts.
         order = []
         with patch.object(dispatch.BuildTrain,'allocate', return_value='2.9.19-dev.20260923.0622'), \

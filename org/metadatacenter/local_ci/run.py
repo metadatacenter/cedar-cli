@@ -83,7 +83,7 @@ def resolve_revision(cedar_home: Path, repository: str, explicit: str | None,
 
 
 def toolchain_environment(source: dict) -> tuple[dict, list[str]]:
-    """Java 17 and Node 24.22.1 first on PATH, as the release toolchain resolves them."""
+    """Java 21 and Node 24.22.1 first on PATH, as the release toolchain resolves them."""
     from org.metadatacenter.release_support.toolchain import ToolchainResolver
     environment = dict(source)
     notes = ToolchainResolver(environment).resolve()

@@ -262,7 +262,7 @@ def e2e(rest_workers: int = typer.Option(None, min=1, max=4,
 @app.command("search")
 def search(plan: bool = typer.Option(False, help="Print the offline corpus and expanded matrix inventory (the default)."),
            check: bool = typer.Option(False, help="Run offline harness tests with networking disabled."),
-           validate: bool = typer.Option(False, help="Validate artifacts offline using the prebuilt local Java 17 validator/reader."),
+           validate: bool = typer.Option(False, help="Validate artifacts offline using the prebuilt local Java validator/reader."),
            live: bool = typer.Option(False, help="Explicitly create temporary corpus artifacts and exercise the running stack."),
            isolated: bool = typer.Option(False, help="Use unwrapped queries; requires an otherwise isolated test deployment."),
            maintenance: bool = typer.Option(False, help="Explicitly test local native worker recovery and search-index rebuilding; stops and restores the worker."),

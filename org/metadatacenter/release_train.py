@@ -269,7 +269,7 @@ from org.metadatacenter.release_support.node_provision import (
 
 from org.metadatacenter.release_support.toolchain import (
     ToolchainResolver,
-    java_17_remediation,
+    java_remediation,
     node_24_remediation,
 )
 

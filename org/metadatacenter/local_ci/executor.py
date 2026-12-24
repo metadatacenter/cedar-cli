@@ -35,6 +35,7 @@ from org.metadatacenter.local_ci.registry import github_name
 from org.metadatacenter.local_ci.expressions import (
     UnsupportedExpression, condition, interpolate, to_string)
 from org.metadatacenter.local_ci.workflows import git, step_key
+from org.metadatacenter.release_support.policy import REQUIRED_JAVA_MAJOR
 
 REQUIRED_NODE = "v24.22.1"
 DEFAULT_JOB_MINUTES = 360
@@ -606,7 +607,7 @@ class JobRunner:
         if action == "actions/setup-java":
             java_home = self.environment.get("JAVA_HOME")
             if not java_home:
-                raise LocalCIError("no Java 17 is available to set up")
+                raise LocalCIError(f"no Java {REQUIRED_JAVA_MAJOR} is available to set up")
             state["path"].append(str(Path(java_home) / "bin"))
             return {}
         if action == "actions/setup-node":
@@ -662,12 +663,12 @@ class JobRunner:
             raise LocalCIError(f"local CI does not implement {action}")
         cache = container.tool_cache
         if action == "actions/setup-java":
-            java_home = f"{cache}/java/17"
+            java_home = f"{cache}/java/{REQUIRED_JAVA_MAJOR}"
             if not container.has(f"{java_home}/bin/java"):
-                raise LocalCIError(f"the container has no Java 17 at {java_home}")
+                raise LocalCIError(f"the container has no Java {REQUIRED_JAVA_MAJOR} at {java_home}")
             state["path"].append(f"{java_home}/bin")
             state["env"]["JAVA_HOME"] = java_home
-            return {"path": java_home, "version": "17"}
+            return {"path": java_home, "version": str(REQUIRED_JAVA_MAJOR)}
         if action == "actions/setup-node":
             version = inputs.get("node-version", "").strip()
             if not version and inputs.get("node-version-file"):

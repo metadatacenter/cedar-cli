@@ -231,7 +231,7 @@ TERMINOLOGY_CI_WORKFLOW = """
           path: cedar-development
           sparse-checkout: ops/e2e/fixtures
 
-      - name: Set up Java 17
+      - name: Set up Java 21
         uses: actions/setup-java@v6
 """
 

@@ -90,7 +90,7 @@ from org.metadatacenter.release_support.state import (
     ReleaseState,
 )
 from org.metadatacenter.release_support.toolchain import (
-    java_17_remediation,
+    java_remediation,
     node_24_remediation,
 )
 from org.metadatacenter.release_support.transport import (
@@ -380,7 +380,7 @@ class ReleasePreflight:
         if code != 0:
             findings.append(PreflightFinding(
                 "toolchain", "fail", "java is not on PATH",
-                java_17_remediation(),
+                java_remediation(),
             ))
             return findings
         match = re.search(r'version "(\d+)', stderr)
@@ -390,7 +390,7 @@ class ReleasePreflight:
                 "toolchain", "fail",
                 f"Java {major or 'of unknown version'} is active, and CEDAR builds require "
                 f"Java {REQUIRED_JAVA_MAJOR}",
-                java_17_remediation(),
+                java_remediation(),
             ))
         code, node, stderr = self._capture(["node", "--version"])
         if code != 0 or node != REQUIRED_NODE_VERSION:

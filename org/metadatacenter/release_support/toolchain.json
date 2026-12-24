@@ -1,6 +1,6 @@
 {
   "java": {
-    "major": 17
+    "major": 21
   },
   "node": {
     "version": "24.22.1",

@@ -13,7 +13,7 @@ from org.metadatacenter.util.BuildSafety import (
 from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
 
 
-@unittest.skipUnless(os.environ.get('CEDAR_BUILD_TEMP_INTEGRATION'), 'requires npm, Maven, Java 17')
+@unittest.skipUnless(os.environ.get('CEDAR_BUILD_TEMP_INTEGRATION'), 'requires npm, Maven, Java 21')
 class BuildTempIntegrationTest(unittest.TestCase):
     def test_frontend_binary_and_forked_redis_use_build_storage(self):
         # In Linux CI, this source directory is on a real noexec mount. The

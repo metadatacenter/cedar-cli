@@ -26,6 +26,7 @@ from org.metadatacenter.local_ci.registry import JobConfig, Registry
 from org.metadatacenter.local_ci.workflows import (
     JobLeg, Workflow, changed_files, git, job_legs, load_document, step_key, triggered_by_push,
     workflows_at)
+from org.metadatacenter.release_support.policy import REQUIRED_JAVA_MAJOR
 
 SUPPORTED_ACTIONS = frozenset({
     "actions/checkout", "actions/setup-java", "actions/setup-node", "actions/setup-python",
@@ -203,8 +204,9 @@ def step_problems(step: dict, key: str, config: JobConfig, *, leg: JobLeg | None
         inputs = step.get("with") or {}
         if action == "actions/setup-java":
             version = str(inputs.get("java-version", "")).strip()
-            if version != "17":
-                problems.append(f"{label} asks for Java {version or '(unspecified)'}; local CI has Java 17")
+            if version != str(REQUIRED_JAVA_MAJOR):
+                problems.append(f"{label} asks for Java {version or '(unspecified)'}; "
+                                f"local CI has Java {REQUIRED_JAVA_MAJOR}")
         if action == "actions/setup-node":
             version = str(inputs.get("node-version", "")).strip()
             if not version and not inputs.get("node-version-file"):
