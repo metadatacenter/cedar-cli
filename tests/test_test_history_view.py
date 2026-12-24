@@ -398,3 +398,23 @@ def test_failed_atomic_replacement_leaves_previous_generation_readable(tmp_path)
             DerivedCache.write(view.cache_path, {}, {}, {}, [])
     assert json.loads(disk.get('indexes', '')) == first['data']
     assert json.loads(HistoryView(tmp_path, reports, ci).index()) == first
+
+
+def test_a_machine_whose_runs_predate_tag_labels_shows_the_same_test(tmp_path):
+    reports, ci, view = fixture(tmp_path)
+    for identifier, day, machine, suite, extra in (
+            ('before', '01', 'a', 'Java unit', {}), ('after', '02', 'b', 'Java integration', {'labelledFromTags': True})):
+        s.save(reports / 'test-monitor/runs' / (identifier + '.json'), m.make_run(
+            identifier, 'cedar-artifact-server', '2026-12-' + day,
+            [{'name': 'org.example.RoutesTest · works', 'suite': suite, 'status': 'passed'}],
+            machine={'id': machine, 'label': machine.upper()}, outcome='passed', origin='CLI', **extra))
+    identifiers = set()
+    for machine in (None, 'a', 'b'):
+        expected = m.inventory(tmp_path, reports, ci, machine)
+        result = json.loads(view.index(machine))
+        assert result['data'] == browser_index(expected)
+        [test] = expected['tests']
+        assert test['suite'] == 'Java integration'
+        assert view.evidence(result['version'], test['id']) == test
+        identifiers.add(test['id'])
+    assert len(identifiers) == 1
