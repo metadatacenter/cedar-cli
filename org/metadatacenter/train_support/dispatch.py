@@ -105,7 +105,7 @@ def _dry_run(selected, resume, command, *, skip_local_smoke=False):
 def _activate_release_toolchain():
     """Give the release prerequisites the Java and Node `release plan` and `start` would use.
 
-    Those commands put Java 17 and Node 24 first on PATH themselves. Without this the train's
+    Those commands put Java 21 and Node 24 first on PATH themselves. Without this the train's
     release check refused a shell offering Node 26, which the release the train backs accepts.
     """
     from org.metadatacenter.release_support.toolchain import ToolchainResolver

@@ -172,9 +172,7 @@ echo
 
         The listener is compiled against the Keycloak provider API cedar-parent's keycloak.version
         names, and a provider built for one major release is not one another major release can load.
-        Production stays on Keycloak 22 until the planned 26.8.2 rollout while the code already builds
-        the listener for 26, so a routine deploy step would otherwise swap a working listener for one
-        its Keycloak cannot run. Keep the installed listener until Keycloak itself moves.
+        Keep the matching listener with each installation, including a rollback installation.
         """
         import re
         from org.metadatacenter.release_support.toolchain_check import _keycloak_version

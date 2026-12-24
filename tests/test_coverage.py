@@ -188,7 +188,7 @@ class CoverageTest(unittest.TestCase):
                 patch.object(coverage, "java_checkouts", return_value=set()), \
                 patch.object(coverage, "coverage_reports", return_value=reports), \
                 patch.object(coverage, "execution_data", return_value=[]), \
-                patch.object(coverage.ModeManager, "java_17_home", return_value="/jdk"), \
+                patch.object(coverage.ModeManager, "java_home", return_value="/jdk"), \
                 patch.object(coverage, "console", Console(file=output, width=40)), measure:
             coverage.report_coverage(0, gate=gate)
         return output.getvalue().splitlines()

@@ -16,9 +16,9 @@
 # Local CI always passes BASE pinned by digest; the default only lets the file build by hand.
 ARG BASE=ubuntu:26.04
 
-FROM eclipse-temurin:17-jdk-noble@sha256:ec2c8050c856a00986776ddd94d4facc9e872430c27799108ca318a26f9f1887 AS java
-FROM node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c AS node
-FROM maven:3.9.14-eclipse-temurin-17@sha256:674de0df5a38cfe793a587829a181835f8af3ea1f556be7172e0aa547274bcc9 AS maven
+FROM eclipse-temurin:21-jdk-noble@sha256:94b1944cddd1829ecf6adec6f7b0dd9eb8727320d91309cf053ee9429baf5630 AS java
+FROM node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS node
+FROM maven:3.9.14-eclipse-temurin-21@sha256:98819eb3745bd2007c3f1a19b59085c1fa3929aecb7dbfa431dfcf5a4f18ce3c AS maven
 FROM ghcr.io/astral-sh/uv:0.11.15@sha256:e590846f4776907b254ac0f44b5b380347af5d90d668138ca7938d1b0c2f98d3 AS uv
 
 # The interpreters setup-python selects. uv fetches python-build-standalone builds, which run on
@@ -51,13 +51,13 @@ RUN apt-get update \
       util-linux wget xz-utils zip zlib1g-dev zstd \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=java /opt/java/openjdk /opt/hostedtoolcache/java/17
-COPY --from=node /usr/local/bin/node /opt/hostedtoolcache/node/24.22.1/bin/node
-COPY --from=node /usr/local/lib/node_modules /opt/hostedtoolcache/node/24.22.1/lib/node_modules
-COPY --from=node /usr/local/include/node /opt/hostedtoolcache/node/24.22.1/include/node
+COPY --from=java /opt/java/openjdk /opt/hostedtoolcache/java/21
+COPY --from=node /usr/local/bin/node /opt/hostedtoolcache/node/24.24.0/bin/node
+COPY --from=node /usr/local/lib/node_modules /opt/hostedtoolcache/node/24.24.0/lib/node_modules
+COPY --from=node /usr/local/include/node /opt/hostedtoolcache/node/24.24.0/include/node
 COPY --from=python /opt/hostedtoolcache/python /opt/hostedtoolcache/python
 COPY --from=maven /usr/share/maven /usr/share/maven
-RUN cd /opt/hostedtoolcache/node/24.22.1/bin \
+RUN cd /opt/hostedtoolcache/node/24.24.0/bin \
  && ln -s ../lib/node_modules/npm/bin/npm-cli.js npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js npx \
  && ln -s ../lib/node_modules/corepack/dist/corepack.js corepack \

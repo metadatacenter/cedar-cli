@@ -6,6 +6,7 @@ from pathlib import Path
 
 from org.metadatacenter.model.CedarMode import CedarMode
 from org.metadatacenter.model.CedarProfile import CedarProfile
+from org.metadatacenter.release_support.toolchain_manifest import TOOLCHAIN
 
 
 class ModeError(ValueError):
@@ -230,7 +231,7 @@ class ModeManager:
             environment.update(state.get("environment") or {})
 
         if surface == "native":
-            java_home = cls.java_17_home(environment)
+            java_home = cls.java_home(environment)
             environment["JAVA_HOME"] = java_home
             environment["PATH"] = f"{java_home}/bin:{environment.get('PATH', '')}"
 
@@ -256,34 +257,36 @@ class ModeManager:
         return environment
 
     @classmethod
-    def java_17_home(cls, environment):
-        """Where JDK 17 lives on this host, which every native CEDAR process is built and run on.
+    def java_home(cls, environment):
+        """Where the JDK toolchain.json declares lives on this host. Every native CEDAR process is
+        built and run on it.
 
         macOS answers through java_home. Elsewhere the host's own login environment is the
         authority, and a JDK is looked for only when it said nothing, so a deliberate choice is
         never overridden by a guess.
         """
+        major = TOOLCHAIN.java_major
         java_home_tool = Path("/usr/libexec/java_home")
         if java_home_tool.is_file():
             java = subprocess.run(
-                [str(java_home_tool), "-v", "17"],
+                [str(java_home_tool), "-v", str(major)],
                 capture_output=True,
                 text=True,
                 check=False,
                 env=invocation_environment(),
             )
             if java.returncode or not java.stdout.strip():
-                raise ModeError("Java 17 is required for CEDAR native mode")
+                raise ModeError(f"Java {major} is required for CEDAR native mode")
             return java.stdout.strip()
 
         configured = environment.get("JAVA_HOME")
         if configured and Path(configured, "bin", "java").is_file():
             return configured
-        for candidate in sorted(Path("/usr/lib/jvm").glob("java-17-*")):
+        for candidate in sorted(Path("/usr/lib/jvm").glob(f"java-{major}-*")):
             if Path(candidate, "bin", "java").is_file():
                 return str(candidate)
         raise ModeError(
-            "Java 17 is required for CEDAR native mode, and no JDK 17 was found; export "
+            f"Java {major} is required for CEDAR native mode, and no JDK {major} was found; export "
             "JAVA_HOME for it before running cedarcli"
         )
 

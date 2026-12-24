@@ -5016,21 +5016,21 @@ class ReleasePreflightTest(unittest.TestCase):
         # Whatever the host, the remedy has to say which variable to set and to what. Asserting the
         # macOS command here made this pass only on a Mac.
         self.assertIn("JAVA_HOME", findings[0].remedy)
-        self.assertIn("17", findings[0].remedy)
+        self.assertIn("21", findings[0].remedy)
 
     def test_the_java_remedy_suits_the_host_giving_it(self):
         with patch("platform.system", return_value="Darwin"):
-            self.assertIn("java_home -v 17", release_train.java_17_remediation())
+            self.assertIn("java_home -v 21", release_train.java_remediation())
         with patch("platform.system", return_value="Linux"):
-            linux = release_train.java_17_remediation()
-        self.assertNotIn("java_home -v 17", linux)
-        self.assertIn("/usr/lib/jvm/java-17", linux)
+            linux = release_train.java_remediation()
+        self.assertNotIn("java_home -v 21", linux)
+        self.assertIn("/usr/lib/jvm/java-21", linux)
 
     def test_java_seventeen_passes(self):
         commands = FakeCommands({
             ("java", "-version"): FakeCompletedProcess(
-                stderr='openjdk version "17.0.13" 2024-10-15'),
-            ("node", "--version"): FakeCompletedProcess(stdout="v24.22.1"),
+                stderr='openjdk version "21.0.13" 2024-10-15'),
+            ("node", "--version"): FakeCompletedProcess(stdout="v24.24.0"),
         })
         self.assertEqual([], self._preflight(commands=commands).check_toolchain())
 
@@ -5059,13 +5059,13 @@ class ReleasePreflightTest(unittest.TestCase):
     def test_node_other_than_the_release_pin_is_refused(self):
         commands = FakeCommands({
             ("java", "-version"): FakeCompletedProcess(
-                stderr='openjdk version "17.0.13" 2024-10-15'),
+                stderr='openjdk version "21.0.13" 2024-10-15'),
             ("node", "--version"): FakeCompletedProcess(stdout="v22.22.0"),
         })
         findings = self._preflight(commands=commands).check_toolchain()
 
         self.assertEqual(1, len(findings))
-        self.assertIn("v24.22.1", findings[0].message)
+        self.assertIn("v24.24.0", findings[0].message)
 
     def test_an_unsourced_profile_is_named_variable_by_variable(self):
         findings = self._preflight(
@@ -6877,22 +6877,22 @@ class ReleaseCompletionTest(unittest.TestCase):
 class ToolchainResolverTest(unittest.TestCase):
     """The CLI follows the runbook's two export lines itself before it asks the toolchain check."""
 
-    JAVA_HOME_17 = "/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home"
+    JAVA_HOME_21 = "/Library/Java/JavaVirtualMachines/jdk-21.jdk/Contents/Home"
     NODE_DIR = "/opt/homebrew/opt/node@24/bin"
 
     def _commands(self, java="23.0.1", node="v22.22.0", java_home_code=0):
         return FakeCommands({
             ("java", "-version"): FakeCompletedProcess(
                 stderr=f'java version "{java}" 2025-01-21 LTS'),
-            ("/usr/libexec/java_home", "-v", "17"): FakeCompletedProcess(
-                returncode=java_home_code, stdout=self.JAVA_HOME_17 if not java_home_code else ""),
-            (f"{self.JAVA_HOME_17}/bin/java", "-version"): FakeCompletedProcess(
-                stderr='java version "17.0.14" 2025-01-21 LTS'),
+            ("/usr/libexec/java_home", "-v", "21"): FakeCompletedProcess(
+                returncode=java_home_code, stdout=self.JAVA_HOME_21 if not java_home_code else ""),
+            (f"{self.JAVA_HOME_21}/bin/java", "-version"): FakeCompletedProcess(
+                stderr='java version "21.0.14" 2025-01-21 LTS'),
             ("node", "--version"): FakeCompletedProcess(stdout=node),
-            (f"{self.NODE_DIR}/node", "--version"): FakeCompletedProcess(stdout="v24.22.1"),
+            (f"{self.NODE_DIR}/node", "--version"): FakeCompletedProcess(stdout="v24.24.0"),
         })
 
-    def test_macos_substitutes_java_17_and_node_24_when_the_shell_offers_others(self):
+    def test_macos_substitutes_java_21_and_node_24_when_the_shell_offers_others(self):
         environment = {"PATH": "/usr/bin"}
         resolver = release_train.ToolchainResolver(
             environment, command_runner=self._commands(), system="Darwin",
@@ -6901,19 +6901,19 @@ class ToolchainResolverTest(unittest.TestCase):
         notes = resolver.resolve()
 
         self.assertEqual(2, len(notes))
-        self.assertIn("Java 17 from " + self.JAVA_HOME_17, notes[0])
+        self.assertIn("Java 21 from " + self.JAVA_HOME_21, notes[0])
         self.assertIn("the shell offered Java 23", notes[0])
-        self.assertIn("Node v24.22.1 from " + self.NODE_DIR, notes[1])
+        self.assertIn("Node v24.24.0 from " + self.NODE_DIR, notes[1])
         self.assertIn("the shell offered Node v22.22.0", notes[1])
-        self.assertEqual(self.JAVA_HOME_17, environment["JAVA_HOME"])
+        self.assertEqual(self.JAVA_HOME_21, environment["JAVA_HOME"])
         entries = environment["PATH"].split(os.pathsep)
         self.assertLess(entries.index(self.NODE_DIR), entries.index("/usr/bin"))
-        self.assertLess(entries.index(f"{self.JAVA_HOME_17}/bin"), entries.index("/usr/bin"))
+        self.assertLess(entries.index(f"{self.JAVA_HOME_21}/bin"), entries.index("/usr/bin"))
 
     def test_a_matching_toolchain_is_left_alone(self):
         environment = {"PATH": "/usr/bin"}
         resolver = release_train.ToolchainResolver(
-            environment, command_runner=self._commands(java="17.0.14", node="v24.22.1"),
+            environment, command_runner=self._commands(java="21.0.14", node="v24.24.0"),
             system="Darwin", exists=lambda _path: True)
 
         self.assertEqual([], resolver.resolve())
@@ -6928,10 +6928,10 @@ class ToolchainResolverTest(unittest.TestCase):
         self.assertEqual([], resolver.resolve())
         self.assertEqual({"PATH": "/usr/bin"}, environment)
 
-    def test_a_java_home_that_is_not_seventeen_is_not_trusted(self):
+    def test_a_java_home_of_another_major_is_not_trusted(self):
         commands = self._commands()
-        commands.answers[(f"{self.JAVA_HOME_17}/bin/java", "-version")] = FakeCompletedProcess(
-            stderr='java version "21.0.2" 2024-01-16 LTS')
+        commands.answers[(f"{self.JAVA_HOME_21}/bin/java", "-version")] = FakeCompletedProcess(
+            stderr='java version "17.0.12" 2024-07-16 LTS')
         environment = {"PATH": "/usr/bin"}
         resolver = release_train.ToolchainResolver(
             environment, command_runner=commands, system="Darwin", exists=lambda _path: True)
@@ -6940,15 +6940,15 @@ class ToolchainResolverTest(unittest.TestCase):
 
         self.assertNotIn("JAVA_HOME", environment)
         self.assertEqual(1, len(notes))
-        self.assertIn("Node v24.22.1", notes[0])
+        self.assertIn("Node v24.24.0", notes[0])
 
     def test_linux_searches_the_jvm_directory(self):
-        home = "/usr/lib/jvm/java-17-openjdk-amd64"
+        home = "/usr/lib/jvm/java-21-openjdk-amd64"
         commands = FakeCommands({
-            ("java", "-version"): FakeCompletedProcess(stderr='openjdk version "21.0.2"'),
+            ("java", "-version"): FakeCompletedProcess(stderr='openjdk version "17.0.12"'),
             (f"{home}/bin/java", "-version"): FakeCompletedProcess(
-                stderr='openjdk version "17.0.13" 2024-10-15'),
-            ("node", "--version"): FakeCompletedProcess(stdout="v24.22.1"),
+                stderr='openjdk version "21.0.13" 2024-10-15'),
+            ("node", "--version"): FakeCompletedProcess(stdout="v24.24.0"),
         })
         environment = {"PATH": "/usr/bin"}
         resolver = release_train.ToolchainResolver(
@@ -6967,12 +6967,12 @@ class ToolchainResolverTest(unittest.TestCase):
         with patch("platform.system", return_value="Linux"):
             linux = release_train.node_24_remediation()
         self.assertNotIn("/opt/homebrew", linux)
-        self.assertIn("nvm use 24.22.1", linux)
+        self.assertIn("nvm use 24.24.0", linux)
 
     def test_the_toolchain_check_names_the_node_remedy(self):
         commands = FakeCommands({
             ("java", "-version"): FakeCompletedProcess(
-                stderr='openjdk version "17.0.13" 2024-10-15'),
+                stderr='openjdk version "21.0.13" 2024-10-15'),
             ("node", "--version"): FakeCompletedProcess(stdout="v22.22.0"),
         })
         preflight = ReleasePreflight(
@@ -6990,7 +6990,7 @@ class ToolchainResolverTest(unittest.TestCase):
         runner = CliRunner()
         with (
             patch.object(release_train.ToolchainResolver, "resolve",
-                         return_value=["Java 17 from /jdk17; the shell offered Java 23"]),
+                         return_value=["Java 21 from /jdk21; the shell offered Java 23"]),
             patch.object(release_train, "_build_or_exit",
                          side_effect=typer.Exit(1)) as build,
         ):
@@ -7000,7 +7000,7 @@ class ToolchainResolverTest(unittest.TestCase):
                 "--ced-version", "0.1.0", "--cevcd-version", "0.1.0",
             ])
         self.assertEqual(1, result.exit_code, result.output)
-        self.assertIn("Toolchain:           Java 17 from /jdk17; the shell offered Java 23",
+        self.assertIn("Toolchain:           Java 21 from /jdk21; the shell offered Java 23",
                       result.output)
         build.assert_called_once()
 

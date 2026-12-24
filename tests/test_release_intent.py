@@ -63,7 +63,7 @@ class ReleaseIntentTest(unittest.TestCase):
             run.assert_not_called()
 
     def test_release_prerequisites_run_with_the_release_toolchain(self):
-        # release plan and start put Java 17 and Node 24 first on PATH; the train's release check
+        # release plan and start put Java 21 and Node 24 first on PATH; the train's release check
         # must judge the same toolchain, or it refuses a shell the release itself accepts.
         order = []
         with patch.object(dispatch.BuildTrain,'allocate', return_value='2.9.19-dev.20260923.0622'), \
@@ -78,8 +78,8 @@ class ReleaseIntentTest(unittest.TestCase):
 
     def test_activating_the_toolchain_reports_each_substitution(self):
         with patch('org.metadatacenter.release_support.toolchain.ToolchainResolver.resolve',
-                   return_value=['Node v24.22.1 from /opt/homebrew/opt/node@24/bin']), \
+                   return_value=['Node v24.24.0 from /opt/homebrew/opt/node@24/bin']), \
              patch.object(dispatch._output_component.console,'print') as printed:
             dispatch._activate_release_toolchain()
         printed.assert_called_once_with(
-            'Toolchain: Node v24.22.1 from /opt/homebrew/opt/node@24/bin', markup=False)
+            'Toolchain: Node v24.24.0 from /opt/homebrew/opt/node@24/bin', markup=False)

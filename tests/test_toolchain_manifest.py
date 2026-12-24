@@ -237,7 +237,7 @@ def test_infrastructure_start_accepts_the_declared_servers(monkeypatch):
 
 
 def test_env_status_judges_the_locked_servers_alone():
-    rows = [toolchain_check.ToolStatus("node", "24.22.1", "26.13.1", False),
+    rows = [toolchain_check.ToolStatus("node", "24.24.0", "26.13.1", False),
             toolchain_check.ToolStatus("mongodb", "8.0.38", "8.0.38", True)]
     assert toolchain_check.summary(rows, servers_only=True).startswith("all 1 locked servers match")
     rows.append(toolchain_check.ToolStatus("mysql", "8.4", "9.6.0", True))
@@ -423,9 +423,8 @@ def test_opensearch_consumer_pins_require_the_server_patch_and_digest(tmp_path):
     assert [row.name for row in toolchain_check.opensearch_pins(tmp_path) if not row.ok] == ["opensearch-formula"]
 
 
-def test_the_production_keycloak_pin_is_a_declared_difference():
-    assert TOOLCHAIN.docker_differences["keycloak"] != TOOLCHAIN.servers["keycloak"]
-    assert "Production" in TOOLCHAIN.docker_difference_reasons["keycloak"]
+def test_docker_keycloak_tracks_the_native_server():
+    assert "keycloak" not in TOOLCHAIN.docker_differences
 
 
 def test_the_running_cli_matches_its_lock(tmp_path):

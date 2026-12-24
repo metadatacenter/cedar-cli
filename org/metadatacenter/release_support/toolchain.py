@@ -19,15 +19,16 @@ RELEASE_TOOLS = ("java", "node")
 WORKSTATION_TOOLS = ("java", "node", "python", "maven", "npm-tools", "chrome", "playwright-image")
 
 
-def java_17_remediation() -> str:
+def java_remediation() -> str:
     """Advice an operator is meant to be able to run, so it has to suit the host giving it.
 
     macOS resolves a JDK through java_home. A Linux release host has no such tool, so name the
     location the CLI itself searches instead of a command that cannot work there.
     """
     if platform.system() == "Darwin":
-        return "export JAVA_HOME=$(/usr/libexec/java_home -v 17)"
-    return "export JAVA_HOME to a JDK 17, which on this host is usually one of /usr/lib/jvm/java-17-*"
+        return f"export JAVA_HOME=$(/usr/libexec/java_home -v {REQUIRED_JAVA_MAJOR})"
+    return (f"export JAVA_HOME to a JDK {REQUIRED_JAVA_MAJOR}, which on this host is usually one of "
+            f"{LINUX_JVM_ROOT}/java-{REQUIRED_JAVA_MAJOR}-*")
 
 
 def node_24_remediation() -> str:
@@ -41,8 +42,8 @@ def node_24_remediation() -> str:
 class ToolchainResolver:
     """Put the release's Java and Node first on PATH when the shell offers other versions.
 
-    A developer shell pins whatever the day's work needs, and a release needs Java 17 and Node
-    24.22.1 exactly. The runbook tells the operator to export both before starting; the CLI can
+    A developer shell pins whatever the day's work needs, and a release needs Java 21 and Node
+    24.24.0 exactly. The runbook tells the operator to export both before starting; the CLI can
     follow those two instructions itself. When no installed Node is that version, it provisions
     the one nodejs.org publishes under ``$CEDAR_HOME/.cedar/toolchains``. It changes only the
     environment it is given, which for a command is its invocation and children, says what it
@@ -200,7 +201,7 @@ class ToolchainResolver:
         major = self._java_major(stderr) if code == 0 else None
         if major == REQUIRED_JAVA_MAJOR:
             return []
-        home = self._java_17_home()
+        home = self._java_home()
         if not home:
             return []
         self.environment["JAVA_HOME"] = home
@@ -208,7 +209,7 @@ class ToolchainResolver:
         offered = f"Java {major}" if major else "no working java"
         return [f"Java {REQUIRED_JAVA_MAJOR} from {home}; the shell offered {offered}"]
 
-    def _java_17_home(self) -> str | None:
+    def _java_home(self) -> str | None:
         if self.system == "Darwin":
             code, home, _ = self._capture(
                 ["/usr/libexec/java_home", "-v", str(REQUIRED_JAVA_MAJOR)])

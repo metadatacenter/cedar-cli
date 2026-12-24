@@ -35,8 +35,9 @@ from org.metadatacenter.local_ci.registry import github_name
 from org.metadatacenter.local_ci.expressions import (
     UnsupportedExpression, condition, interpolate, to_string)
 from org.metadatacenter.local_ci.workflows import git, step_key
+from org.metadatacenter.release_support.policy import REQUIRED_JAVA_MAJOR
 
-REQUIRED_NODE = "v24.22.1"
+REQUIRED_NODE = "v24.24.0"
 DEFAULT_JOB_MINUTES = 360
 SAFE_VARIABLES = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "SHELL", "DOCKER_HOST",
                   "DOCKER_CONFIG", "SSH_AUTH_SOCK", "TZ")
@@ -168,7 +169,7 @@ class JobRunner:
         self.maven_repository = Path(maven_repository)
         cache_root = self.maven_repository.parent.parent
         self.npm_cache = cache_root / "npm-cache"
-        self.playwright_cache = cache_root / "ms-playwright"
+        self.cache_root = cache_root
         self.reporter = reporter
         self.command_runner = command_runner
         self.clock = clock
@@ -316,7 +317,8 @@ class JobRunner:
         return containers.start(name=name, image=image, kind=kind, repository=self.repository,
                                 commands=meta, maven_repository=self.maven_repository,
                                 npm_cache=self.npm_cache,
-                                playwright_cache=self.playwright_cache if kind == "runner" else None,
+                                playwright_cache=(containers.browser_cache(self.cache_root, release)
+                                                  if release else None),
                                 runner_image=runner_image, environment=self.environment)
 
     @staticmethod
@@ -481,8 +483,8 @@ class JobRunner:
             f"-Dmaven.repo.local={self.maven_repository}"
         if container is not None:
             environment.setdefault("NPM_CONFIG_CACHE", str(self.npm_cache))
-            if container.kind == "runner":
-                environment.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(self.playwright_cache))
+            if container.browsers:
+                environment.setdefault("PLAYWRIGHT_BROWSERS_PATH", container.browsers)
         environment.update(context["env"])
         if not self.environment.get("CEDAR_LOCAL_CI_KEEP_WORKERS"):
             cpus = os.cpu_count() or 2
@@ -605,7 +607,7 @@ class JobRunner:
         if action == "actions/setup-java":
             java_home = self.environment.get("JAVA_HOME")
             if not java_home:
-                raise LocalCIError("no Java 17 is available to set up")
+                raise LocalCIError(f"no Java {REQUIRED_JAVA_MAJOR} is available to set up")
             state["path"].append(str(Path(java_home) / "bin"))
             return {}
         if action == "actions/setup-node":
@@ -661,12 +663,12 @@ class JobRunner:
             raise LocalCIError(f"local CI does not implement {action}")
         cache = container.tool_cache
         if action == "actions/setup-java":
-            java_home = f"{cache}/java/17"
+            java_home = f"{cache}/java/{REQUIRED_JAVA_MAJOR}"
             if not container.has(f"{java_home}/bin/java"):
-                raise LocalCIError(f"the container has no Java 17 at {java_home}")
+                raise LocalCIError(f"the container has no Java {REQUIRED_JAVA_MAJOR} at {java_home}")
             state["path"].append(f"{java_home}/bin")
             state["env"]["JAVA_HOME"] = java_home
-            return {"path": java_home, "version": "17"}
+            return {"path": java_home, "version": str(REQUIRED_JAVA_MAJOR)}
         if action == "actions/setup-node":
             version = inputs.get("node-version", "").strip()
             if not version and inputs.get("node-version-file"):
