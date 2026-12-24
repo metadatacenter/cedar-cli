@@ -160,6 +160,9 @@ def test_one_consumer_cannot_borrow_an_exception(tmp_path, sources, path, before
 ])
 def test_exceptions_are_scoped_reviewed_and_exact(change):
     data = json.loads(MANIFEST_PATH.read_text())
+    data["dockerImages"]["differences"]["keycloak"] = {
+        "native": data["servers"]["keycloak"], "version": "22.0.4", "reason": "Test fixture",
+    }
     change(data)
     with pytest.raises(ToolchainManifestError):
         parse(data)

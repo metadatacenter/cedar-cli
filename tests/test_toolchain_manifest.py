@@ -423,9 +423,8 @@ def test_opensearch_consumer_pins_require_the_server_patch_and_digest(tmp_path):
     assert [row.name for row in toolchain_check.opensearch_pins(tmp_path) if not row.ok] == ["opensearch-formula"]
 
 
-def test_the_production_keycloak_pin_is_a_declared_difference():
-    assert TOOLCHAIN.docker_differences["keycloak"] != TOOLCHAIN.servers["keycloak"]
-    assert "Production" in TOOLCHAIN.docker_difference_reasons["keycloak"]
+def test_docker_keycloak_tracks_the_native_server():
+    assert "keycloak" not in TOOLCHAIN.docker_differences
 
 
 def test_the_running_cli_matches_its_lock(tmp_path):

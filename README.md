@@ -125,8 +125,8 @@ its Docker image must name the declared tag, and the local image under that tag 
 digest; the workstation commands pull that digest and point the tag at it when it is not, so a
 republished tag never reaches the visual tests. Docker Desktop must be at least the declared
 version. The six server pins in `cedar-docker-build/bin/cedar-images-base.sh` must match the
-manifest exactly. MySQL has an exact image patch within its native 8.4 series. Keycloak's
-image uses a separate, reviewed version in `dockerImages.differences`.
+manifest exactly. MySQL has an exact image patch within its native 8.4 series. Keycloak uses
+the native version and a matching distribution SHA-256. Update both pins together.
 
 `cedarcli check infrastructure` checks local source files across the development train.
 Release preflight applies the same rules to the lock and files at the captured commits.

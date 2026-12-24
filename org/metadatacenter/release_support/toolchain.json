@@ -53,15 +53,9 @@
   "dockerImages": {
     "opensearchDigest": "sha256:a18d1ba5245830372a50c159074e35caefbd9bf8300a3183815a5b6bae181b43",
     "pins": "cedar-docker-build/bin/cedar-images-base.sh",
-    "differences": {
-      "keycloak": {
-        "version": "22.0.4",
-        "reason": "Production runs Keycloak 22.0.4 until the 26.8.2 rollout in BACKEND-ROADMAP.md; the workstation runs 26.8.2 to rehearse it.",
-        "native": "26.8.2"
-      }
-    },
+    "differences": {},
     "mysqlVersion": "8.4.11",
-    "keycloakSha256": "d00d88fc9dd73b022e0109f09353374049955de18dd089d2e2da927f1ba52434"
+    "keycloakSha256": "dd124787283918bc597628887168333465ee2a811a389e0003569e52be7e487f"
   },
   "testDifferences": {
     "large-store.mongodb": {
