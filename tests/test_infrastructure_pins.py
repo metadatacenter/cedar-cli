@@ -68,7 +68,7 @@ echo "${KEYCLOAK_SHA256}  archive" | sha256sum -c -"""
 
     files[pins.MONGO_HELPER] = "return Mongod.instance().start(Version.Main.V8_0);"
     props = {
-        "keycloak.version": "26.8.2", "org.neo4j.test.neo4j-harness.version": "5.26.32",
+        "keycloak.version": "26.8.2", "org.neo4j.test.neo4j-harness.version": "5.26.35",
         "com.github.codemonstur.embedded-redis.version": "1.4.4",
         "de.flapdoodle.embed.mongo.version": "5.0.0", "ch.vorburger.mariadb4j.version": "3.3.1",
         "ch.vorburger.mariadb4j.db.version": "11.4.5",
@@ -127,13 +127,13 @@ def test_every_docker_pin_is_exact_and_unique(tmp_path, sources, variable):
 @pytest.mark.parametrize("path,before,after", [
     *((path, "2.19.123", "2.19.122") for path in pins.OPENSEARCH_CONSUMERS),
     (pins.LARGE, "sha256:", "sha512:"),
-    (pins.LARGE, "5.0.31", "8.0.38"), (pins.LARGE, "5.26.0", "5.26.32"),
+    (pins.LARGE, "5.0.31", "8.0.38"), (pins.LARGE, "5.26.0", "5.26.35"),
     ("cedar-development/ops/runtime/cedar-opensearch.rb", "min-2.19.123", "min-2.19.0"),
     ("cedar-development/bin/util/services-osx/stopmysql.sh", "mysql@8.4", "mysql@9.0"),
     ("cedar-development/bin/util/services-osx/startmongo.sh", "@8.0", "@7.0"),
     ("cedar-development/bin/util/services-osx/startredis.sh", "redis", "redis@6"),
     (pins.PARENT, "1.4.4", "1.4.5"), (pins.PARENT, "5.0.0", "5.0.1"),
-    (pins.PARENT, "26.8.2", "22.0.4"), (pins.PARENT, "5.26.32", "5.26.0"),
+    (pins.PARENT, "26.8.2", "22.0.4"), (pins.PARENT, "5.26.35", "5.26.0"),
     (pins.PARENT, "11.4.5", "11.4.6"), (pins.PARENT, "3.3.1", "3.4.0"),
     (pins.PARENT, "${keycloak.version}", "22.0.4"),
     (pins.MONGO_HELPER, "V8_0", "V5_0"),
