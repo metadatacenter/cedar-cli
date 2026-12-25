@@ -93,6 +93,7 @@ class BuildPolicyTest(unittest.TestCase):
         self.assertTrue(all("-DskipTests" not in command for command in maven_commands))
 
     @patch.object(build.plan_executor, "execute")
+    @patch.dict(os.environ, CEDAR_MAVEN_BUILD_SETTINGS="")
     def test_maven_threads_follow_the_host_unless_jobs_is_given(self, execute):
         for cpus, args, threads, jobs in (
                 (16, [], 16, 3), (4, [], 4, 2), (32, [], 16, 3), (1, [], 1, 2), (None, [], 2, 2),

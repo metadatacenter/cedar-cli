@@ -418,6 +418,9 @@ def test_server_profile_and_status_require_correct_origins_and_current_binaries(
     from org.metadatacenter.worker.NativeWorker import NativeWorker
 
     host = server.DOMAINS['staging']
+    # Keep the workstation's Keycloak installation and placeholders out of the mock server.
+    for name in (*ModeManager.SERVER_SECRETS, 'CEDAR_KEYCLOAK_HOME'):
+        monkeypatch.delenv(name, raising=False)
     for name, value in {
         'CEDAR_HOME': str(tmp_path), 'CEDAR_HOST': host,
         'CEDAR_FRONTEND_BEHAVIOR': 'server', 'CEDAR_FRONTEND_TARGET': 'server',
