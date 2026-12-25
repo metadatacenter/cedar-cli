@@ -597,6 +597,7 @@ class InstallRetryTest(unittest.TestCase):
         seen = []
 
         def fake_run(args, cwd, check, env):
+            self.assertEqual("/pinned/bin", env["PATH"])
             seen.append(list(args))
             logs = next((a.split("=", 1)[1] for a in args if a.startswith("--logs-dir=")), None)
             if logs and next(drops):
@@ -604,11 +605,36 @@ class InstallRetryTest(unittest.TestCase):
                     "21 verbose reify failed optional dependency /r/node_modules/@esbuild/darwin-arm64\n")
             return subprocess.CompletedProcess(args, 0)
 
+        shell = {"PATH": "/shell/bin"}
         with tempfile.TemporaryDirectory() as directory, \
+                patch.object(component_pins, "invocation_environment", return_value=shell), \
+                patch.object(component_pins, "ToolchainResolver") as resolver, \
+                patch.object(component_pins, "require_build_node") as verify, \
                 patch.object(component_pins.subprocess, "run", side_effect=fake_run), \
                 patch.object(component_pins, "console"):
-            component_pins._run(Path(directory), command)
+            def resolve():
+                resolver.call_args.args[0]["PATH"] = "/pinned/bin"
+                return []
+
+            resolver.return_value.resolve.side_effect = resolve
+            run = component_pins._component_runner(directory)
+            verify.assert_called_once_with(Path(directory) / "cedar-workspace", {"PATH": "/pinned/bin"})
+            self.assertEqual(("node",), resolver.call_args.kwargs["tools"])
+            run(Path(directory), command)
+            self.assertEqual("/shell/bin", shell["PATH"])
         return seen
+
+    def test_an_unavailable_build_node_stops_before_publication_or_repointing(self):
+        with patch.object(component_pins, "_require_clean"), \
+                patch.object(component_pins, "ToolchainResolver"), \
+                patch.object(component_pins, "require_build_node",
+                             side_effect=component_pins.BuildSafetyError("wrong Node")), \
+                patch.object(component_pins, "_publish") as publish, \
+                patch.object(component_pins, "_repoint") as repoint:
+            with self.assertRaisesRegex(ComponentPinError, "wrong Node"):
+                _apply("/project", [SimpleNamespace(moves=True, publishes=True, repository="designer")])
+            publish.assert_not_called()
+            repoint.assert_not_called()
 
     def test_an_install_that_dropped_a_dependency_runs_again(self):
         seen = self.run_with(["npm", "ci"], [True, False])

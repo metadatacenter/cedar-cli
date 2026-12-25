@@ -36,13 +36,17 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Column, Table
 
 from org.metadatacenter import npm_install
+from org.metadatacenter.release_support.toolchain import ToolchainResolver
+from org.metadatacenter.util.BuildSafety import BuildSafetyError
 from org.metadatacenter.util.InvocationContext import invocation_environment
+from org.metadatacenter.util.NodeBuildCheck import require_build_node
 from org.metadatacenter.util.Util import Util
 
 console = Console()
@@ -594,8 +598,9 @@ def _apply(cedar_home, plans, run=None):
     Every repository this would write to is required to be clean in its tracked files first, so the
     diffs left behind are this command's own and a review sees nothing else.
     """
-    run = run or _run
     _require_clean(cedar_home, plans)
+    if run is None:
+        run = _component_runner(cedar_home)
     # A pin update is not a deployment. npm install (including lifecycle scripts)
     # and explicit restaging can overwrite a running reactor with older registry pins.
     preserve_runtime = (
@@ -847,19 +852,31 @@ def _write_json(path, payload):
     Path(path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
-def _run(directory, command):
+def _component_runner(cedar_home):
+    """Select and verify the build Node before publishing or writing even the first pin."""
+    environment = dict(invocation_environment())
+    for note in ToolchainResolver(environment, tools=("node",)).resolve():
+        console.print(f"Toolchain: {note}", markup=False)
+    try:
+        require_build_node(Path(cedar_home) / "cedar-workspace", environment)
+    except BuildSafetyError as error:
+        raise ComponentPinError(str(error)) from error
+    return partial(_run, environment=environment)
+
+
+def _run(directory, command, *, environment):
     """Run a command, and an npm install under the rule that it runs again if npm dropped an
     optional dependency: a publish built from such an install ships without that dependency."""
     if npm_install.is_install(" ".join(command)):
-        npm_install.install(lambda attempt: _run_once(directory, attempt), command,
+        npm_install.install(lambda attempt: _run_once(directory, attempt, environment), command,
                             lambda message: console.print(message, markup=False), ComponentPinError)
     else:
-        _run_once(directory, command)
+        _run_once(directory, command, environment)
 
 
-def _run_once(directory, command):
+def _run_once(directory, command, environment):
     completed = subprocess.run(command, cwd=str(directory), check=False,
-                               env=invocation_environment())
+                               env=environment)
     if completed.returncode:
         raise ComponentPinError(
             f"{' '.join(command)} failed in {directory.name} with {completed.returncode}")
