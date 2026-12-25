@@ -38,6 +38,17 @@ class JobConfig:
     called: dict = field(default_factory=dict)
     linux: str | None = None
 
+    def local_step(self, key: str, step: dict) -> dict:
+        """Apply the same reviewed command and environment overrides at inspection and execution."""
+        local = dict(step)
+        if key in self.substitute:
+            replacement = self.substitute[key]
+            local.pop("uses", None)
+            local["run"] = replacement["run"]
+            if "env" in replacement:
+                local["env"] = {**(step.get("env") or {}), **replacement["env"]}
+        return local
+
     def for_called(self, job_id: str) -> "JobConfig":
         """The configuration of one job of a reusable workflow this job calls."""
         nested = self.called.get(job_id)
@@ -125,6 +136,8 @@ class Registry:
         for step, replacement in merged.get("substitute", {}).items():
             if not isinstance(replacement, dict) or not replacement.get("run") or not replacement.get("reason"):
                 raise LocalCIError(f"{label} substitutes {step!r} without a run and a reason")
+            if not isinstance(replacement.get("env", {}), dict):
+                raise LocalCIError(f"{label} substitutes {step!r} with an invalid env mapping")
         linux = merged.get("linux")
         if linux is not None and (not isinstance(linux, str) or not linux.strip()):
             raise LocalCIError(f"{label} runs its Linux legs in a container without saying why "

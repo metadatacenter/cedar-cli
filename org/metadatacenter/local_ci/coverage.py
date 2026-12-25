@@ -191,10 +191,7 @@ def step_problems(step: dict, key: str, config: JobConfig, *, leg: JobLeg | None
         return []
     label = f"step {key!r}"
     problems = []
-    if key in config.substitute:
-        replacement = config.substitute[key]
-        step = {**step, "run": replacement["run"]}
-        step.pop("uses", None)
+    step = config.local_step(key, step)
     problems.extend(_condition_problems(step.get("if"), label))
     problems.extend(_expression_problems({k: v for k, v in step.items() if k != "if"}, label))
     if "uses" in step:

@@ -233,6 +233,31 @@ def test_a_covered_repository_runs_its_own_steps_and_records_a_pass(home, tmp_pa
     assert answer.green, answer.detail
 
 
+def test_step_substitution_overrides_only_reviewed_environment_and_retains_outputs(home, tmp_path):
+    repository = home / "cedar-sample"
+    workflow = repository / ".github/workflows/ci.yml"
+    workflow.write_text(WORKFLOW.replace("        id: compute", """        id: compute
+        env:
+          BASELINE_REF: ${{ github.event.before }}
+          GITHUB_TOKEN: ${{ github.token }}"""))
+    git(repository, "commit", "-qam", "Read the hosted token")
+    reasons = repository_coverage(home, "cedar-sample", git(repository, "rev-parse", "HEAD"),
+                                  Registry(REGISTRY)).reasons()
+    assert "github.token" in "\n".join(reasons)
+    path = home / "cedar-development" / "ops" / "checks" / "local-ci.json"
+    registry = json.loads(path.read_text())
+    registry["repositories"]["cedar-sample"]["jobs"]["ci.yml:build"]["substitute"] = {
+        "Compute": {"env": {"GITHUB_TOKEN": ""}, "reason": "use the parent without a token",
+                    "run": """test -z "$GITHUB_TOKEN"
+test "$BASELINE_REF" = "$(git rev-parse HEAD^)"
+echo "answer=42" >> "$GITHUB_OUTPUT"
+echo "LATER=from-env-file" >> "$GITHUB_ENV" """}}
+    path.write_text(json.dumps(registry))
+    [outcome] = run(home, ["cedar-sample"], post=False, reporter=lambda line: None,
+                    revisions={"cedar-sample": "HEAD"}, source_environment=_environment(tmp_path))
+    assert outcome.state == "passed", outcome.detail
+
+
 def test_a_failing_step_fails_the_job_and_the_record_is_red(home, tmp_path):
     workflow = home / "cedar-sample" / ".github" / "workflows" / "ci.yml"
     workflow.write_text(WORKFLOW.replace('test "$LATER" = "from-env-file"', "exit 3"))

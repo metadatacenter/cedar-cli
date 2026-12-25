@@ -387,10 +387,7 @@ class JobRunner:
                 result.steps.append(StepResult(key, "skipped", 0.0, f"skipped: {config.skip[key]}"))
                 log.write(f"== {key}: skipped ({config.skip[key]})\n")
                 continue
-            step = dict(raw)
-            if key in config.substitute:
-                step.pop("uses", None)
-                step["run"] = config.substitute[key]["run"]
+            step = config.local_step(key, raw)
             context["env"] = {**job_env, **state["env"]}
             step_env = self._env_values(step.get("env"), context)
             context["env"] = {**job_env, **state["env"], **step_env}
