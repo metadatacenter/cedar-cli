@@ -48,11 +48,13 @@ echo "${KEYCLOAK_SHA256}  archive" | sha256sum -c -"""
                                         'brew services ' + action + ' "$OS_FORMULA"')
         files[base + "mongo.sh"] = 'MONGO_FORMULA=mongodb-community@8.0\nbrew services ' + action + ' "${MONGO_FORMULA}"'
         files[base + "mysql.sh"] = 'MYSQL_FORMULA=mysql@8.4\nbrew services ' + action + ' "${MYSQL_FORMULA}"'
-        files[base + "redis.sh"] = "brew services " + action + " redis"
+        files[base + "redis.sh"] = ('REDIS_FORMULA=redis\nREDIS_FORMULA=cedar-redis\n'
+                                    'brew services ' + action + ' "$REDIS_FORMULA"')
 
     formula = "cedar-development/ops/runtime/cedar-opensearch.rb"
     files[formula] = (f'version "{version}"\n'
                       f'url "https://example.org/{version}/opensearch-min-{version}-linux-arm64.tar.gz"')
+    files[pins.REDIS_FORMULA] = f'url "https://example.org/redis-{lock.servers["redis"]}.tar.gz"'
     image = f"opensearchproject/opensearch:{version}@{digest}"
     for path in pins.OPENSEARCH_CONSUMERS:
         if path == pins.LARGE:
@@ -127,11 +129,12 @@ def test_every_docker_pin_is_exact_and_unique(tmp_path, sources, variable):
 @pytest.mark.parametrize("path,before,after", [
     *((path, "2.19.123", "2.19.122") for path in pins.OPENSEARCH_CONSUMERS),
     (pins.LARGE, "sha256:", "sha512:"),
-    (pins.LARGE, "5.0.31", "8.0.38"), (pins.LARGE, "5.26.0", "5.26.35"),
+    (pins.LARGE, "5.0.31", "8.0.40"), (pins.LARGE, "5.26.0", "5.26.35"),
     ("cedar-development/ops/runtime/cedar-opensearch.rb", "min-2.19.123", "min-2.19.0"),
     ("cedar-development/bin/util/services-osx/stopmysql.sh", "mysql@8.4", "mysql@9.0"),
     ("cedar-development/bin/util/services-osx/startmongo.sh", "@8.0", "@7.0"),
-    ("cedar-development/bin/util/services-osx/startredis.sh", "redis", "redis@6"),
+    ("cedar-development/bin/util/services-osx/startredis.sh", "=redis", "=redis@6"),
+    ("cedar-development/ops/runtime/cedar-redis.rb", "redis-7", "redis-6"),
     (pins.PARENT, "1.4.4", "1.4.5"), (pins.PARENT, "5.0.0", "5.0.1"),
     (pins.PARENT, "26.8.4", "22.0.4"), (pins.PARENT, "5.26.35", "5.26.0"),
     (pins.PARENT, "11.4.5", "11.4.6"), (pins.PARENT, "3.3.1", "3.4.0"),

@@ -43,9 +43,9 @@
     "minimumDesktop": "4.93.0"
   },
   "servers": {
-    "mongodb": "8.0.38",
+    "mongodb": "8.0.40",
     "mysql": "8.4",
-    "redis": "7.2.7",
+    "redis": "7.2.17",
     "opensearch": "2.19.9",
     "neo4j": "5.26.35",
     "keycloak": "26.8.4"
@@ -54,12 +54,12 @@
     "opensearchDigest": "sha256:a18d1ba5245830372a50c159074e35caefbd9bf8300a3183815a5b6bae181b43",
     "pins": "cedar-docker-build/bin/cedar-images-base.sh",
     "differences": {},
-    "mysqlVersion": "8.4.11",
+    "mysqlVersion": "8.4.13",
     "keycloakSha256": "2668ac3b86df262d3ee1356ab90610606d2648ef7f0cce7b718d62be52e9f9cd"
   },
   "testDifferences": {
     "large-store.mongodb": {
-      "native": "8.0.38",
+      "native": "8.0.40",
       "version": "5.0.31",
       "reason": "Keep the existing benchmark volume readable until it is rebuilt for MongoDB 8."
     },
@@ -69,7 +69,7 @@
       "reason": "Keep the retained benchmark store with its original Neo4j and matching APOC until it is reloaded."
     },
     "embedded.mongodb": {
-      "native": "8.0.38",
+      "native": "8.0.40",
       "packageVersion": "5.0.0",
       "selector": "8.0",
       "reason": "Flapdoodle selects MongoDB 8.0.23 for V8_0 in this package. Review the resolved binary whenever the package changes."
@@ -81,7 +81,7 @@
       "reason": "MariaDB4j supplies MariaDB binaries for isolated SQL tests in place of a running MySQL service."
     },
     "embedded.redis": {
-      "native": "7.2.7",
+      "native": "7.2.17",
       "packageVersion": "1.4.4",
       "reason": "The embedded-redis package bundles platform-specific binaries including Redis 6.2.6 on macOS and Linux x64 and 6.2.7 on Linux ARM."
     }
