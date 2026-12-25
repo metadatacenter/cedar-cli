@@ -114,11 +114,25 @@ def test_sources(root):
                 yield Path(directory) / name
 
 
-def analyze(classes, root=Path('.')):
-    """Report the integration classes among one repository's test classes that carry no tag."""
+def _index(classes):
     by_name = {}
     for test_class in classes:
         by_name.setdefault(test_class.name, test_class)
+    return by_name
+
+
+def _covered(test_class, by_name, seen=()):
+    """Whether the class or any class it extends carries the tag."""
+    if test_class.tagged:
+        return True
+    parent = by_name.get(test_class.parent) if test_class.parent else None
+    return (bool(parent) and parent.name not in seen
+            and _covered(parent, by_name, seen + (test_class.name,)))
+
+
+def analyze(classes, root=Path('.')):
+    """Report the integration classes among one repository's test classes that carry no tag."""
+    by_name = _index(classes)
 
     def parent_of(test_class):
         return by_name.get(test_class.parent) if test_class.parent else None
@@ -143,11 +157,8 @@ def analyze(classes, root=Path('.')):
                     changed = True
                     break
 
-    def covered(test_class, seen=()):
-        if test_class.tagged:
-            return True
-        parent = parent_of(test_class)
-        return bool(parent) and parent.name not in seen and covered(parent, seen + (test_class.name,))
+    def covered(test_class):
+        return _covered(test_class, by_name)
 
     subclasses = {}
     for test_class in classes:
@@ -185,9 +196,7 @@ def _descendants(name, subclasses):
     return found
 
 
-def scan(root):
-    """Read one repository's test sources and report its untagged integration classes."""
-    root = Path(root)
+def _read(root):
     classes = []
     for path in test_sources(root):
         try:
@@ -197,4 +206,22 @@ def scan(root):
         test_class = parse(path.relative_to(root), text)
         if test_class:
             classes.append(test_class)
-    return analyze(classes, root)
+    return classes
+
+
+def scan(root):
+    """Read one repository's test sources and report its untagged integration classes."""
+    root = Path(root)
+    return analyze(_read(root), root)
+
+
+def tagged_classes(root):
+    """The qualified names of the classes in one repository that carry the tag or inherit it."""
+    classes = _read(Path(root))
+    by_name = _index(classes)
+    names = set()
+    for test_class in classes:
+        if _covered(test_class, by_name):
+            source = test_class.path.with_suffix('').as_posix()
+            names.add(source.rpartition('src/test/java/')[2].replace('/', '.'))
+    return names

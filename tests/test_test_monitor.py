@@ -297,3 +297,54 @@ def test_equal_failure_counts_list_the_most_recent_failure_first():
             run('3', '2026-12-03T00:00:00+00:00', ('z-recent',)), run('2', '2026-12-02T00:00:00+00:00', ('b-old',)),
             run('1', '2026-12-01T00:00:00+00:00', ('a-old', 'b-old')), run('0', '2026-11-30T00:00:00+00:00', ('a-old',))]
     assert [t['name'] for t in m.summarize(runs)['tests']] == ['z-recent', 'b-old', 'a-old']
+
+
+def _java_run(identifier, when, statuses, suite='Java unit', outcome='passed', **extra):
+    return m.make_run(identifier, 'cedar-artifact-server', when,
+                      [{'name': n, 'suite': suite, 'status': s} for n, s in statuses.items()],
+                      outcome=outcome, origin='CLI execution', **extra)
+
+
+def test_a_java_run_is_labelled_from_the_tags_in_its_sources(tmp_path):
+    member = tmp_path/'cedar-artifact-server'
+    sources, reports = member/'src/test/java/org/example', member/'target/surefire-reports'
+    sources.mkdir(parents=True); reports.mkdir(parents=True)
+    (sources/'RoutesTest.java').write_text('package org.example;\n@Tag("integration")\nclass RoutesTest {\n  @Test void answers() {}\n}\n')
+    (sources/'SumTest.java').write_text('package org.example;\nclass SumTest {\n  @Test void adds() {}\n}\n')
+    for name in ('RoutesTest', 'RoutesTest$Refusals', 'SumTest'):
+        (reports/f'TEST-org.example.{name}.xml').write_text(
+            f'<testsuite><testcase classname="org.example.{name}" name="works"/></testsuite>')
+    with patch('org.metadatacenter.reactor_evidence.source_identity', return_value={}):
+        m.retain_command(tmp_path, member.name, member, './mvnw verify', [], 0, 0)
+    [run], _ = m.load_runs(tmp_path, tmp_path/'.cedar/reports', tmp_path/'ci')
+    assert run['labelledFromTags'] is True
+    assert {t['name']: t['suite'] for t in run['tests']} == {
+        'org.example.RoutesTest · works': 'Java integration',
+        'org.example.RoutesTest$Refusals · works': 'Java integration',
+        'org.example.SumTest · works': 'Java unit'}
+
+
+def test_an_integration_test_keeps_one_history_across_the_label_change():
+    routes, total = 'org.example.RoutesTest$Refusals · works', 'org.example.SumTest · adds'
+    old = _java_run('old', '2026-12-01T00:00:00+00:00', {routes: 'failed', total: 'passed'}, outcome='failed')
+    new = _java_run('new', '2026-12-02T00:00:00+00:00', {total: 'passed'}, labelledFromTags=True)
+    new['tests'].append({'name': routes, 'suite': 'Java integration', 'status': 'passed'})
+    ci = _java_run('ci', '2026-12-03T00:00:00+00:00', {routes: 'passed'}, suite='Java unit [test]')
+    report = m.summarize([ci, new, old])
+    assert {(t['suite'], t['name'], t['latest']['status'], t['attempts'], t['failures']) for t in report['tests']} == {
+        ('Java integration', routes, 'passed', 2, 1), ('Java unit', total, 'passed', 2, 0),
+        ('Java integration [test]', routes, 'passed', 1, 0)}
+    assert old['tests'][0]['suite'] == 'Java unit'  # Retained evidence is projected, never rewritten.
+
+
+def test_the_newest_run_labelled_from_sources_decides_a_class():
+    name = 'org.example.RoutesTest · works'
+    tagged = _java_run('tagged', '2026-12-01T00:00:00+00:00', {name: 'passed'}, suite='Java integration', labelledFromTags=True)
+    untagged = _java_run('untagged', '2026-12-02T00:00:00+00:00', {name: 'passed'}, labelledFromTags=True)
+    assert [(t['suite'], t['attempts']) for t in m.summarize([untagged, tagged])['tests']] == [('Java unit', 2)]
+
+
+def test_a_failsafe_class_is_integration_without_a_tagged_run():
+    name = 'org.example.SearchIT · finds'
+    run = _java_run('it', '2026-12-01T00:00:00+00:00', {name: 'passed'}, suite='Java integration')
+    assert [t['suite'] for t in m.summarize([run])['tests']] == ['Java integration']

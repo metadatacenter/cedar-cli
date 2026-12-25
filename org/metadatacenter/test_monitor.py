@@ -142,6 +142,47 @@ def junit(paths):
     return result
 
 
+JAVA_UNIT, JAVA_INTEGRATION = 'Java unit', 'Java integration'
+
+
+def java_class(test):
+    """The top-level class of a Java result, or None for a result of another runner."""
+    if not test['suite'].startswith((JAVA_UNIT, JAVA_INTEGRATION)):
+        return None
+    return test['name'].split(' · ', 1)[0].split('$', 1)[0]
+
+
+def label_tagged_classes(tests, root):
+    """Surefire runs tagged and untagged classes together, so only the sources tell them apart."""
+    from org.metadatacenter.util.IntegrationTags import tagged_classes
+    tagged = tagged_classes(root)
+    for test in tests:
+        if test['suite'] == JAVA_UNIT and java_class(test) in tagged:
+            test['suite'] = JAVA_INTEGRATION
+
+
+def java_labels(runs):
+    """Each Java class's label in its newest run that was labelled from the sources."""
+    labels = {}
+    for run in sorted((r for r in runs if r.get('labelledFromTags')), key=lambda r: r['at'], reverse=True):
+        for test in run['tests']:
+            owner = java_class(test)
+            if owner:
+                labels.setdefault(owner, JAVA_INTEGRATION if test['suite'].startswith(JAVA_INTEGRATION) else JAVA_UNIT)
+    return labels
+
+
+def relabel(test, labels):
+    """Keep one history for a class whose earlier runs were recorded without reading its tag."""
+    owner = java_class(test)
+    if owner not in labels:
+        return test
+    current = JAVA_INTEGRATION if test['suite'].startswith(JAVA_INTEGRATION) else JAVA_UNIT
+    if current == labels[owner]:
+        return test
+    return {**test, 'suite': labels[owner] + test['suite'][len(current):]}
+
+
 def report_files(root):
     """Allowlisted report formats, without walking dependencies or following links."""
     _watch_input(root)
@@ -298,11 +339,15 @@ def retain_command(home, repo, cwd, command, lines, code, started, source_root=N
     from org.metadatacenter.test_history_sync import machine
     host = machine(home)
     for group, tests in groups or [([],[])]:
+        labelled = {}
+        if any(java_class(test) for test in tests):
+            label_tagged_classes(tests, source_root or cwd)
+            labelled = {'labelledFromTags': True}
         at = max(stamp(p) for p in group) if group else datetime.fromtimestamp(started,timezone.utc).isoformat()
         run = make_run(str(uuid.uuid4()), repo, at, tests,
                        command=command, outcome='passed' if code == 0 else 'failed', source=identity,
                        origin='CLI execution', machine=host, reportDigests=[hashlib.sha256(p.read_bytes()).hexdigest() for p in group],
-                       diagnostic=clean('\n'.join(lines[-160:])))
+                       diagnostic=clean('\n'.join(lines[-160:])), **labelled)
         path = directory/(run['id']+'.json')
         temporary = path.with_suffix('.tmp')
         # Test names can deliberately contain lone surrogates (Unicode validation cases).
@@ -498,8 +543,13 @@ def complete_runs(sizes):
     return complete
 
 
-def summarize(runs, warnings=(), *, prepared=None):
-    """Optionally reuse observations while projecting the same immutable run objects."""
+def summarize(runs, warnings=(), *, prepared=None, labels=None):
+    """Optionally reuse observations while projecting the same immutable run objects.
+
+    A projection of some of the runs passes the labels of all of them, so that a test keeps the
+    same identity in both.
+    """
+    labels = java_labels(runs) if labels is None else labels
     observations = defaultdict(list)
     suites = {}
     run_counts = {}
@@ -511,6 +561,8 @@ def summarize(runs, warnings=(), *, prepared=None):
             if id(run) not in prepared:
                 prepared[id(run)] = list(run_observations(run))
             cases = prepared[id(run)]
+        if labels:
+            cases = [relabel(test, labels) for test in cases]
         run_counts[run['id']] = dict(Counter(t['status'] for t in cases))
         repository = checkout(run['repository'])
         run_category = 'End-to-end' if run['category']=='End-to-end' else category(repository)
@@ -623,7 +675,8 @@ def inventory(home, reports, ci_root=None, machine_id=None):
         if sync_status.get('error'):
             warnings.append(sync_status['error'])
     machines = {r['machine']['id']:r['machine'] for r in runs if r.get('machine')}
+    labels = java_labels(runs)
     if machine_id:
         runs = [r for r in runs if r.get('machine', {}).get('id') == machine_id]
-    return {**summarize(runs, warnings), 'machines': sorted(machines.values(), key=lambda m:m['label']),
+    return {**summarize(runs, warnings, labels=labels), 'machines': sorted(machines.values(), key=lambda m:m['label']),
             'sync': sync_status}

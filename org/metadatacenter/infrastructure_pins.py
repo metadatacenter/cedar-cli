@@ -16,6 +16,7 @@ LOCK = "cedar-cli/org/metadatacenter/release_support/toolchain.json"
 PARENT = "cedar-parent/pom.xml"
 DEPLOY = "cedar-docker-deploy/cedar-infrastructure/docker-compose.yml"
 LARGE = "cedar-development/ops/e2e/rest-perf/large-store/compose.yml"
+REDIS_FORMULA = "cedar-development/ops/runtime/cedar-redis.rb"
 MONGO_HELPER = ("cedar-microservice-libraries/cedar-test-support-library/src/main/java/"
                 "org/metadatacenter/util/test/EmbeddedCedarMongo.java")
 SERVICES = {"mongodb": "mongo", "redis": "redis-persistent"}
@@ -131,22 +132,23 @@ class Audit:
 
     def native(self, lock):
         for action in ("start", "stop"):
-            os_script = f"cedar-development/bin/util/services-osx/{action}opensearch.sh"
-            self.check(os_script, "OS_FORMULA", re.findall(r"(?m)^[ \t]*OS_FORMULA=(\S+)", self.source(os_script)),
-                  ["opensearch", "cedar-opensearch"])
-            self.check(os_script, "brew formula", re.findall(rf"(?m)^brew services {action} (\S+)", self.source(os_script)),
-                  ['"$OS_FORMULA"'])
-            for server, formula in (("mongodb", "mongodb-community"), ("mysql", "mysql"), ("redis", "redis")):
+            for server, variable in (("opensearch", "OS_FORMULA"), ("redis", "REDIS_FORMULA")):
+                script = f"cedar-development/bin/util/services-osx/{action}{server}.sh"
+                self.check(script, variable, re.findall(rf"(?m)^[ \t]*{variable}=(\S+)", self.source(script)),
+                      [server, "cedar-" + server])
+                self.check(script, "brew formula", re.findall(rf"(?m)^brew services {action} (\S+)", self.source(script)),
+                      ['"$' + variable + '"'])
+            for server, formula in (("mongodb", "mongodb-community"), ("mysql", "mysql")):
                 service = "mongo" if server == "mongodb" else server
                 path = f"cedar-development/bin/util/services-osx/{action}{service}.sh"
-                arg = formula
-                if server != "redis":
-                    variable = service.upper() + "_FORMULA"
-                    series = ".".join(lock.servers[server].split(".")[:2])
-                    self.check(path, variable, re.findall(rf"(?m)^[ \t]*{variable}=(\S+)", self.source(path)),
-                               [formula + "@" + series])
-                    arg = '"${' + variable + '}"'
+                variable = service.upper() + "_FORMULA"
+                series = ".".join(lock.servers[server].split(".")[:2])
+                self.check(path, variable, re.findall(rf"(?m)^[ \t]*{variable}=(\S+)", self.source(path)),
+                           [formula + "@" + series])
+                arg = '"${' + variable + '}"'
                 self.check(path, "brew formula", re.findall(rf"(?m)^[^#\n]*?brew services {action} (\S+)", self.source(path)), [arg])
+        self.check(REDIS_FORMULA, "archive", re.findall(r'(?m)^[ \t]*url "[^"]*/([^/"]+)"', self.source(REDIS_FORMULA)),
+              [f"redis-{lock.servers['redis']}.tar.gz"])
         profile = "cedar-development/bin/templates/cedar-profile-native.sh"
         for server in ("keycloak", "neo4j"):
             key = f"CEDAR_{server.upper()}_HOME"

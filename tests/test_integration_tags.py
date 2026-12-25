@@ -6,7 +6,7 @@ from unittest.mock import patch
 import typer
 
 from org.metadatacenter import build
-from org.metadatacenter.util.IntegrationTags import scan
+from org.metadatacenter.util.IntegrationTags import scan, tagged_classes
 from org.metadatacenter.worker import IntegrationTagWorker as worker_module
 from org.metadatacenter.worker.IntegrationTagWorker import IntegrationTagWorker
 
@@ -54,6 +54,19 @@ class IntegrationTagAnalysisTest(unittest.TestCase):
         write(self.root, 'RoutesTest',
               SERVER_SUITE.format(tag='@Tag("integration")\n', name='RoutesTest'))
         self.assertEqual([], self.names())
+
+    def test_tagged_classes_are_named_with_their_package_and_include_subclasses(self):
+        write(self.root, 'RoutesTest',
+              SERVER_SUITE.format(tag='@Tag("integration")\n', name='RoutesTest'))
+        write(self.root, 'AdminRoutesTest',
+              'public class AdminRoutesTest extends RoutesTest {\n  @Test void refuses() {}\n}')
+        write(self.root, 'SumTest', UNIT_SUITE.format(name='SumTest'))
+        write(self.root, 'StoreTest', SERVER_SUITE.format(tag='', name='StoreTest'))
+        write(self.root, 'ModuleTest',
+              SERVER_SUITE.format(tag='@Tag("integration")\n', name='ModuleTest'),
+              'module/' + PACKAGE)
+        self.assertEqual({'org.example.RoutesTest', 'org.example.AdminRoutesTest',
+                          'org.example.ModuleTest'}, tagged_classes(self.root))
 
     def test_suite_with_only_qualified_test_annotations_is_still_a_suite(self):
         write(self.root, 'TransitionTest', '''public class TransitionTest {

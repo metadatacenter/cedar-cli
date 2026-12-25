@@ -260,8 +260,8 @@ class HistoryView:
         self.indexes = None
 
     def _build_indexes(self):
-        prepared = {}
-        report = {**monitor.summarize(self.runs, self.warnings, prepared=prepared), 'machines': self.machines}
+        prepared, labels = {}, monitor.java_labels(self.runs)
+        report = {**monitor.summarize(self.runs, self.warnings, prepared=prepared, labels=labels), 'machines': self.machines}
         self.tests = {test['id']: test for test in report['tests']}
         self.indexes = {'': json.dumps(browser_index(report), separators=(',', ':')).encode()}
         for machine in self.machines:
@@ -269,7 +269,7 @@ class HistoryView:
             if not identifier:
                 continue
             runs = [run for run in self.runs if run.get('machine', {}).get('id') == identifier]
-            projected = {**monitor.summarize(runs, self.warnings, prepared=prepared), 'machines': self.machines}
+            projected = {**monitor.summarize(runs, self.warnings, prepared=prepared, labels=labels), 'machines': self.machines}
             self.indexes[identifier] = json.dumps(browser_index(projected), separators=(',', ':')).encode()
         if self.inputs is not None:
             state = {'code': self.code, 'inputs': [(str(path), identity) for path, identity in self.inputs.paths.items()],
