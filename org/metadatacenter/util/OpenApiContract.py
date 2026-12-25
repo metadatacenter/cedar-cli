@@ -58,8 +58,6 @@ BODILESS_WRITES = {
         'starts an index job whose only input is the index it claims',
     ('cedar-resource-server', 'POST', '/jobs/{id}/reset'):
         'releases the claim of the job named in the path and returns that job',
-    ('cedar-resource-server', 'POST', '/command/load-valuesets-ontology'):
-        'starts the value sets import, which reads its ontology from configuration',
 }
 
 # Success responses that carry no body. OpenAPI states an empty response by declaring no content at
