@@ -48,14 +48,14 @@
     "redis": "7.2.7",
     "opensearch": "2.19.9",
     "neo4j": "5.26.35",
-    "keycloak": "26.8.2"
+    "keycloak": "26.8.4"
   },
   "dockerImages": {
     "opensearchDigest": "sha256:a18d1ba5245830372a50c159074e35caefbd9bf8300a3183815a5b6bae181b43",
     "pins": "cedar-docker-build/bin/cedar-images-base.sh",
     "differences": {},
     "mysqlVersion": "8.4.11",
-    "keycloakSha256": "dd124787283918bc597628887168333465ee2a811a389e0003569e52be7e487f"
+    "keycloakSha256": "2668ac3b86df262d3ee1356ab90610606d2648ef7f0cce7b718d62be52e9f9cd"
   },
   "testDifferences": {
     "large-store.mongodb": {
