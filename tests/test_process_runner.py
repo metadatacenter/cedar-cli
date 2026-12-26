@@ -2,8 +2,10 @@ import io
 import os
 import errno
 import pty
+import resource
 import select
 import signal
+import threading
 import time
 from pathlib import Path
 import subprocess
@@ -12,7 +14,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from org.metadatacenter.util.ProcessRunner import run_process, run_shell
+from org.metadatacenter.util.InvocationContext import process_cancellation
+from org.metadatacenter.util.ProcessRunner import _TerminalHandoff, run_process, run_shell
 from org.metadatacenter.worker.Worker import Worker
 
 
@@ -84,6 +87,43 @@ class ProcessRunnerTest(unittest.TestCase):
             self.assertIn('Cleanup warning', warning.getvalue())
         self.assertTrue(process.stdout.closed)
         self.assertEqual(2, process.wait.call_count)
+
+    def test_a_group_that_refuses_sigterm_is_still_killed_and_reaped(self):
+        """macOS refuses to signal a group whose leader is a zombie."""
+        process = Mock(pid=12345, returncode=-9, stdout=io.BytesIO(b'output\n'))
+        def interrupt(_line):
+            raise RuntimeError('original renderer failure')
+        with patch('org.metadatacenter.util.ProcessRunner._spawn', return_value=process), \
+             patch('org.metadatacenter.util.ProcessRunner.os.killpg', side_effect=[PermissionError(), None]) as kill, \
+             patch('org.metadatacenter.util.ProcessRunner.os.isatty', return_value=False), \
+             self.assertRaisesRegex(RuntimeError, 'original renderer failure'):
+            run_process(['fixture'], on_line=interrupt)
+        self.assertEqual([signal.SIGTERM, signal.SIGKILL], [call.args[1] for call in kill.call_args_list])
+        self.assertTrue(process.stdout.closed)
+
+    def test_output_is_read_through_a_descriptor_select_would_refuse(self):
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 1200:
+            self.skipTest('the host allows too few open files')
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1200), hard))
+        held = []
+        cancellation = process_cancellation.set(threading.Event())
+        try:
+            while not held or held[-1] < 1024:
+                held.append(os.open(os.devnull, os.O_RDONLY))
+            self.assertEqual(['one', 'two'], run_process([sys.executable, '-c', 'print("one\\ntwo")']))
+        finally:
+            process_cancellation.reset(cancellation)
+            for descriptor in held:
+                os.close(descriptor)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    def test_a_terminal_that_closed_during_the_command_keeps_the_commands_outcome(self):
+        handoff = _TerminalHandoff.__new__(_TerminalHandoff)
+        handoff.lent, handoff.shell_group = True, 1
+        with patch('org.metadatacenter.util.ProcessRunner._set_foreground', side_effect=OSError(errno.EIO, 'gone')):
+            handoff.restore()
+        self.assertFalse(handoff.lent)
 
     def test_terminal_that_is_not_the_controlling_terminal_runs_without_handoff(self):
         # Under `su -c` standard input is still a pty, but the process has no controlling

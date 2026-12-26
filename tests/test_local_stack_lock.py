@@ -2,6 +2,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -59,6 +60,83 @@ class LocalStackLockTest(unittest.TestCase):
                         self.fail("acquired a busy stack")
             finally:
                 holder.kill(); holder.wait(); holder.stdout.close()
+
+
+class SharedHoldTest(unittest.TestCase):
+    """Threads of one process share a hold, and another process waits until the last one leaves."""
+
+    @staticmethod
+    def free(home):
+        script = ("import sys\n"
+                  "from org.metadatacenter.util.local_stack_lock import local_stack, LocalStackBusy\n"
+                  "try:\n"
+                  "    with local_stack(sys.argv[1], wait=False): print('free')\n"
+                  "except LocalStackBusy: print('busy')\n")
+        return subprocess.run([sys.executable, "-c", script, home], cwd=ROOT, check=True,
+                              capture_output=True, text=True).stdout.strip() == "free"
+
+    def test_the_lock_outlives_the_thread_that_took_it_while_another_holds_it(self):
+        with tempfile.TemporaryDirectory() as home:
+            first_leaves, second_leaves = threading.Event(), threading.Event()
+            entered = threading.Semaphore(0)
+
+            def hold(leave):
+                with local_stack(home):
+                    entered.release()
+                    leave.wait(30)
+
+            first = threading.Thread(target=hold, args=(first_leaves,))
+            first.start()
+            entered.acquire()
+            second = threading.Thread(target=hold, args=(second_leaves,))
+            second.start()
+            entered.acquire()
+            first_leaves.set()
+            first.join()
+            self.assertFalse(self.free(home), "the first holder's exit released the second one's lock")
+            second_leaves.set()
+            second.join()
+            self.assertTrue(self.free(home))
+            with local_stack(home):
+                self.assertFalse(self.free(home), "a later hold no longer takes the lock")
+
+    def test_each_estate_has_its_own_lock(self):
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as other:
+            with local_stack(one):
+                self.assertTrue(self.free(other))
+                with local_stack(other):
+                    self.assertFalse(self.free(other))
+                self.assertFalse(self.free(one))
+
+    def test_many_threads_leave_the_lock_free(self):
+        with tempfile.TemporaryDirectory() as home:
+            def enter():
+                for _ in range(50):
+                    with local_stack(home):
+                        pass
+
+            threads = [threading.Thread(target=enter) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertTrue(self.free(home))
+
+    def test_a_thread_joining_a_refused_hold_is_told_so_and_leaves_nothing_held(self):
+        with tempfile.TemporaryDirectory() as home:
+            holder = subprocess.Popen([sys.executable, "-c", HOLDER, home], cwd=ROOT,
+                                      stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual("held", holder.stdout.readline().strip())
+                for _ in range(2):
+                    with self.assertRaises(LocalStackBusy), local_stack(home, wait=False):
+                        self.fail("acquired a busy stack")
+            finally:
+                holder.kill()
+                holder.wait()
+                holder.stdout.close()
+            with local_stack(home, wait=False):
+                self.assertFalse(self.free(home))
 
 
 class FreePortTest(unittest.TestCase):

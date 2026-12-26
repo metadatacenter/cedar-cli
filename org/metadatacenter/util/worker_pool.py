@@ -21,6 +21,7 @@ process has exited, once the machine has restarted since, or after twelve hours,
 command holds a slot. A boot is part of the record because process numbers repeat after a restart.
 """
 from contextlib import contextmanager
+import fcntl
 from functools import lru_cache
 import json
 import os
@@ -119,16 +120,19 @@ class WorkerPool:
     def take(self, want, minimum):
         """Take up to `want` free slots, or none while fewer than `minimum` of them are free."""
         taken = []
+        self._take(taken, want, minimum)
+        return taken
+
+    def _take(self, taken, want, minimum):
+        """Add the slots to `taken` as each is claimed, so an interrupted caller can return them."""
         for index in range(self.size):
             if len(taken) == want:
                 break
-            slot = self.directory / f'slot-{index}'
-            if _claim(slot):
-                taken.append(slot)
+            _claim(self.directory / f'slot-{index}', taken)
         if len(taken) < minimum:
             self.give(taken)
-            return []
-        return taken
+            taken.clear()
+        return bool(taken)
 
     @staticmethod
     def give(slots):
@@ -144,17 +148,19 @@ class WorkerPool:
         want = max(1, min(want, self.size))
         name = f'{time.time_ns():020d}-{os.getpid()}-{boot_time()}-{uuid.uuid4().hex[:8]}'
         ticket = self.directory / 'queue' / name
-        ticket.touch()
+        slots = []
         try:
-            while not (self.first() == name and (slots := self.take(want, (want + 1) // 2))):
-                if cancellation_requested() or (cancelled is not None and cancelled()):
-                    raise InterruptedError('Build cancelled')
-                time.sleep(poll)
-        finally:
-            ticket.unlink(missing_ok=True)
-        try:
+            try:
+                ticket.touch()
+                while not (self.first() == name and self._take(slots, want, (want + 1) // 2)):
+                    if cancellation_requested() or (cancelled is not None and cancelled()):
+                        raise InterruptedError('Build cancelled')
+                    time.sleep(poll)
+            finally:
+                ticket.unlink(missing_ok=True)
             yield len(slots)
         finally:
+            # Also when the interrupt arrives while the slots are being taken.
             self.give(slots)
 
     def first(self):
@@ -222,18 +228,32 @@ def boot_time():
         return 0
 
 
-def _claim(slot):
+def _claim(slot, taken):
+    """Claim `slot` and add it to `taken`, clearing away one whose holder is gone."""
     for _ in range(2):
         try:
             slot.mkdir()
         except FileExistsError:
-            if not _abandoned(slot):
-                return False
-            shutil.rmtree(slot, ignore_errors=True)
+            if not _abandoned(slot) or not _reap(slot):
+                return
             continue
+        taken.append(slot)
         (slot / 'owner').write_text(f'{os.getpid()} {boot_time()}\n')
+        return
+
+
+def _reap(slot):
+    """Clear away an abandoned slot, unless another process already has.
+
+    Two builds can find the same slot abandoned. The first clears it and claims it, and the second
+    would then clear a slot in use. One process reaps at a time, and each looks again first.
+    """
+    with (slot.parent / 'reap.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if slot.exists() and not _abandoned(slot):
+            return False
+        shutil.rmtree(slot, ignore_errors=True)
         return True
-    return False
 
 
 def _abandoned(slot):
@@ -262,6 +282,9 @@ def _holds(pid, boot, since):
 
 
 def _alive(pid):
+    if pid <= 0:
+        # Signal 0 to process 0 asks about the caller's own group, which always answers.
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

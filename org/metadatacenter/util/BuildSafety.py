@@ -133,10 +133,13 @@ class EmbeddedMongoProcess:
     listeners: tuple[str, ...] = ()
     parent_pid: int | None = None
     dbpath: Path | None = None
+    # Whether the parent is a service manager that took the process in, as a Linux user session's
+    # `systemd --user` does in place of PID 1.
+    adopted: bool = False
 
     @property
     def orphaned(self) -> bool:
-        return self.parent_pid == 1
+        return self.parent_pid == 1 or self.adopted
 
     def stores_under(self, directory: Path) -> bool:
         """Whether the store lies in `directory`, the temporary directory one build gave its tests."""
@@ -212,7 +215,27 @@ def _proc_ownership(directory: Path) -> tuple[int | None, Path | None]:
     return parent, _dbpath(arguments)
 
 
-def _ps_ownership(pid: int, command_runner=subprocess.run) -> tuple[int | None, Path | None]:
+def _proc_executable(directory: Path) -> Path | None:
+    """What a /proc entry runs, also when that file has since been deleted.
+
+    A build removes its scratch directory with the downloaded mongod in it, and the kernel then
+    names the running one `<path> (deleted)`.
+    """
+    try:
+        return Path(os.readlink(directory / "exe").removesuffix(" (deleted)"))
+    except OSError:
+        return None
+
+
+def _adopts_orphans(directory: Path) -> bool:
+    try:
+        return (directory / "comm").read_text().strip() == "systemd"
+    except OSError:
+        return False
+
+
+def _ps_ownership(pid: int, command_runner=subprocess.run) -> tuple[int | None, Path | None] | None:
+    """The process's parent and store, or None for a process that has ended since it was listed."""
     try:
         result = command_runner(
             ["ps", "-ww", "-o", "ppid=", "-o", "command=", "-p", str(pid)],
@@ -222,7 +245,9 @@ def _ps_ownership(pid: int, command_runner=subprocess.run) -> tuple[int | None, 
     except OSError:
         return None, None
     parts = (result.stdout or "").strip().split(None, 1)
-    if not parts or not parts[0].isdigit():
+    if not parts:
+        return None
+    if not parts[0].isdigit():
         return None, None
     command = parts[1] if len(parts) > 1 else ""
     # ps joins the arguments with spaces, so a path is everything up to the next option.
@@ -239,11 +264,8 @@ def embedded_mongo_processes(
         for candidate in proc_root.iterdir():
             if not candidate.name.isdigit():
                 continue
-            try:
-                executable = (candidate / "exe").resolve(strict=True)
-            except OSError:
-                continue
-            if _is_embedded_mongod(executable):
+            executable = _proc_executable(candidate)
+            if executable is not None and _is_embedded_mongod(executable):
                 found[int(candidate.name)] = executable
     else:
         try:
@@ -263,12 +285,19 @@ def embedded_mongo_processes(
         found = _parse_lsof_embedded_mongods(result.stdout or "")
     processes = []
     for pid, executable in sorted(found.items()):
+        adopted = False
         if proc_root.is_dir():
+            if not (proc_root / str(pid)).is_dir():
+                continue
             parent, dbpath = _proc_ownership(proc_root / str(pid))
+            adopted = parent is not None and _adopts_orphans(proc_root / str(parent))
         else:
-            parent, dbpath = _ps_ownership(pid, command_runner)
+            ownership = _ps_ownership(pid, command_runner)
+            if ownership is None:
+                continue
+            parent, dbpath = ownership
         processes.append(EmbeddedMongoProcess(
-            pid, executable, _listening_endpoints(pid, command_runner), parent, dbpath))
+            pid, executable, _listening_endpoints(pid, command_runner), parent, dbpath, adopted))
     return processes
 
 
@@ -432,7 +461,8 @@ def frontend_runtime_collisions(source: Path) -> list[tuple[int, str]]:
     """Return active dev runtimes whose cwd is inside the source checkout."""
     try:
         result = subprocess.run(
-            ["ps", "-axo", "pid=,command="], check=True, text=True, capture_output=True,
+            # Without -ww Linux cuts each command to the terminal's width, markers and all.
+            ["ps", "-axww", "-o", "pid=,command="], check=True, text=True, capture_output=True,
             env=invocation_environment(),
         )
     except (OSError, subprocess.CalledProcessError):

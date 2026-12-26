@@ -1,9 +1,10 @@
 import os
 import subprocess
 import time
-from typing import Dict, Optional
+from typing import Optional
 
 from org.metadatacenter.model.GitSyncState import GitSyncState
+from org.metadatacenter.util.InvocationContext import current_context, invocation_environment
 
 UTF_8 = 'utf-8'
 
@@ -16,24 +17,23 @@ class GitSync:
     current. The two answers differ whenever a clone has not been pulled, and a caller that has
     only the first will read a stale clone as a version defect. This resolves the second.
 
-    Results are cached per git root, because the repository list contains sub-repositories that
-    share one.
+    Results are cached per git root for one invocation, because the repository list contains
+    sub-repositories that share one.
     """
-
-    _cache: Dict[str, GitSyncState] = {}
 
     @classmethod
     def clear_cache(cls):
-        cls._cache = {}
+        current_context().git_sync_states.clear()
 
     @classmethod
     def state_for_dir(cls, path: str) -> GitSyncState:
         root = cls._git_root(path)
         if root is None:
             return GitSyncState.not_a_repo()
-        if root not in cls._cache:
-            cls._cache[root] = cls._resolve(root)
-        return cls._cache[root]
+        states = current_context().git_sync_states
+        if root not in states:
+            states[root] = cls._resolve(root)
+        return states[root]
 
     @classmethod
     def _resolve(cls, root: str) -> GitSyncState:
@@ -84,10 +84,11 @@ class GitSync:
     def _run(cwd: str, arguments) -> Optional[str]:
         try:
             process = subprocess.Popen(
-                ["git"] + arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+                ["git"] + arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
+                env=invocation_environment())
             stdout, _ = process.communicate()
         except OSError:
             return None
         if process.returncode != 0:
             return None
-        return stdout.decode(UTF_8).strip()
+        return stdout.decode(UTF_8, errors='replace').strip()

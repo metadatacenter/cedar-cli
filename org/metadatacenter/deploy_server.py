@@ -53,6 +53,13 @@ def git(repo, *args):
 
 def inspect_checkout(home, target, verify_runtime=False):
     """Use the installed CLI's inventory, profile and controller in a fresh interpreter."""
+    from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
+    # The profile this reads belongs to the inspection, never to the process that asked for it.
+    with use_context(InvocationContext()):
+        return _inspect_checkout(home, target, verify_runtime)
+
+
+def _inspect_checkout(home, target, verify_runtime):
     from org.metadatacenter.util.ModeManager import ModeManager
     from org.metadatacenter.util.InvocationContext import invocation_environment
     from org.metadatacenter.worker.GitWorker import GitWorker

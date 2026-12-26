@@ -68,6 +68,8 @@ class InvocationSettings:
     maven_threads: int = 1
     build_workers: int = field(default_factory=default_build_workers)
     shell_path: str = '/bin/bash'
+    # Whether a native start may install past a lockfile that has moved, from --refresh-dependencies.
+    refresh_stale_dependencies: bool = False
 
     def get_sed_replace_in_place(self):
         return "sed -i ''" if platform.system() == 'Darwin' else 'sed -i'
@@ -78,6 +80,8 @@ class InvocationContext:
     environment: dict = field(default_factory=lambda: dict(os.environ))
     settings: InvocationSettings = field(default_factory=InvocationSettings)
     task_type: object = None
+    # How each Git checkout read so far stands against its remote, by checkout root.
+    git_sync_states: dict = field(default_factory=dict)
 
     @property
     def cedar_home(self):
