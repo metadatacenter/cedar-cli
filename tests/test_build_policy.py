@@ -660,7 +660,7 @@ class BuildPolicyTest(unittest.TestCase):
                 patch("org.metadatacenter.executor.PlanExecutor.console") as console:
             with self.assertRaises(SystemExit) as raised:
                 executor.execute_recursively(
-                    task, 1, 0, [], Mock(), Mock(), Mock(),
+                    task, 1, 0, Mock(), Mock(), Mock(),
                     self.progress_stub(), self.progress_stub(), 0, dry_run=False)
 
         self.assertEqual(1, raised.exception.code)

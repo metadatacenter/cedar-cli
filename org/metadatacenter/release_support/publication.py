@@ -26,7 +26,6 @@ from org.metadatacenter.release_support.distribution import (
 )
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
-    RetryableReleaseError,
     NexusRetryableError,
 )
 from org.metadatacenter.release_support.hashes import (
@@ -109,9 +108,6 @@ class ReleaseArtifactPublisher:
         if not isinstance(phases, list) or not phases:
             raise ReleaseError("release manifest has no Maven publication phases")
         release_workspace = Path(manifest["versionPreparation"]["release"]["workspace"])
-        next_workspace = Path(
-            manifest["versionPreparation"]["nextDevelopment"]["workspace"]
-        )
         attempt = Path(manifest["frontendPreparation"]["workspace"]).parent
         tasks = [{
             "id": "maven:release:publish",

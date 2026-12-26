@@ -30,11 +30,6 @@ class GlobalContext:
         return current_context().task_operators
 
     @classmethod
-    def init_task_executors(cls):
-        current_context().__dict__.pop('task_executors', None)
-        return current_context().task_executors
-
-    @classmethod
     def get_task_operator(cls, task_type):
         return cls.task_operators.get(task_type)
 
@@ -65,7 +60,3 @@ class GlobalContext:
     @classmethod
     def get_shell(cls):
         return current_context().settings.shell_path
-
-    @classmethod
-    def get_sed_replace_in_place(cls):
-        return current_context().settings.get_sed_replace_in_place()

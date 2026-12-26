@@ -47,11 +47,3 @@ class Servers:
                         check_running=CheckRunning.RESPONSE
                         )
         self.map[name] = server
-
-    def add_dashboard(self, name, port: int):
-        server = Server(name,
-                        tag=ServerTag.DASHBOARD,
-                        port=port,
-                        check_running=CheckRunning.RESPONSE
-                        )
-        self.map[name] = server

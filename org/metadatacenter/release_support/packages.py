@@ -482,9 +482,7 @@ def _install_verification_tools(directory: Path) -> None:
 
 
 def _canonicalize_minified_renames(
-    dev_identity: str,
     dev_bundle: bytes,
-    public_identity: str,
     public_bundle: bytes,
     bundle_name: str = "cedar-embeddable-editor.js",
     label: str = "CEE",
@@ -636,9 +634,7 @@ def compare_cee_packages(
                 )
                 if dev_bundle != public_bundle:
                     dev_bundle, renames = _canonicalize_minified_renames(
-                        dev_identity, dev_bundle, public_identity, public_bundle,
-                        bundle_name,
-                    )
+                        dev_bundle, public_bundle, bundle_name)
                     minified_renames += renames
                 normalized_dev[bundle_name] = dev_bundle
                 normalized_public[bundle_name] = public_bundle
@@ -813,8 +809,7 @@ def compare_component_packages(
                 changes.append(f"{bundle_name}:{label} version")
             if promoted != public_bundle:
                 promoted, count = _canonicalize_minified_renames(
-                    dev_identity, promoted, public_identity, public_bundle, bundle_name,
-                    label=label)
+                    promoted, public_bundle, bundle_name, label=label)
                 renames += count
                 changes.append(f"{bundle_name}:minified identifier names")
         normalized_dev[bundle_name] = promoted

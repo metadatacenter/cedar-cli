@@ -14,7 +14,7 @@ PACKAGING_REMEDY = (
 )
 
 
-def _archive(repository: Path, package_path: str, destination: Path, runner) -> None:
+def _archive(repository: Path, destination: Path, runner) -> None:
     """Lay down the committed tree the publisher would pack, and nothing else.
 
     The publisher packs `git archive HEAD`, deliberately without node_modules or any ignored
@@ -72,7 +72,7 @@ def packaging_findings(workspace, surfaces=None, runner=subprocess.run) -> list[
         try:
             source = staging / "source"
             source.mkdir()
-            _archive(repository, package_path, source, runner)
+            _archive(repository, source, runner)
             packed = source if package_path == "." else source / package_path
             if not (packed / "package.json").exists():
                 findings.append(

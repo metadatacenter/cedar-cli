@@ -2,7 +2,7 @@ import json
 import sys
 from datetime import timedelta
 from timeit import default_timer as timer
-from typing import List
+from typing import List, Union
 
 from rich.console import Console
 from rich.live import Live
@@ -55,7 +55,7 @@ class PlanExecutor(Executor):
         self.recurse_plan_script(plan, lines)
         return "\n".join(lines)
 
-    def recurse_plan_script(self, plan: PlanTask or Plan, lines: [str]):
+    def recurse_plan_script(self, plan: Union[Plan, PlanTask], lines: List[str]):
         if isinstance(plan, PlanTask):
             if plan.command_list is not None:
                 lines.append('echo "---- repo:' + plan.repo.get_fqn() + ', plan node id:#' + str(plan.node_id) + ' ----"')
@@ -69,7 +69,7 @@ class PlanExecutor(Executor):
     def number_plan_nodes(self, plan: Plan):
         self.recurse_plan_nodes_for_numbering(plan, 0)
 
-    def recurse_plan_nodes_for_numbering(self, plan: PlanTask or Plan, node_id: int) -> int:
+    def recurse_plan_nodes_for_numbering(self, plan: Union[Plan, PlanTask], node_id: int) -> int:
         plan.set_node_id(node_id)
         for task in plan.tasks:
             node_id += 1
@@ -114,7 +114,7 @@ class PlanExecutor(Executor):
 
         with Live(progress_table, refresh_per_second=10) as live:
             failures = self.execute_recursively(
-                plan, max_depth, 0, [], live, overall_progress,
+                plan, max_depth, 0, live, overall_progress,
                 overall_task, job_progress, repo_progress, repo_task, dry_run)
 
         for a in range(0, 5):
@@ -134,10 +134,9 @@ class PlanExecutor(Executor):
             title_align="left"),
             style=Style(color="bright_green"))
 
-    def execute_recursively(self, plan: Plan, max_depth: int, current_depth: int, task_stack: List[Plan], live, overall_progress,
+    def execute_recursively(self, plan: Plan, max_depth: int, current_depth: int, live, overall_progress,
                             overall_task, job_progress, repo_progress, repo_task, dry_run: bool):
         failures = []
-        task_stack.append(plan)
 
         repo_progress.tasks[repo_task].description = plan.repo.name if isinstance(plan, PlanTask) else ""
         job_progress.tasks[current_depth].description = plan.name
@@ -179,6 +178,6 @@ class PlanExecutor(Executor):
 
         for task in plan.tasks:
             failures.extend(self.execute_recursively(
-                task, max_depth, current_depth + 1, task_stack, live, overall_progress,
+                task, max_depth, current_depth + 1, live, overall_progress,
                 overall_task, job_progress, repo_progress, repo_task, dry_run))
         return failures

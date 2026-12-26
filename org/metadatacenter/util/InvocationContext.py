@@ -4,7 +4,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cached_property
 import os
-import platform
 
 
 def host_memory_gib() -> int | None:
@@ -70,9 +69,6 @@ class InvocationSettings:
     shell_path: str = '/bin/bash'
     # Whether a native start may install past a lockfile that has moved, from --refresh-dependencies.
     refresh_stale_dependencies: bool = False
-
-    def get_sed_replace_in_place(self):
-        return "sed -i ''" if platform.system() == 'Darwin' else 'sed -i'
 
 
 @dataclass

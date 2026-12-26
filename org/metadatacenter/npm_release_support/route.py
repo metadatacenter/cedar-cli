@@ -1065,7 +1065,7 @@ class NpmReleaseRoute:
             if (self.tools.git(repository, "log", "-1", "--format=%s", candidate) == message
                     and self.tools.git_result(repository, "merge-base", "--is-ancestor", merge, candidate).returncode == 0):
                 return {**self._advance_evidence(definition, candidate),
-                        **self._push_advance(definition, record, candidate, run)}
+                        **self._push_advance(definition, candidate, run)}
         dirty = self._dirty(repository)
         stray = sorted(set(dirty) - self._allowed_paths(definition))
         if stray:
@@ -1118,7 +1118,7 @@ class NpmReleaseRoute:
         self.tools.git(repository, "add", "--", *changed)
         self.tools.git(repository, "commit", "-m", message)
         advance = self.tools.git(repository, "rev-parse", "HEAD")
-        return {**evidence, **self._push_advance(definition, record, advance, run, built=True),
+        return {**evidence, **self._push_advance(definition, advance, run, built=True),
                 "paths": changed}
 
     def _advance_evidence(self, definition: NpmPackage, advance: str) -> dict:
@@ -1226,8 +1226,7 @@ class NpmReleaseRoute:
             "devPublished": True,
         }
 
-    def _push_advance(self, definition: NpmPackage, record: dict, advance: str,
-                      run: dict | None = None, *, built: bool = False) -> dict:
+    def _push_advance(self, definition: NpmPackage, advance: str, run: dict | None = None, *, built: bool = False) -> dict:
         repository = self.repository(definition)
         remote = self._remote_ref(repository, "refs/heads/develop")
         if remote != advance:
