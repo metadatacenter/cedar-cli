@@ -423,10 +423,14 @@ def repository_root(path: Path) -> Path | None:
     return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
 
 
-def capture_estate_state(cedar_home: Path) -> dict[Path, bytes]:
+def capture_estate_state(cedar_home: Path, roots) -> dict[Path, bytes]:
+    """The tracked state of each checkout among `roots`, by its resolved path.
+
+    Each checkout costs several Git commands, so only those the caller asks about are read.
+    """
     result = {}
     for candidate in sorted(cedar_home.iterdir()):
-        if not candidate.is_dir() or not (candidate / ".git").exists():
+        if candidate.resolve() not in roots or not (candidate / ".git").exists():
             continue
         result[candidate.resolve()] = tracked_state(candidate)
     return result

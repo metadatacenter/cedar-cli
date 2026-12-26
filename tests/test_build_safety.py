@@ -206,10 +206,20 @@ class BuildSafetyTest(unittest.TestCase):
             root = Path(directory)
             repo = self.repository(root)
             (repo / "source.txt").write_text("pre-existing\n", encoding="utf-8")
-            before = capture_estate_state(root)
-            self.assertEqual([], changed_repositories(before, capture_estate_state(root)))
+            roots = {repo.resolve()}
+            before = capture_estate_state(root, roots)
+            self.assertEqual([], changed_repositories(before, capture_estate_state(root, roots)))
             (repo / "source.txt").write_text("build changed it\n", encoding="utf-8")
-            self.assertEqual([repo.resolve()], changed_repositories(before, capture_estate_state(root)))
+            self.assertEqual([repo.resolve()], changed_repositories(before, capture_estate_state(root, roots)))
+
+    def test_only_the_repositories_asked_about_are_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = self.repository(root)
+            (root / "cedar-unrelated" / ".git").mkdir(parents=True)
+            with patch("org.metadatacenter.util.BuildSafety.tracked_state", return_value=b"state") as read:
+                self.assertEqual({repo.resolve(): b"state"}, capture_estate_state(root, {repo.resolve()}))
+            read.assert_called_once_with(repo)
 
     def test_in_place_build_refuses_a_live_runtime(self):
         with patch(

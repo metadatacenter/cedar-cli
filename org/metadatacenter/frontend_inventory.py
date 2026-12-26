@@ -46,9 +46,18 @@ def reactor_checks():
 
 
 def integration_inputs(repository):
+    """The sibling bundles a surface's own checks load.
+
+    A repository the inventory does not hold is refused. Answering that it needs no bundles would
+    let its integration checks run without them.
+    """
     module, config = inventory()
-    row = next(row for row in module.surfaces(config) if row['repository'] == repository)
-    return row.get('integrationInputs', [])
+    for row in module.surfaces(config):
+        if row['repository'] == repository:
+            return row.get('integrationInputs', [])
+    from org.metadatacenter.reactor import ReactorError
+    raise ReactorError(f'{repository} has no surface in the frontend inventory, '
+                       'cedar-development/ops/build/frontend-train.json')
 
 
 class ReleaseSurfaces:

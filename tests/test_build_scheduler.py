@@ -92,6 +92,62 @@ class SchedulerTest(unittest.TestCase):
                             on_status=status)
         self.assertEqual({0: 7, 1: 0, 2: 125}, results)
 
+    def test_an_interrupted_run_keeps_the_exit_codes_it_learned(self):
+        stopping = threading.Event()
+
+        def run(i):
+            if i == 1:
+                self.assertTrue(stopping.wait(timeout=5))
+            return {0: 0, 1: 143}[i]
+
+        def interrupt(i, state):
+            if (i, state) == (0, 'passed'):
+                stopping.set()
+                raise KeyboardInterrupt
+        results = {}
+        with self.assertRaises(KeyboardInterrupt):
+            run_graph([0, 1, 2], {0: set(), 1: set(), 2: {1}}, run, 2, on_status=interrupt, results=results)
+        self.assertEqual({0: 0, 1: 143}, results)
+
+    def test_a_task_that_raises_leaves_the_other_tasks_exit_codes(self):
+        started = threading.Barrier(2)
+
+        def run(i):
+            started.wait(timeout=5)
+            if i == 0:
+                raise OSError('disk full')
+            return 7
+        results = {}
+        with self.assertRaisesRegex(OSError, 'disk full'):
+            run_graph([0, 1], {0: set(), 1: set()}, run, 2, results=results)
+        self.assertEqual({1: 7}, results)
+
+    def test_the_report_of_an_interrupted_build_names_what_passed(self):
+        from org.metadatacenter import build_scheduler
+        from org.metadatacenter.model.TaskType import TaskType
+        from org.metadatacenter.util.InvocationContext import InvocationContext, use_context, current_context
+
+        class Shell:
+            @staticmethod
+            def execute(task, _progress, _dry_run):
+                if task.repo.name == 'cedar-second':
+                    raise KeyboardInterrupt
+                return 0
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ('cedar-first', 'cedar-second'):
+                (Path(directory) / name).mkdir()
+            tasks = [SimpleNamespace(task_type=TaskType.SHELL, command_list=['true'], parameters={}, tasks=[],
+                                     repo=SimpleNamespace(name=name, get_fqn=lambda name=name: name))
+                     for name in ('cedar-first', 'cedar-second')]
+            with use_context(InvocationContext()), patch.object(build_scheduler.Util, 'cedar_home', directory), \
+                    patch.object(build_scheduler, 'Console'):
+                current_context().task_executors[TaskType.SHELL] = Shell()
+                with self.assertRaises(KeyboardInterrupt):
+                    build_scheduler.execute(SimpleNamespace(name='Build', tasks=tasks), 2)
+            report, = (Path(directory) / '.cedar/build-reports').glob('*.json')
+            self.assertEqual([('cedar-first', 0), ('cedar-second', None)],
+                             [(task['repository'], task['exitCode']) for task in json.loads(report.read_text())['tasks']])
+
     def test_package_ready_outside_a_scheduled_build_does_nothing(self):
         package_ready()
 
@@ -117,6 +173,29 @@ class SchedulerTest(unittest.TestCase):
             with patch('org.metadatacenter.build_scheduler.Util.get_wd', side_effect=lambda r:str(root/r.name)):
                 with self.assertRaisesRegex(RuntimeError,'Cyclic'):
                     dependencies(tasks)
+
+    def test_a_manifest_no_dependency_can_be_read_from_is_named(self):
+        from org.metadatacenter.reactor import ReactorError
+        task = SimpleNamespace(repo=SimpleNamespace(name='cedar-workspace', published_package_path=None),
+                               parameters={'isolated_frontend_build': True}, command_list=[])
+        for content in ('{', '[]', '{"dependencies": []}'):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as directory, \
+                    patch('org.metadatacenter.build_scheduler.Util.get_wd', return_value=directory):
+                (Path(directory) / 'package.json').write_text(content)
+                with self.assertRaisesRegex(ReactorError, 'package.json'):
+                    dependencies([task])
+
+    def test_a_surface_the_inventory_lacks_is_refused_rather_than_built_without_its_checks(self):
+        from org.metadatacenter import frontend_inventory
+        from org.metadatacenter.reactor import ReactorError
+        module = SimpleNamespace(surfaces=lambda config: config)
+        rows = [{'repository': 'cedar-embeddable-designer', 'integrationInputs': ['bundle']},
+                {'repository': 'cedar-workspace'}]
+        with patch.object(frontend_inventory, 'inventory', return_value=(module, rows)):
+            self.assertEqual(['bundle'], frontend_inventory.integration_inputs('cedar-embeddable-designer'))
+            self.assertEqual([], frontend_inventory.integration_inputs('cedar-workspace'))
+            with self.assertRaisesRegex(ReactorError, 'cedar-renamed'):
+                frontend_inventory.integration_inputs('cedar-renamed')
 
     def test_cancel_reaps_silent_worker(self):
         event=threading.Event()

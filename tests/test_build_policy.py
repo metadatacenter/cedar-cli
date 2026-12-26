@@ -343,16 +343,53 @@ class BuildPolicyTest(unittest.TestCase):
 
         self.assertEqual(1, raised.exception.code)
 
+    @staticmethod
+    def edited_during_the_build(home: Path, *names):
+        """The estate's checkouts, and a build during which the first of `names` is edited."""
+        for name in names:
+            (home / name / ".git").mkdir(parents=True)
+        edited = []
+        states = patch("org.metadatacenter.util.BuildSafety.tracked_state",
+                       side_effect=lambda root: b"edited" if edited and root.name == names[0] else b"before")
+        building = patch.object(build.plan_executor, "execute", side_effect=lambda *_: edited.append(True))
+        return states, building
+
     def test_a_java_build_ignores_a_change_in_a_repository_it_does_not_build(self):
         # The invariant covers the inputs of the build, not the whole estate, for Java as for the
         # frontends: another session's edit to an unrelated repository is not this build's doing.
-        home = Path("/tmp").resolve()
-        baseline = {home / "cedar-embeddable-designer": b"before"}
-        changed = {home / "cedar-embeddable-designer": b"edited elsewhere"}
-        with patch.object(build, "capture_estate_state", side_effect=[baseline, changed]), \
-                patch.object(build.plan_executor, "execute"), \
-                patch.object(Util, "cedar_home", "/tmp"):
-            build.execute_build(Plan("guarded"), dry_run=False, dump_plan=False)
+        with tempfile.TemporaryDirectory() as directory:
+            states, building = self.edited_during_the_build(
+                Path(directory), "cedar-embeddable-designer", "cedar-example")
+            plan = Plan("guarded")
+            plan.tasks.append(SimpleNamespace(repo=SimpleNamespace(name="cedar-example", parent_repo=None), tasks=[]))
+            with states as read, building, patch.object(Util, "cedar_home", directory):
+                build.execute_build(plan, dry_run=False, dump_plan=False)
+        self.assertEqual({"cedar-example"}, {call.args[0].name for call in read.call_args_list})
+
+    def test_an_interrupted_build_ends_as_an_interruption(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Util, "cedar_home", directory), \
+                patch.object(build, "capture_build_state", side_effect=[{}, {Path("changed"): b"now"}]) as captured, \
+                patch.object(build.plan_executor, "execute", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                build.execute_build(Plan("guarded"), dry_run=False, dump_plan=False)
+        captured.assert_called_once()
+
+    def test_a_build_the_reactor_refuses_says_why_and_exits(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Util, "cedar_home", directory), \
+                patch.object(build.console, "print") as printed, \
+                patch.object(build.plan_executor, "execute",
+                             side_effect=build.reactor.ReactorError("Cyclic build dependencies: a, b")):
+            with self.assertRaises(build.typer.Exit) as raised:
+                build.execute_build(Plan("guarded"), dry_run=False, dump_plan=False)
+        self.assertEqual(1, raised.exception.exit_code)
+        self.assertIn("Cyclic build dependencies: a, b", [call.args[0] for call in printed.call_args_list])
+
+    def test_a_smoke_record_that_cannot_be_read_is_reported_and_the_smoke_runs(self):
+        from org.metadatacenter import smoke_gate
+        with patch.object(smoke_gate, "train_repositories", side_effect=KeyError("repositories")), \
+                patch.object(build.console, "print") as printed:
+            self.assertFalse(build._smoke_already_covers_clean_heads("/tmp"))
+        self.assertIn("KeyError: 'repositories'", printed.call_args.args[0])
 
     @staticmethod
     def aggregator_estate(home: Path):

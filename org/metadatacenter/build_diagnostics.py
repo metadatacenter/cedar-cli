@@ -64,18 +64,25 @@ def retain_failure(workspace, cedar_home, *, limit=MAX_BYTES, npm_logs=None, com
     destination = Path(cedar_home) / '.cedar' / 'build-reports' / 'failures' / (
         datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8])
     destination.mkdir(parents=True, mode=0o700)
-    copied, skipped, total = [], [], 0
+    copied, skipped, unreadable, total = [], [], [], 0
 
     def keep(source, target):
         nonlocal total
-        size = source.stat().st_size
-        if total + size > limit:
-            skipped.append(str(target))
-            return
         output = destination / target
-        output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        shutil.copyfile(source, output)
-        output.chmod(0o600)
+        try:
+            size = source.stat().st_size
+            if total + size > limit:
+                skipped.append(str(target))
+                return
+            output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.copyfile(source, output)
+            output.chmod(0o600)
+        except OSError as error:
+            # A test process that is still ending may take its files with it. The rest of the
+            # evidence is worth keeping, and a bundle without a manifest is never cleaned up.
+            output.unlink(missing_ok=True)
+            unreadable.append({'path': str(target), 'error': error.strerror or str(error)})
+            return
         copied.append(str(target))
         total += size
 
@@ -104,7 +111,7 @@ def retain_failure(workspace, cedar_home, *, limit=MAX_BYTES, npm_logs=None, com
     (destination / 'manifest.json').write_text(json.dumps({
         'kind': 'cedar-failed-build-diagnostics', 'createdAt': datetime.now(timezone.utc).isoformat(),
         'workspace': str(workspace), 'workspaceSwept': swept, 'bytes': total, 'limitBytes': limit,
-        'files': copied, 'omittedForSize': skipped,
+        'files': copied, 'omittedForSize': skipped, 'unreadable': unreadable,
     }, indent=2) + '\n')
     return destination
 
@@ -145,7 +152,7 @@ def prune_failures(cedar_home, *, days=14, max_bytes=1024 * 1024 * 1024, apply=F
             continue
         try:
             record = json.loads(manifest.read_text())
-            if record.get('kind') != 'cedar-failed-build-diagnostics':
+            if not isinstance(record, dict) or record.get('kind') != 'cedar-failed-build-diagnostics':
                 continue
             created = datetime.fromisoformat(record['createdAt'])
             if created.tzinfo is None or created > now:

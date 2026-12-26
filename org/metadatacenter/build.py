@@ -192,10 +192,11 @@ def builds_frontends(plan):
     return is_frontend_build(plan) or any(builds_frontends(task) for task in plan.tasks)
 
 
-def capture_build_state(home: Path, frontends: bool):
-    state = capture_estate_state(home)
+def capture_build_state(home: Path, frontends: bool, roots):
+    """The tracked state of the checkouts in `roots`, which build_input_roots names."""
     development = (home / 'cedar-development').resolve()
-    if development in state:
+    state = capture_estate_state(home, roots - {development})
+    if development in roots and (development / '.git').exists():
         inputs = FRONTEND_DEVELOPMENT_INPUTS if frontends else JAVA_DEVELOPMENT_INPUTS
         state[development] = tracked_path_state(development, inputs)
     return state
@@ -253,7 +254,7 @@ def execute_build(plan: Plan, dry_run: bool, dump_plan: bool, *, frontend_only=F
         raise typer.Exit(code=1) from error
     input_roots = build_input_roots(plan)
     frontends = builds_frontends(plan)
-    before = capture_build_state(Path(Util.cedar_home), frontends)
+    before = capture_build_state(Path(Util.cedar_home), frontends, input_roots)
     failure = None
     try:
         with reactor_evidence.session(plan), reactor.session_for_plan(Util.cedar_home, plan):
@@ -263,10 +264,13 @@ def execute_build(plan: Plan, dry_run: bool, dump_plan: bool, *, frontend_only=F
             if frontend_only:
                 selection = reactor_evidence.Selection(
                     selection, reactor_evidence.finish(Util.cedar_home, selection))
+    except KeyboardInterrupt:
+        # A stopped build proves nothing about its inputs, and the operator asked it to end now.
+        raise
     except BaseException as error:
         failure = error
-    after = capture_build_state(Path(Util.cedar_home), frontends)
-    changed = [path for path in changed_repositories(before, after) if path in input_roots]
+    after = capture_build_state(Path(Util.cedar_home), frontends, input_roots)
+    changed = changed_repositories(before, after)
     if changed:
         names = ", ".join(path.name for path in changed)
         console.print(Panel(
@@ -275,6 +279,9 @@ def execute_build(plan: Plan, dry_run: bool, dump_plan: bool, *, frontend_only=F
             style="red",
         ))
         raise SystemExit(1) from failure
+    if isinstance(failure, reactor.ReactorError):
+        console.print(str(failure), markup=False, soft_wrap=True)
+        raise typer.Exit(1) from failure
     if failure is not None:
         raise failure
     return selection
@@ -388,7 +395,10 @@ def frontends(dry_run: bool = typer.Option(False, help="Dry run"),
 
 
 def _smoke_already_covers_clean_heads(cedar_home: str) -> bool:
-    """Return True when a passing smoke-gate record already certifies exact clean develop heads."""
+    """Return True when a passing smoke-gate record already certifies exact clean develop heads.
+
+    A question this cannot answer never stops the build. It says why, and the smoke runs.
+    """
     from org.metadatacenter import smoke_gate
     try:
         repositories = smoke_gate.train_repositories(cedar_home)
@@ -396,7 +406,9 @@ def _smoke_already_covers_clean_heads(cedar_home: str) -> bool:
         if dirty or problems or smoke_gate.absent_repositories(cedar_home, repositories):
             return False
         return not smoke_gate.findings_for(cedar_home, heads)
-    except Exception:
+    except Exception as error:
+        console.print(f'Cannot tell whether an earlier smoke covers these sources, so it will run: '
+                      f'{type(error).__name__}: {error}', markup=False, soft_wrap=True)
         return False
 
 
@@ -452,8 +464,13 @@ def run_frontends(*, dry_run=False, dump_plan=False, reuse=True, deploy=False,
                 for repository in record['repositories']:
                     if Path(repository).parts[0] not in applications:
                         continue
-                    subprocess.run([sys.executable, str(home / 'cedar-development/ops/runtime/frontend_reactor_runtime.py'),
-                                    'verify', str(home), str(home / repository)], check=True)
+                    verified = subprocess.run(
+                        [sys.executable, str(home / 'cedar-development/ops/runtime/frontend_reactor_runtime.py'),
+                         'verify', str(home), str(home / repository)])
+                    if verified.returncode:
+                        console.print(f'{repository} does not serve the component packages this build '
+                                      'selected, so the smoke did not run.', markup=False, soft_wrap=True)
+                        raise typer.Exit(verified.returncode)
             with timing.phase('whole-stack smoke'):
                 if not force_smoke and _smoke_already_covers_clean_heads(Util.cedar_home):
                     console.print(
