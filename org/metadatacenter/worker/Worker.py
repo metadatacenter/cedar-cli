@@ -1,6 +1,7 @@
 from typing import List
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.style import Style
 
@@ -34,8 +35,8 @@ class Worker:
         if show_command:
             panel = Panel(
                 "[yellow]" +
-                ((" 📂️ Location  : " + cwd + "\n") if cwd else '') +
-                " 🖥️  Command   : " + Worker.command_list_as_string(command_list),
+                ((" 📂️ Location  : " + escape(cwd) + "\n") if cwd else '') +
+                " 🖥️  Command   : " + escape(Worker.command_list_as_string(command_list)),
                 title=title,
                 title_align="left")
             console.print(panel, style=Style(color="yellow"))

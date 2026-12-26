@@ -96,6 +96,21 @@ class ConcordanceCheckTest(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn('instance-verdicts: fffffff names a commit neither Java repository holds', output)
 
+    def test_a_lock_that_holds_no_commit_is_named_rather_than_raised_or_given_to_git(self):
+        self.lock('regex-policy', git(self.validation, 'rev-parse', 'HEAD'))
+        path = self.home / concordance_check.TYPESCRIPT_LIBRARY / concordance_check.LOCKS / 'broken-lock.json'
+        for content in ('[]', '"text"', 'null', '{"javaCommit": 7}', '{"javaCommit": "--output=x"}', '{'):
+            with self.subTest(content=content):
+                path.write_text(content)
+                code, output = self.run_check()
+                self.assertEqual(1, code)
+                self.assertIn('broken-lock.json', output)
+
+    def test_a_changed_file_whose_name_holds_a_space_is_one_file(self):
+        self.lock('java-rule-matrix', git(self.artifact, 'rev-parse', 'HEAD'))
+        self.commit(self.artifact, 'src/main/resources/two words.json', '{}')
+        self.assertIn('has changed in 1 file since', self.run_check()[1])
+
     def test_no_locks_fails_rather_than_passing_empty(self):
         code, output = self.run_check()
 

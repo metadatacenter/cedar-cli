@@ -32,8 +32,13 @@ STARTS = {
     'a container': r'\bTestcontainers\b|\bGenericContainer\b',
 }
 _STARTS = {name: re.compile(pattern) for name, pattern in STARTS.items()}
-# A unit test may hold a mocked OpenSearch client; only a constructed one talks to the engine.
-_MOCKED_SEARCH_CLIENT = re.compile(r'mock\((RestHighLevelClient|OpenSearchClient)|@Mock\s+\w*Client')
+# A unit test may hold a mocked OpenSearch client; only a constructed one talks to the engine. A
+# mock of some other client, such as an HttpClient, says nothing about the engine.
+_MOCKED_CLIENT = re.compile(
+    r'\bmock\(\s*([\w.]*Client)\b'
+    r'|@Mock(?:\([^)]*\))?\s+(?:(?:private|protected|public|final|static)\s+)*([\w.]*Client)\b')
+_SEARCH_CLIENTS = {'RestHighLevelClient', 'OpenSearchClient'}
+_SEARCH_IMPORT = re.compile(r'\bimport\s+org\.opensearch\.client\.[\w.]*?(\w+)\s*;')
 
 # An annotation may be written by its simple name or fully qualified, as
 # `@org.junit.jupiter.params.ParameterizedTest`, so either form counts.
@@ -44,8 +49,10 @@ _TEST_METHOD = re.compile(
 _DECLARATION = re.compile(
     r'^(?:public\s+|protected\s+)?((?:abstract\s+|final\s+)*)class\s+(\w+)'
     r'(?:<[^>{]*>)?(?:\s+extends\s+([\w.]+))?', re.M)
-_BLOCK_COMMENT = re.compile(r'/\*.*?\*/', re.S)
-_LINE_COMMENT = re.compile(r'//[^\n]*')
+# Comments and, ahead of them, the literals that may hold the same characters, as in "http://host".
+_COMMENT_OR_LITERAL = re.compile(
+    r'"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*.*?\*/|//[^\n]*', re.S)
+_WORD = re.compile(r'\w+')
 _PRUNED = {'.git', 'target', 'node_modules', 'build'}
 
 
@@ -79,7 +86,12 @@ class Report:
 
 
 def _strip_comments(text):
-    return _LINE_COMMENT.sub('', _BLOCK_COMMENT.sub('', text))
+    return _COMMENT_OR_LITERAL.sub(lambda match: '' if match[0].startswith('/') else match[0], text)
+
+
+def _mocks_search_client(code):
+    clients = _SEARCH_CLIENTS | set(_SEARCH_IMPORT.findall(code))
+    return any((match[1] or match[2]).split('.')[-1] in clients for match in _MOCKED_CLIENT.finditer(code))
 
 
 def parse(path, text):
@@ -89,7 +101,7 @@ def parse(path, text):
     if not match:
         return None
     starts = [name for name, pattern in _STARTS.items() if pattern.search(code)]
-    if 'OpenSearch' in starts and _MOCKED_SEARCH_CLIENT.search(code):
+    if 'OpenSearch' in starts and _mocks_search_client(code):
         starts.remove('OpenSearch')
     return TestClass(
         name=match.group(2),
@@ -140,6 +152,8 @@ def analyze(classes, root=Path('.')):
     # Why each class is an integration class: what it starts itself, then what it inherits or
     # uses, carried to a fixed point so a helper of a helper still counts.
     reasons = {c.name: f'starts {c.starts[0]}' for c in classes if c.starts}
+    # The repository's own classes each source names, found once rather than searched for by name.
+    named = {id(c): (by_name.keys() & set(_WORD.findall(c.code))) - {c.name} for c in classes}
     changed = True
     while changed:
         changed = False
@@ -151,11 +165,10 @@ def analyze(classes, root=Path('.')):
                 reasons[test_class.name] = f'extends {parent.name}, which {reasons[parent.name]}'
                 changed = True
                 continue
-            for name in reasons:
-                if name != test_class.name and re.search(rf'\b{name}\b', test_class.code):
-                    reasons[test_class.name] = f'uses {name}, which {reasons[name]}'
-                    changed = True
-                    break
+            used = next((name for name in reasons if name in named[id(test_class)]), None)
+            if used:
+                reasons[test_class.name] = f'uses {used}, which {reasons[used]}'
+                changed = True
 
     def covered(test_class):
         return _covered(test_class, by_name)
@@ -178,9 +191,10 @@ def analyze(classes, root=Path('.')):
         if covered(test_class):
             continue
         parent = parent_of(test_class)
-        if parent and parent.name in reasons and not covered(parent):
-            continue  # Tagging the uncovered ancestor covers this class too; report that one.
         descendants = _descendants(test_class.name, subclasses)
+        circular = parent and parent.name in {test_class.name, *(c.name for c in descendants)}
+        if parent and parent.name in reasons and not covered(parent) and not circular:
+            continue  # Tagging the uncovered ancestor covers this class too; report that one.
         report.findings.append(Finding(
             path=test_class.path, name=test_class.name, reason=reasons[test_class.name],
             subclasses=len(descendants)))
@@ -189,10 +203,17 @@ def analyze(classes, root=Path('.')):
 
 
 def _descendants(name, subclasses):
-    found = []
-    for child in subclasses.get(name, []):
-        found.append(child)
-        found.extend(_descendants(child.name, subclasses))
+    """Every class below `name`, each once.
+
+    Classes are matched by simple name, so two packages that reuse one can appear to form a cycle.
+    """
+    found, visited, pending = [], {name}, [name]
+    while pending:
+        for child in subclasses.get(pending.pop(), []):
+            if child.name not in visited:
+                visited.add(child.name)
+                found.append(child)
+                pending.append(child.name)
     return found
 
 

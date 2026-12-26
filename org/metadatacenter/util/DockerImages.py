@@ -180,7 +180,7 @@ class DockerImages:
         for infix in ('cedar-infra-', 'cedar-admin-'):
             if image.startswith(infix):
                 return image[len(infix):]
-        return image[len('cedar-'):]
+        return image.removeprefix('cedar-')
 
     @staticmethod
     def group_of(image):
@@ -213,11 +213,13 @@ class DockerImages:
         """Expand to include every CEDAR base needed, each once, bases before dependents."""
         ordered = []
 
-        def visit(image):
+        def visit(image, dependents=()):
             if image in ordered:
                 return
+            if image in dependents:
+                raise ValueError(f'image bases form a cycle: {" -> ".join((*dependents, image))}')
             for base in cls.base_images_of(image):
-                visit(base)
+                visit(base, (*dependents, image))
             ordered.append(image)
 
         for image in images:

@@ -103,9 +103,15 @@ def inspect_runtime(home, repos=None):
             # Discover current consumers too: a newly added host cannot disappear from the
             # report merely because the older build did not know about it.
             for manifest in [*home.glob('cedar-*/package.json'), *home.glob('cedar-*/*-src/package.json')]:
-                package = json.loads(manifest.read_text())
-                if any(TOKEN_PACKAGE in package.get(section, {}) for section in
-                       ('dependencies', 'devDependencies', 'optionalDependencies')):
+                try:
+                    package = json.loads(manifest.read_text())
+                    sections = [package.get(section) or {} for section in
+                                ('dependencies', 'devDependencies', 'optionalDependencies')]
+                except (OSError, ValueError, AttributeError) as error:
+                    # One unreadable manifest leaves that checkout unjudged, not every other one.
+                    result['errors'].append(f'{manifest.relative_to(home)}: cannot be read: {error}')
+                    continue
+                if any(TOKEN_PACKAGE in section for section in sections):
                     selected_repos.add(str(manifest.parent.relative_to(home)))
         seen = set()
         for name, entry in sorted(records.items()):

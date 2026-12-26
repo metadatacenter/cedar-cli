@@ -4,7 +4,6 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 
@@ -12,7 +11,8 @@ from rich.console import Console
 from rich.table import Column, Table
 from rich.text import Text
 
-from org.metadatacenter.release_train import ToolchainResolver
+from org.metadatacenter.release_support.toolchain import ToolchainResolver
+from org.metadatacenter.util import atomic_file
 from org.metadatacenter.util.Util import Util
 
 console = Console()
@@ -204,8 +204,7 @@ class LockBaselineWorker:
                     entry["sha256"] = baseline.actual_sha256
                     entry["vulnerabilities"] = counts
             refreshed.append((baseline, counts))
-        path.write_text(
-            json.dumps(config, indent=2) + ("\n" if raw.endswith("\n") else ""), encoding="utf-8")
+        atomic_file.write_text(path, json.dumps(config, indent=2) + ("\n" if raw.endswith("\n") else ""))
         for baseline, counts in refreshed:
             console.print(
                 f"{baseline.identity}: digest {baseline.recorded_sha256[:12]} -> "
@@ -214,4 +213,4 @@ class LockBaselineWorker:
         console.print(
             f"Rewrote {len(refreshed)} baseline(s) in {path}. Review the diff, then commit it in "
             "cedar-development; the dispatch preflight reads the committed file.", soft_wrap=True)
-        return 0
+        return 1 if missing else 0

@@ -48,6 +48,28 @@ class MavenTestSummaryTest(unittest.TestCase):
             summary.add('[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0')
         self.assertEqual(LIMIT, len(summary.lines))
 
+    def test_a_failure_after_hundreds_of_passing_totals_is_kept(self):
+        summary = MavenTestSummary()
+        for index in range(LIMIT + 10):
+            summary.add(f'[INFO] Tests run: {index + 1}, Failures: 0, Errors: 0, Skipped: 0')
+        failures = ['[ERROR] Tests run: 9, Failures: 1, Errors: 0, Skipped: 0',
+                    '[ERROR] Failed to execute goal surefire:test on project cedar-x: There are test failures.']
+        for line in failures:
+            summary.add(line)
+        self.assertEqual(LIMIT, len(summary.lines))
+        self.assertEqual(failures, summary.lines[-2:])
+        self.assertIn('Tests run: 3,', summary.lines[0], 'the oldest passing totals give way')
+
+    def test_what_stopped_the_build_is_kept_among_more_failures_than_fit(self):
+        summary = MavenTestSummary()
+        for index in range(LIMIT + 10):
+            summary.add(f'[ERROR] org.example.Test{index}.fails -- Time elapsed: 0.1 s <<< FAILURE!')
+        stopped = '[ERROR] Failed to execute goal surefire:test on project cedar-x: There are test failures.'
+        summary.add(stopped)
+        self.assertEqual(LIMIT, len(summary.lines))
+        self.assertEqual(stopped, summary.lines[-1])
+        self.assertIn('Test0.fails', summary.lines[0])
+
     def test_a_command_record_carries_its_summary_only_when_there_is_one(self):
         records = []
         token = build_scheduler._timings.set(records)

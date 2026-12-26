@@ -83,6 +83,21 @@ class OpenApiRuleTest(unittest.TestCase):
         self.assertEqual([RULE_RESPONSE_CONTENT], rules(dangling))
         self.assertIn('does not resolve', dangling.failures[0].detail)
 
+    def response_document(self, reference, responses):
+        contract = document({'/users': {'get': {'responses': {'200': {'$ref': reference}}}}})
+        contract['components']['responses'] = responses
+        return analyze_document('cedar-user-server', '/doc', contract)
+
+    def test_a_response_reference_is_followed_through_another_and_a_cycle_fails(self):
+        first, second = '#/components/responses/First', '#/components/responses/Second'
+        followed = self.response_document(first, {'First': {'$ref': second}, 'Second': USER_RESPONSE})
+        cyclic = self.response_document(first, {'First': {'$ref': second}, 'Second': {'$ref': first}})
+
+        self.assertEqual([], rules(followed))
+        self.assertEqual('1/1', followed.described)
+        self.assertEqual([RULE_RESPONSE_CONTENT], rules(cyclic))
+        self.assertIn('does not resolve', cyclic.failures[0].detail)
+
     def test_a_schema_reference_must_name_a_schema_the_document_defines(self):
         resolving = analyze_document('cedar-user-server', '/doc', document(
             {'/users': {'get': {'responses': {'200': USER_RESPONSE}}}}))
@@ -159,6 +174,21 @@ class OpenApiRuleTest(unittest.TestCase):
                         lambda x: {'allOf': [x]}, lambda x: {'type': 'array', 'items': x}]:
             report = self.request_report(wrapper({'$ref': '#/components/schemas/User'}))
             self.assertIn(RULE_REQUEST_CLASSIFICATION, rules(report))
+
+    def test_a_list_of_values_without_a_type_is_not_an_object(self):
+        for schema in ({'enum': ['a', 'b']}, {'const': 1}):
+            self.assertEqual([], rules(self.request_report(schema)))
+
+    def test_an_alternative_written_as_null_is_no_alternative(self):
+        for key in ('allOf', 'oneOf', 'anyOf'):
+            report = self.request_report({'type': 'object', 'additionalProperties': False, key: None})
+            self.assertEqual([], rules(report))
+
+    def test_a_schema_that_admits_any_member_is_a_definition(self):
+        for declared in ({}, True):
+            report = analyze_document('cedar-user-server', '/doc', document(
+                schemas={'Map': {'type': 'object', 'additionalProperties': declared}}))
+            self.assertEqual([], rules(report))
 
     def test_request_references_are_resolved_and_cycles_fail(self):
         for schema, definitions, valid in [
@@ -364,6 +394,13 @@ class BareStringPayloadTest(unittest.TestCase):
         report = analyze_document('cedar-artifact-server', 'swagger.json', document)
         self.assertEqual([RULE_BARE_STRING], rules(report))
         self.assertIn('application/json', report.failures[0].location)
+
+    def test_media_type_parameters_do_not_hide_a_string_payload(self):
+        for media_type in ('application/json; charset=utf-8', 'Application/JSON'):
+            report = analyze_document('cedar-user-server', '/doc', document(
+                {'/users': {'get': {'responses': {'200': {
+                    'description': 'ok', 'content': {media_type: {'schema': {'type': 'string'}}}}}}}}))
+            self.assertEqual([RULE_BARE_STRING], rules(report), media_type)
 
     def test_a_yaml_request_body_typed_as_a_string_fails(self):
         document = {

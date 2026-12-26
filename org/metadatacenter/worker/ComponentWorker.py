@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Column, Table
 
 from org.metadatacenter.component_pins import workspace_consumers
@@ -221,7 +222,7 @@ class ComponentWorker:
         """Every finding for one repository, across its pins, its staged bundles and its elements."""
         package = ComponentWorker._read_json(directory / "package.json")
         pins = dependency_pins(package) if isinstance(package, dict) else {}
-        locked = {name: directory / "node_modules" / unscoped(name) for name in pins}
+        locked = {name: ComponentWorker._installed(directory, name) for name in pins}
 
         findings = [ComponentWorker._evaluate_pin(host, name, version, components)
                     for name, version in sorted(pins.items())
@@ -270,7 +271,7 @@ class ComponentWorker:
         for name, entry in sorted(manifest.items()):
             if not isinstance(entry, dict):
                 continue
-            package_dir = directory / "node_modules" / unscoped(name)
+            package_dir = ComponentWorker._installed(directory, name)
             locked = ComponentWorker._read_json(package_dir / "package.json")
             locked_version = locked.get("version") if isinstance(locked, dict) else None
             bundle = ComponentWorker._staged_bundle(unscoped(name), entry)
@@ -288,6 +289,13 @@ class ComponentWorker:
                 # A file no package ships cannot be the locked bundle, so it is reported as a mismatch.
                 locked_version, ComponentWorker._sha256(package_dir / bundle) if bundle else ""))
         return findings
+
+    @staticmethod
+    def _installed(directory, name):
+        """Where npm put a package: under its own name, or under the unscoped label of an alias."""
+        modules = directory / "node_modules"
+        scoped = modules / name
+        return scoped if (scoped / "package.json").is_file() else modules / unscoped(name)
 
     @staticmethod
     def _delivery_assets_match(directory, delivery):
@@ -327,7 +335,7 @@ class ComponentWorker:
         referenced = set()
         for pattern in SOURCE_GLOBS:
             for source in directory.glob(pattern):
-                if any(part in EXCLUDED_PARTS for part in source.parts):
+                if any(part in EXCLUDED_PARTS for part in source.relative_to(directory).parts):
                     continue
                 referenced |= referenced_elements(ComponentWorker._read_text(source))
         if not referenced:
@@ -408,9 +416,9 @@ class ComponentWorker:
         shown = findings if show_all else [f for f in findings if f.state != ComponentState.CURRENT]
         for finding in shown:
             table.add_row(finding.host, finding.component, finding.surface.value,
-                          STATE_ICON[finding.state], finding.detail)
+                          STATE_ICON[finding.state], escape(finding.detail))
             for subject in finding.unseen:
-                table.add_row("", "", "", "", f"  [dim]unseen:[/dim] {subject}")
+                table.add_row("", "", "", "", f"  [dim]unseen:[/dim] {escape(subject)}")
 
         current = len([f for f in findings if f.state == ComponentState.CURRENT])
         caption = f"{current}/{len(findings)} comparisons current"

@@ -160,14 +160,7 @@ def _check_path_parameters(document, report, method, path, path_item, operation)
     # Operation-level declarations override inherited parameters by name and location.
     for scope in (path_item, operation):
         for parameter in scope.get('parameters') or []:
-            seen = set()
-            while isinstance(parameter, Mapping) and '$ref' in parameter:
-                ref = parameter['$ref']
-                if ref in seen:
-                    parameter = None
-                    break
-                seen.add(ref)
-                parameter = _resolve(document, ref)
+            parameter = _follow(document, parameter)
             if not isinstance(parameter, Mapping):
                 report.findings.append(Finding(RULE_PATH_PARAMETERS, where,
                                               'parameter reference does not resolve'))
@@ -255,7 +248,7 @@ def _check_responses(document: Mapping[str, Any], report: DocumentReport,
                     is_failure=False))
             continue
         if isinstance(response, Mapping) and '$ref' in response:
-            resolved = _resolve(document, response['$ref'])
+            resolved = _follow(document, response)
             if resolved is None:
                 report.findings.append(Finding(
                     rule=RULE_RESPONSE_CONTENT, location=where,
@@ -291,15 +284,7 @@ def _check_request_body(document: Mapping[str, Any], report: DocumentReport, met
             detail='declares no requestBody, so a client cannot send the payload the handler reads'))
         return
     if declares_body:
-        body = operation['requestBody']
-        seen = set()
-        while isinstance(body, Mapping) and '$ref' in body:
-            ref = body['$ref']
-            if ref in seen:
-                body = None
-                break
-            seen.add(ref)
-            body = _resolve(document, ref)
+        body = _follow(document, operation['requestBody'])
         if not isinstance(body, Mapping) or not body.get('content'):
             report.findings.append(Finding(RULE_REQUEST_CLASSIFICATION, where,
                                           'request body must resolve to declared content'))
@@ -336,10 +321,12 @@ def _check_request_schema(document, report, where, schema, seen=frozenset()) -> 
         _check_request_schema(document, report, where, schema, seen | aliases)
         return
     branches = [(key, branch) for key in ('allOf', 'oneOf', 'anyOf')
-                for branch in schema.get(key, [])]
+                for branch in schema.get(key) or []]
     declaration = schema.get('additionalProperties')
+    # A schema that lists its values without a type describes those values, not an object.
+    lists_values = 'enum' in schema or 'const' in schema
     if schema.get('type') == 'object' or 'properties' in schema or (
-            schema.get('type') is None and not branches):
+            schema.get('type') is None and not branches and not lists_values):
         if not isinstance(declaration, (bool, Mapping)):
             report.findings.append(Finding(RULE_REQUEST_CLASSIFICATION, where,
                 'object request schema must explicitly declare additionalProperties '
@@ -356,7 +343,9 @@ def _check_bare_strings(report: DocumentReport, where: str, payload: Mapping[str
     if not isinstance(content, Mapping):
         return
     for media_type, media in sorted(content.items()):
-        if not isinstance(media_type, str) or not media_type.endswith(STRUCTURED_MEDIA_SUFFIXES):
+        # A media type may carry parameters, as in `application/json; charset=utf-8`.
+        if not isinstance(media_type, str) or not media_type.split(';')[0].strip().lower().endswith(
+                STRUCTURED_MEDIA_SUFFIXES):
             continue
         schema = media.get('schema') if isinstance(media, Mapping) else None
         if isinstance(schema, Mapping) and schema == {'type': 'string'}:
@@ -392,6 +381,9 @@ def _check_stub_schemas(report: DocumentReport, schemas: Mapping[str, Any]) -> N
         if any(schema.get(key) for key in
                ('properties', 'additionalProperties', 'allOf', 'oneOf', 'anyOf', 'enum')):
             continue
+        # `additionalProperties: {}` admits any member, which describes an open map.
+        if schema.get('additionalProperties') == {}:
+            continue
         report.findings.append(Finding(
             rule=RULE_STUB_SCHEMA, location=name,
             detail='declares no members, so it generates as a type with no fields'))
@@ -420,6 +412,18 @@ def _resolve(document: Mapping[str, Any], ref: str) -> Any:
         if not isinstance(node, Mapping) or step not in node:
             return None
         node = node[step]
+    return node
+
+
+def _follow(document: Mapping[str, Any], node: Any) -> Any:
+    """What a node says once its references are followed, or None for a reference that ends nowhere."""
+    seen = set()
+    while isinstance(node, Mapping) and '$ref' in node:
+        ref = node['$ref']
+        if not isinstance(ref, str) or ref in seen:
+            return None
+        seen.add(ref)
+        node = _resolve(document, ref)
     return node
 
 

@@ -53,6 +53,12 @@ class McpPinTest(unittest.TestCase):
         self.assertEqual(["mcp/cedar-artifact-mcp pins cedar-artifact-library 2.9.31, older than the "
                           "platform's release 2.9.36"], McpPins.stale_pins(self.home))
 
+    def test_a_version_that_precedes_its_own_release_is_older_than_it(self):
+        release = (2, 9, 36)
+        for version, older in (('2.9.36', False), ('2.9.36-SNAPSHOT', True), ('2.9.36-rc.1', True),
+                               ('2.9.35', True), ('2.9.37-SNAPSHOT', False), ('2.10.0', False), ('latest', True)):
+            self.assertIs(older, McpPins.older_than(version, release), version)
+
     def test_pins_at_or_after_the_release_pass(self):
         self.server('cedar-artifact-mcp', '2.9.36')
         self.server('cedar-cee-mcp', '2.10.0')

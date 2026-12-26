@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from rich.progress import Progress
+
 from org.metadatacenter import build_scheduler, npm_install
 from org.metadatacenter.taskexecutor.ShellTaskExecutor import ShellTaskExecutor
 from org.metadatacenter.util.GlobalContext import GlobalContext
@@ -112,6 +114,26 @@ class ExecutorReinstallTest(unittest.TestCase):
 
     def dropped_per_attempt(self):
         return [record.get("droppedOptionalDependencies") for record in self.records]
+
+    def test_an_install_reports_the_output_of_every_attempt(self):
+        """The stage cache keeps a command's output, and an install used to leave it empty."""
+        self.cache.mkdir()
+        for name in ("first", "second"):
+            write_log(self.cache / "_logs", f"before_{name}", CLEAN)
+        answers = iter([(["dropped"], 0), (["complete"], 0)])
+        with patch.object(self.executor, "execute_shell_command", side_effect=lambda *_a, **_k: next(answers)), \
+                patch.object(npm_install, "dropped_optional_dependencies", side_effect=[["@esbuild/x"], []]):
+            result = self.executor._execute_npm_install(
+                self.task, self.task.repo, "npm ci", "/build", Mock(), self.environment, self.cache / "_logs")
+        self.assertEqual((["dropped", "complete"], 0), result)
+
+    def test_a_plan_of_one_level_has_no_second_bar_to_move(self):
+        with Progress(disable=True) as progress:
+            progress.add_task("only level")
+            self.executor._advance(progress)
+            progress.add_task("second level")
+            self.executor._advance(progress)
+        self.assertEqual([0, 1], [task.completed for task in progress.tasks])
 
     def test_a_failed_postinstall_after_a_drop_is_installed_again(self):
         self.assertEqual((0, 2), self.run_commands(["npm install"], [(1, True), (0, False)]))

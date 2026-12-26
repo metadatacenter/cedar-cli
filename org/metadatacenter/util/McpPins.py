@@ -13,10 +13,12 @@ import subprocess
 
 from lxml import etree
 
+from org.metadatacenter.util.InvocationContext import invocation_environment
+
 LIBRARY = ('org.metadatacenter', 'cedar-artifact-library')
 POM = '{http://maven.apache.org/POM/4.0.0}'
 RELEASE_TAG = re.compile(r'release-(\d+)\.(\d+)\.(\d+)')
-VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)')
+VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)(-)?')
 
 
 @dataclass(frozen=True)
@@ -28,7 +30,7 @@ class McpPin:
 def last_release(home: Path) -> tuple[int, int, int] | None:
     """The newest platform release, read from cedar-parent's release tags."""
     result = subprocess.run(['git', '-C', str(home / 'cedar-parent'), 'tag', '--list', 'release-*'],
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, check=False, env=invocation_environment())
     releases = [tuple(int(part) for part in match.groups())
                 for match in map(RELEASE_TAG.fullmatch, result.stdout.split()) if match]
     return max(releases) if releases else None
@@ -58,6 +60,15 @@ def mcp_pins(home: Path) -> list[McpPin]:
     return pins
 
 
+def older_than(version: str, release: tuple[int, int, int]) -> bool:
+    """Whether a pinned version precedes `release`, as its own snapshot and any candidate for it do."""
+    match = VERSION.match(version)
+    if match is None:
+        return True
+    pinned = tuple(int(part) for part in match.groups()[:3])
+    return pinned < release or (pinned == release and match.group(4) is not None)
+
+
 def stale_pins(home: Path) -> list[str]:
     """One sentence per MCP server that pins an artifact library older than the platform's release."""
     release = last_release(home)
@@ -67,8 +78,7 @@ def stale_pins(home: Path) -> list[str]:
                 'could not be compared with the platform'] if pins else []
     found = []
     for pin in pins:
-        match = VERSION.match(pin.version)
-        if match is None or tuple(int(part) for part in match.groups()) < release:
+        if older_than(pin.version, release):
             found.append(f"mcp/{pin.server} pins cedar-artifact-library {pin.version}, older than the "
                          f"platform's release {'.'.join(map(str, release))}")
     return found

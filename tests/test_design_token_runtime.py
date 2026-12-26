@@ -95,6 +95,16 @@ class TokenRuntimeTest(unittest.TestCase):
         self.assertEqual('invalid', report['state'])
         self.assertIn('cedar-workspace', report['errors'][0])
 
+    def test_a_manifest_nobody_can_read_is_named_and_hides_no_other_finding(self):
+        for name, content in (('cedar-broken', '{'), ('cedar-list', '[]'), ('cedar-null', '{"dependencies": null}'),
+                              ('cedar-workspace', json.dumps({'dependencies': {TOKEN_PACKAGE: '1.0.0'}}))):
+            (self.home / name).mkdir()
+            (self.home / name / 'package.json').write_text(content)
+        errors = '\n'.join(inspect_runtime(self.home)['errors'])
+        for name in ('cedar-broken', 'cedar-list', 'cedar-workspace'):
+            self.assertIn(name, errors)
+        self.assertNotIn('cedar-null', errors)
+
     def _offline_viewer(self):
         root = self.home / 'cedar-viewer'
         (root / '.git').mkdir(parents=True)

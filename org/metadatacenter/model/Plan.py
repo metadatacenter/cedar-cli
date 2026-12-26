@@ -14,21 +14,11 @@ class Plan:
         self.node_id = None
 
     def add_task(self, name: str, task_type: TaskType, repo_list: list[Repo], parameters: dict = None):
-        if parameters is None:
-            parameters = dict()
         from org.metadatacenter.model.PlanTask import PlanTask
-        proper_list = list(filter(None, repo_list))
-        to_expand = []
-        if len(proper_list) == 1:
-            task = PlanTask(name, task_type, proper_list[0], parameters)
-            self.tasks.append(task)
-            to_expand.append(task)
-        else:
-            for repo in proper_list:
-                task = PlanTask(name, task_type, repo, parameters)
-                self.tasks.append(task)
-                to_expand.append(task)
-        Plan.expand_tasks(to_expand)
+        # Expansion records decisions about one repository in its task, so no two tasks share them.
+        added = [PlanTask(name, task_type, repo, dict(parameters or {})) for repo in repo_list if repo]
+        self.tasks.extend(added)
+        Plan.expand_tasks(added)
 
     def add_task_as_task(self, task):
         if task is not None:

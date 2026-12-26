@@ -190,6 +190,9 @@ def evaluate_pin(host: str,
     ``unfetched`` when the commit is absent from a clone that has not heard from its remote
     recently. Either way the pin may be sound, and only pulling or fetching can say.
     """
+    if pinned is None:
+        return ComponentFinding(host, component, Surface.PIN, ComponentState.UNRESOLVED,
+                                f"{version} names no source commit and no release tag")
     if not reachable and clone == "behind":
         return ComponentFinding(host, component, Surface.PIN, ComponentState.UNRESOLVED,
                                 f"{version} was built from {pinned[:8]}, which the local {component} "
@@ -198,9 +201,6 @@ def evaluate_pin(host: str,
         return ComponentFinding(host, component, Surface.PIN, ComponentState.UNRESOLVED,
                                 f"{version} was built from {pinned[:8]}, which the local {component} "
                                 f"clone does not hold; fetch {component} and check again")
-    if pinned is None:
-        return ComponentFinding(host, component, Surface.PIN, ComponentState.UNRESOLVED,
-                                f"{version} names no source commit and no release tag")
     if head is None:
         return ComponentFinding(host, component, Surface.PIN, ComponentState.UNRESOLVED,
                                 "the component's develop head could not be read")
