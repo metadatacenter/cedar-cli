@@ -33,8 +33,10 @@ recorded.
 """
 
 from __future__ import annotations
+from org.metadatacenter.util import atomic_file
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.local_stack_lock import local_stack
+from org.metadatacenter.util.process_group import signal_group
 
 import datetime as dt
 import hashlib
@@ -42,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -75,6 +78,14 @@ SPLIT_TIMEOUT_CAP_RANGE = (60, 7200)
 # The REST tier's wall-clock budget. Its runner stops itself after 1,200 seconds and tears down, and
 # each request it makes times out; this is the backstop for a runner that does neither.
 REST_BUDGET_SECONDS = 1800
+# How often the run looks for the REST tier's preflight signal, which takes it seconds to write.
+PREFLIGHT_POLL_SECONDS = 0.25
+# The wall-clock budgets of the browser and search tiers, which take a minute and four. The split
+# tier has none, since split-tier.mjs ends each of its units at a deadline of the unit's own.
+BUDGET_SECONDS = {"rest": REST_BUDGET_SECONDS, "browser": 1800, "search": 1800}
+# How long a tier has to finish the suites in flight and remove its fixtures once it is told to stop.
+# A whole REST run takes about two minutes.
+STOP_GRACE_SECONDS = 120
 
 
 # OpenSearch's node query cache keeps each query it has cached as a key until it evicts the query by
@@ -105,7 +116,7 @@ def _wait_for_rest_preflight(rest, path):
                 return
         except (OSError, ValueError, AttributeError):
             pass
-        time.sleep(0.02)
+        time.sleep(PREFLIGHT_POLL_SECONDS)
 
 
 def _home(cedar_home) -> Path:
@@ -215,15 +226,9 @@ def running_cli_findings(cedar_home, heads: Mapping[str, str], module: Path | No
             "the record would name; run cedarcli from that checkout"]
 
 
-def native_processes(cedar_home, runner=subprocess.run) -> dict[str, str] | None:
-    """The process serving each managed service, from the controller, or None when it cannot say."""
-    code, output, _detail = _capture(runner, [str(_home(cedar_home) / CONTROLLER), "status-tsv"])
-    if code != 0:
-        return None
-    try:
-        return {row["service"]: row["pid"] for row in ServerWorker.parse_native_status(output.splitlines())}
-    except ValueError:
-        return None
+def native_processes(rows: Iterable[Mapping[str, str]]) -> dict[str, str]:
+    """The process serving each managed service, from the controller's status rows."""
+    return {row["service"]: row["pid"] for row in rows}
 
 
 def changes_during_run(cedar_home, repositories, runner, *, heads, dirty, processes, frontend_build) -> list[str]:
@@ -245,16 +250,16 @@ def changes_during_run(cedar_home, repositories, runner, *, heads, dirty, proces
                            "while the tiers ran")
     changes.extend(f"{name} gained uncommitted changes while the tiers ran"
                    for name in sorted(set(after_dirty) - set(dirty)))
-    now = native_processes(cedar_home, runner)
-    if now is None:
-        changes.append("the native stack's status cannot be read after the run")
-    else:
+    status = native_rows(cedar_home, runner)
+    rows, error = status
+    if error is None:
+        now = native_processes(rows)
         for service in sorted(set(processes) | set(now)):
             if processes.get(service) != now.get(service):
                 changes.append(f"{service} was served by another process after the run "
                                f"(pid {processes.get(service) or 'none'}, then {now.get(service) or 'none'})")
     warming = tuple(f" is {state}" for state in WARMING_HEALTH)
-    changes.extend(f"after the run: {finding}" for finding in stack_findings(cedar_home, runner)
+    changes.extend(f"after the run: {finding}" for finding in stack_findings(cedar_home, runner, status=status)
                    if not finding.endswith(warming))
     _problems, _built_dirty, build = frontend_sources(cedar_home, heads)
     if build != frontend_build:
@@ -275,20 +280,34 @@ def native_rows(cedar_home, runner=subprocess.run) -> tuple[list[dict], str | No
         return [], str(error)
 
 
-def stack_findings(cedar_home, runner=subprocess.run, *, exclude: Iterable[str] = ()) -> list[str]:
+def stack_findings(cedar_home, runner=subprocess.run, *, exclude: Iterable[str] = (),
+                   status: tuple[list[dict], str | None] | None = None) -> list[str]:
     """Why the running stack cannot stand for its source, or nothing when it can.
 
     The controller's status is the only view that knows both whether a service answers and whether
     the process serving it predates its jar. A stale service passes every request and still makes a
     green run meaningless, and a frontend serving an Embeddable Editor other than the one its lock
     names is stale in exactly the same sense. ``exclude`` leaves out the rows of services the
-    caller is about to restart itself, as the frontend reactor does with the frontends.
+    caller is about to restart itself, as the frontend reactor does with the frontends. ``status``
+    is what ``native_rows`` answered, for a caller that also reads the rows itself.
     """
-    rows, error = native_rows(cedar_home, runner)
+    rows, error = status or native_rows(cedar_home, runner)
     if error is not None:
         return [error]
     excluded = set(exclude)
     rows = [row for row in rows if row["service"] not in excluded]
+    findings = health_findings(rows)
+    findings.extend(source_currency_findings(
+        cedar_home,
+        [row["service"] for row in rows if row["binary"] in {"current", "STALE"}],
+        runner=runner,
+    ))
+    findings.extend(keycloak_listener_findings(cedar_home, runner))
+    return findings
+
+
+def health_findings(rows: Iterable[Mapping[str, str]]) -> list[str]:
+    """Which services the controller's rows show unhealthy, unmanaged or behind their own jars."""
     findings = []
     for row in rows:
         service = row["service"]
@@ -305,12 +324,6 @@ def stack_findings(cedar_home, runner=subprocess.run, *, exclude: Iterable[str] 
         elif row["binary"] == "MISSING":
             findings.append(f"{service} runs with no jar built for its version, so its process "
                             "predates a version change")
-    findings.extend(source_currency_findings(
-        cedar_home,
-        [row["service"] for row in rows if row["binary"] in {"current", "STALE"}],
-        runner=runner,
-    ))
-    findings.extend(keycloak_listener_findings(cedar_home, runner))
     return findings
 
 
@@ -526,7 +539,10 @@ def keycloak_listener_findings(cedar_home, runner=subprocess.run) -> list[str]:
         "keycloak's event listener", jar, KEYCLOAK_LISTENER,
         lambda repository: (head, "develop") if repository == KEYCLOAK_LISTENER else None)]
     started = keycloak_started(runner)
-    if started is not None and started < jar.stat().st_mtime:
+    if started is None:
+        findings.append(f"nothing shows when the process on Keycloak's port {KEYCLOAK_PORT} started, so it may "
+                        "run an earlier listener; start Keycloak, or restart it")
+    elif started < jar.stat().st_mtime:
         findings.append(f"keycloak started before its {jar.name} was installed, so it runs an earlier listener; "
                         "restart Keycloak")
     return findings
@@ -590,18 +606,24 @@ def head_arrival(cedar_home, repository: str, runner=subprocess.run,
 
 
 def _library_jars(root: Path, version: str | None) -> list[Path]:
-    """The jars a library's local build wrote, without sources, javadoc, tests or shading inputs."""
+    """The jars a library's local build wrote, without sources, javadoc, tests or shading inputs.
+
+    Without a version, only the newest jar of each module is taken. An install that does not clean
+    leaves the jars of earlier versions beside it, and they say nothing about the latest build.
+    """
     jars = []
     for directory, subdirectories, files in os.walk(root):
         subdirectories[:] = [name for name in subdirectories if name not in {".git", "node_modules", "src"}]
         if os.path.basename(directory) != "target":
             continue
         subdirectories[:] = []
-        for name in files:
-            if (name.endswith(".jar") and not name.startswith("original-")
-                    and not name.endswith(("-sources.jar", "-javadoc.jar", "-tests.jar"))
-                    and (not version or name.endswith(f"-{version}.jar"))):
-                jars.append(Path(directory) / name)
+        built = [Path(directory) / name for name in files
+                 if name.endswith(".jar") and not name.startswith("original-")
+                 and not name.endswith(("-sources.jar", "-javadoc.jar", "-tests.jar"))
+                 and (not version or name.endswith(f"-{version}.jar"))]
+        if built and not version:
+            built = [max(built, key=lambda jar: jar.stat().st_mtime)]
+        jars.extend(built)
     return sorted(jars)
 
 
@@ -1109,12 +1131,15 @@ def wait_out_warmup(home, problems, runner=subprocess.run, sleeper=time.sleep):
         + ", ".join(problems))
     for _attempt in range(max(1, WARMUP_WAIT_SECONDS // WARMUP_POLL_SECONDS)):
         sleeper(WARMUP_POLL_SECONDS)
-        problems = stack_findings(home, runner)
+        # Only the rows change while a service warms up. The jars, which take seconds to read, are
+        # judged again once it has.
+        status = native_rows(home, runner)
+        if status[1] is None and only_warming(health_findings(status[0])):
+            continue
+        problems = stack_findings(home, runner, status=status)
         if not problems:
             console.print("The stack is healthy; running the smoke tiers.")
-            return problems
-        if not only_warming(problems):
-            return problems
+        return problems
     return problems
 
 
@@ -1161,7 +1186,7 @@ def run_smoke(
         try:
             subject = train_subject(home, Path(train_state), train)
         except SmokeGateError as error:
-            console.print(f"[red]{error}[/red]", markup=False)
+            console.print(str(error), style="red", markup=False)
             return 1
     with local_stack(home, console.print):
         return _run_tiers(home, rest_workers=rest_workers, split_lanes=split_lanes,
@@ -1210,11 +1235,11 @@ def ensure_e2e_dependencies(e2e: Path, environment, runner=subprocess.run) -> in
         result = runner(["npm", "ci", "--no-audit", "--no-fund"], cwd=str(e2e), text=True,
                         capture_output=True, check=False, env=environment)
     except OSError as error:
-        console.print(f"[red]npm ci could not run in {e2e}: {error}[/red]", markup=False)
+        console.print(f"npm ci could not run in {e2e}: {error}", style="red", markup=False)
         return 1
     if result.returncode:
         detail = ((result.stderr or result.stdout or "").strip().splitlines() or [""])[-1]
-        console.print(f"[red]npm ci failed in {e2e}: {detail}[/red]", markup=False)
+        console.print(f"npm ci failed in {e2e}: {detail}", style="red", markup=False)
         return 1
     return 0
 
@@ -1236,7 +1261,7 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
     if subject is not None:
         problems = container_findings(subject, runner)
         if problems:
-            console.print(f"[red]The Docker stack is not train {subject.version}:[/red]", markup=False)
+            console.print(f"The Docker stack is not train {subject.version}:", style="red", markup=False)
             for problem in problems:
                 console.print(f"  - {problem}", markup=False)
             console.print("Start the train with cedarcli docker start all --train, then rerun.")
@@ -1244,12 +1269,12 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
         repositories = list(subject.heads)
         heads, dirty, tree_dirty, frontend_build, processes = subject.heads, [], [], None, None
         cee_version = subject.cee_version
-        if cee_version:
-            environment["CEDAR_EXPECT_CEE_VERSION"] = cee_version
     else:
-        problems = stack_findings(home, runner)
+        status = native_rows(home, runner)
+        problems = stack_findings(home, runner, status=status)
         if only_warming(problems):
             problems = wait_out_warmup(home, problems, runner=runner, sleeper=sleeper)
+            status = native_rows(home, runner)
         if problems:
             console.print("[red]The native stack cannot stand for its source:[/red]")
             for problem in problems:
@@ -1273,15 +1298,13 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
             return 1
         cee_version, cee_problem = expected_cee_version(home, heads, runner)
         if cee_problem:
-            console.print(f"[red]{cee_problem}[/red]", markup=False)
+            console.print(cee_problem, style="red", markup=False)
             return 1
-        if cee_version:
-            # login-smoke-test.mjs compares every editor it renders with this version.
-            environment["CEDAR_EXPECT_CEE_VERSION"] = cee_version
-        processes = native_processes(home, runner)
-        if processes is None:
-            console.print("[red]cannot read native stack status[/red]")
+        rows, error = status
+        if error is not None:
+            console.print(error, style="red", markup=False)
             return 1
+        processes = native_processes(rows)
         tree_dirty = list(dirty)
         # A jar whose stamps say its build saw uncommitted changes holds code no commit does.
         dirty = sorted(set(dirty) | set(built_dirty) | (set(stamped_dirty(home, processes)) & set(heads)))
@@ -1295,6 +1318,12 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
                 "[yellow]Not checked out here: " + ", ".join(absent)
                 + ". The run cannot have tested them, and the gate will refuse a train or release that "
                   "captures them.[/yellow]")
+
+    # login-smoke-test.mjs compares every editor it renders with this version. A value the shell
+    # exported for another run must not answer for a source that names none.
+    environment.pop("CEDAR_EXPECT_CEE_VERSION", None)
+    if cee_version:
+        environment["CEDAR_EXPECT_CEE_VERSION"] = cee_version
 
     digest = sources_digest(heads)
     reports = reports_dir(home)
@@ -1328,17 +1357,19 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
 
     # The REST tier's output goes to a file beside its report, since it runs beside the others.
     rest_log = rest_report.with_suffix(".log")
+    groups = {tier: ProcessGroupRunner() for tier in BUDGET_SECONDS} if runner is subprocess.run else {}
 
     def run(tier, **streams) -> dict:
         tier_started = clock()
-        budget = {"timeout": REST_BUDGET_SECONDS} if tier == "rest" else {}
+        budget = {"timeout": BUDGET_SECONDS[tier]} if tier in BUDGET_SECONDS else {}
         timed_out = False
         try:
-            result = runner(commands[tier], cwd=str(e2e), env={**environment, **tier_environment.get(tier, {})},
-                            check=False, **streams, **budget)
+            result = groups.get(tier, runner)(
+                commands[tier], cwd=str(e2e), env={**environment, **tier_environment.get(tier, {})},
+                check=False, **streams, **budget)
             code = result.returncode
         except subprocess.TimeoutExpired:
-            console.print(f"[red]the {tier} smoke did not finish within {REST_BUDGET_SECONDS} s[/red]")
+            console.print(f"[red]the {tier} smoke did not finish within {BUDGET_SECONDS[tier]} s[/red]")
             code = 124
             timed_out = True
         except OSError as error:
@@ -1351,10 +1382,11 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
             "startedAt": _stamp(tier_started),
             "finishedAt": _stamp(clock()),
         }
+        if tier in BUDGET_SECONDS:
+            record["budgetSeconds"] = BUDGET_SECONDS[tier]
+            record["timedOut"] = timed_out
         if tier == "rest":
             record["log"] = str(rest_log)
-            record["budgetSeconds"] = REST_BUDGET_SECONDS
-            record["timedOut"] = timed_out
             inventory = e2e / "rest" / "expected-checks.json"
             record.update(_rest_details(rest_report, inventory, allow_dirty_mcp=subject is None))
             dropped, unanswered = dropped_rest_checks(home, inventory, runner)
@@ -1400,12 +1432,20 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
         console.print(f"[bold]rest smoke[/bold], beside the other tiers: {' '.join(commands['rest'])}")
         console.print(f"  output in {rest_log}")
         rest = background.submit(run, "rest", stdout=log, stderr=subprocess.STDOUT)
-        _wait_for_rest_preflight(rest, rest_preflight)
-        for tier in TIERS:
-            if tier != "rest":
-                console.print(f"[bold]{tier} smoke[/bold]: {' '.join(commands[tier])}")
-                results[tier] = run(tier)
-        results["rest"] = rest.result()
+        try:
+            _wait_for_rest_preflight(rest, rest_preflight)
+            for tier in TIERS:
+                if tier != "rest":
+                    console.print(f"[bold]{tier} smoke[/bold]: {' '.join(commands[tier])}")
+                    results[tier] = run(tier)
+            results["rest"] = rest.result()
+        except BaseException:
+            # The REST tier runs in a session of its own, which a Ctrl-C in the terminal does not
+            # reach, and leaving this block waits for it.
+            if "rest" in groups:
+                console.print("Stopping the REST tier, which removes its fixtures first")
+                groups["rest"].stop()
+            raise
     tiers = {tier: results[tier] for tier in TIERS}
 
     # Judged again now that every tier has finished, since nothing stopped the stack moving meanwhile.
@@ -1435,13 +1475,77 @@ def _run_tiers(home, *, rest_workers, split_lanes, split_timeout_cap, runner, cl
     }
     if subject is not None:
         report["subject"] = subject.record()
-    payload = json.dumps(report, indent=2) + "\n"
-    (reports / f"{digest}.json").write_text(payload, encoding="utf-8")
-    (reports / "latest.json").write_text(payload, encoding="utf-8")
+    recorded = record_run(reports, report, heads)
     colour = "green" if verdict == "PASS" else "red"
     console.print(f"[{colour}]Whole-stack smoke: {verdict}[/{colour}]  ({len(heads)} sources, digest {digest})")
-    console.print(f"Recorded: {reports / f'{digest}.json'}")
+    console.print(f"Recorded: {recorded}")
+    if recorded.name != f"{digest}.json":
+        console.print("An earlier run passed against these same heads, and its record stays as their evidence.")
     return 0 if verdict == "PASS" else 1
+
+
+def record_run(reports: Path, report: Mapping, heads: Mapping[str, str]) -> Path:
+    """Write a run as the latest and, unless better evidence stands there, as the one for its heads.
+
+    A run of uncommitted changes, or one that failed for a passing reason, says nothing against an
+    earlier clean pass over the same commits, and a train or a release may still depend on that
+    pass. The record for the heads is therefore replaced only by a run the gate would accept, or
+    when the one it replaces is no better. Returns the file that holds this run.
+    """
+    latest, exact = reports / "latest.json", reports / f"{report['sourcesDigest']}.json"
+    atomic_file.write_json(latest, report)
+    if evaluate(report, heads):
+        try:
+            standing = json.loads(exact.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            standing = None
+        if isinstance(standing, dict) and standing.get("verdict") == "PASS" and not evaluate(standing, heads):
+            return latest
+    atomic_file.write_json(exact, report)
+    return exact
+
+
+class ProcessGroupRunner:
+    """Runs one command as ``subprocess.run`` does, and ends everything it started when it must stop.
+
+    npm starts node, and node starts browsers and workers. Killing npm alone, as a timeout of
+    ``subprocess.run`` does, leaves them writing to the stack while the run is reported as over.
+    """
+
+    def __init__(self):
+        self.process = None
+        self.stopped = False
+
+    def __call__(self, command, *, timeout=None, check=False, **options):
+        with subprocess.Popen(command, start_new_session=True, **options) as process:
+            self.process = process
+            try:
+                if self.stopped:
+                    self.stop()
+                return subprocess.CompletedProcess(command, process.wait(timeout))
+            except BaseException:
+                self.stop()
+                raise
+
+    def stop(self) -> None:
+        """Let the runner remove its fixtures, then kill whatever is left of the group.
+
+        Only npm is signalled first. It passes the signal on, and the REST runner takes a second one
+        as an order to exit without cleaning up.
+        """
+        self.stopped = True
+        process = self.process
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            signal_group(process, signal.SIGKILL)
+            process.wait()
 
 
 def allowed_skips(path: Path) -> set[tuple[str, str, str, str]]:
@@ -1788,8 +1892,14 @@ def _split_details(split_report: Path, exit_code: int | None = None) -> dict:
                 "reportError": "another split tier run held the lock, so this one ran nothing and wrote no report"}
     try:
         payload = json.loads(split_report.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        if not isinstance(payload, dict):
+            raise ValueError("the split report is not an object")
+        return _split_summary(split_report, payload)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         return {"report": str(split_report), "reportError": str(error)}
+
+
+def _split_summary(split_report: Path, payload: dict) -> dict:
     steps = [step for step in payload.get("steps") or [] if isinstance(step.get("seconds"), (int, float))]
     details = {
         "report": str(split_report),
