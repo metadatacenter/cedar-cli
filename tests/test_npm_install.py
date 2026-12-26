@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import tempfile
 import time
@@ -25,13 +26,15 @@ def write_log(logs, name, text):
 class InstallCommandTest(unittest.TestCase):
     def test_every_install_shape_the_frontends_use(self):
         for command in ("npm ci", "npm install", "npm --prefix visual ci",
-                        "npm --prefix browser install", "npm install --legacy-peer-deps"):
+                        "npm --prefix browser install", "npm install --legacy-peer-deps",
+                        "npm i", "npm clean-install", "npm --no-audit --prefix visual ci"):
             self.assertTrue(npm_install.is_install(command), command)
 
     def test_scripts_and_other_installers_are_not_npm_installs(self):
         for command in ("npm run ci", "npm --prefix visual run install", "npm run test:ci",
                         "./browser/node_modules/.bin/playwright install --with-deps chromium",
-                        "npx playwright install"):
+                        "npx playwright install", "npm view install", "npm --prefix ci test",
+                        "npm exec ci", "npm", "npm --prefix ci"):
             self.assertFalse(npm_install.is_install(command), command)
 
 
@@ -217,6 +220,29 @@ class InstallTest(unittest.TestCase):
             self.attempts([(False, True), (False, True)], failure=KeyError)
         self.assertIn("@esbuild/darwin-arm64 again", str(raised.exception))
 
+    def test_the_log_of_the_attempt_that_failed_is_kept_for_the_reader(self):
+        """npm's own output ends by naming that file."""
+        for outcomes, failure in (([(True, False)], subprocess.CalledProcessError),
+                                  ([(False, True), (True, False)], subprocess.CalledProcessError),
+                                  ([(False, True), (False, True)], RuntimeError)):
+            commands = []
+            remaining = iter(outcomes)
+
+            def run(command):
+                commands.append(command)
+                raises, dropped = next(remaining)
+                (logs_dir_of(command) / "2026-10-06T03_00_00_000Z-debug-0.log").write_text(
+                    DROPPED.format("/repo") if dropped else CLEAN)
+                if raises:
+                    raise subprocess.CalledProcessError(1, command)
+
+            with self.assertRaises(failure):
+                npm_install.install(run, ["npm", "ci"], lambda _m: None)
+            self.assertTrue(list(logs_dir_of(commands[-1]).glob("*-debug-*.log")))
+            for command in commands[:-1]:
+                self.assertFalse(logs_dir_of(command).exists())
+            shutil.rmtree(logs_dir_of(commands[-1]))
+
     def test_a_failure_with_nothing_dropped_is_raised_as_it_was_and_not_retried(self):
         outcomes = iter([(True, False)])
         calls = []
@@ -257,6 +283,15 @@ class CommandLineTest(unittest.TestCase):
                     'echo "21 verbose reify failed optional dependency /r/node_modules/@esbuild/x" '
                     '> "$dir/2026-10-06T03_00_00_000Z-debug-0.log"\nexit 0\n')
         self.assertEqual(1, self.run_main(log_drop))
+
+    def test_a_missing_npm_is_reported_rather_than_raised(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"PATH": directory}):
+            self.assertEqual(127, npm_install.main(["npm_install.py", "npm", "ci"]))
+
+    def test_a_prefix_holding_a_space_is_one_argument(self):
+        with patch.object(npm_install, "install") as install:
+            self.assertEqual(0, npm_install.main(["npm_install.py", "npm", "--prefix", "a b", "ci"]))
+        self.assertEqual(["npm", "--prefix", "a b", "ci"], install.call_args.args[1])
 
     def test_anything_but_an_npm_install_is_refused(self):
         self.assertEqual(2, npm_install.main(["npm_install.py", "npm", "run", "build"]))

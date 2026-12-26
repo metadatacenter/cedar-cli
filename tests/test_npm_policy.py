@@ -30,6 +30,21 @@ class NpmPolicyTest(unittest.TestCase):
                 {"allowScripts": {"native@1.2.3": True}}, lock, "repo:."),
         )
 
+    def test_an_alias_is_reviewed_under_the_name_of_the_package_it_installs(self):
+        """npm matches the policy against the package's own name, so an entry for the alias allows nothing."""
+        lock = {"packages": {"node_modules/build-tool": {
+            "name": "native", "version": "1.2.3", "hasInstallScript": True}}}
+        self.assertEqual([], unreviewed_install_scripts(
+            {"allowScripts": {"native@1.2.3": True}}, lock, "repo:."))
+        self.assertEqual(["native@1.2.3"], unreviewed_install_scripts(
+            {"allowScripts": {"build-tool@1.2.3": True}}, lock, "repo:."))
+
+    def test_a_bundled_dependency_needs_no_decision(self):
+        """npm runs no script of one, whatever the policy says."""
+        lock = {"packages": {"node_modules/host/node_modules/native": {
+            "version": "1.2.3", "hasInstallScript": True, "inBundle": True}}}
+        self.assertEqual([], unreviewed_install_scripts({"allowScripts": {}}, lock, "repo:."))
+
     def test_missing_policy_is_not_silently_treated_as_empty(self):
         with self.assertRaisesRegex(ValueError, "has no allowScripts policy"):
             unreviewed_install_scripts({}, {"packages": {}}, "repo:.")
