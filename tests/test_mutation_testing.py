@@ -1,4 +1,6 @@
+import fnmatch
 import json
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -10,7 +12,9 @@ from typer.testing import CliRunner
 
 from org.metadatacenter import mutation_testing as mt
 from org.metadatacenter import test_processes
+from org.metadatacenter.util import BuildSafety
 from org.metadatacenter.util.BuildSafety import EmbeddedMongoProcess
+from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
 
 
 class MutationTestingTest(unittest.TestCase):
@@ -138,7 +142,16 @@ class MutationTestingTest(unittest.TestCase):
             short_sha="abcd1234", targets=("example.Answer",), modules=(), report_dir=Path("reports"), threads=1,
         )
         configuration = ET.fromstring(mt.render_pit_plugin_xml(plan)).find("configuration")
-        self.assertEqual(["*IT"], [param.text for param in configuration.findall("excludedTestClasses/param")])
+        patterns = [param.text for param in configuration.findall("excludedTestClasses/param")]
+
+        def excluded(name):
+            return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+        for name in ("org.example.SearchIT", "org.example.SearchIT$Paging", "org.example.SearchITCase",
+                     "org.example.SearchITCase$Paging", "org.example.ITSearch"):
+            self.assertTrue(excluded(name), name)
+        for name in ("org.example.SearchTest", "org.example.EditTest", "org.example.UNITTest", "org.example.SearchTest$IT2"):
+            self.assertFalse(excluded(name), name)
 
     def test_pit_only_uses_the_active_build_plugins(self):
         profile = "<profiles><profile><build><plugins/></build></profile></profiles>"
@@ -172,7 +185,7 @@ class MutationTestingTest(unittest.TestCase):
             old_report.write_text('<mutations><mutation status="KILLED"/></mutations>')
             with patch.object(mt, "archive_commit", archive), patch.object(mt.subprocess, "run") as run:
                 run.return_value.returncode = 0
-                self.assertEqual(mt.run_mutation(plan, cedar_home=root, printer=lambda line: None), 1)
+                self.assertEqual(mt.run_mutation(plan, printer=lambda line: None), 1)
 
     def test_write_stryker_scratch_configs_generates_jest_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -246,6 +259,35 @@ class MutationTestingTest(unittest.TestCase):
             (repo / "src/app/late.spec.ts").write_text('import { one } from "./filters";\n', encoding="utf-8")
             self.assertEqual(both, specs("src/app/filters.ts"))
 
+    def test_an_exclusion_takes_files_out_of_the_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = self.angular_repository(home)
+            plan = mt.build_plan(home, repo.name, targets=["src/**/*.ts", "!src/main.ts"])
+            self.assertEqual((), plan.unimported)
+            self.assertIn("src/app/filters.spec.ts", plan.specs)
+            self.assertEqual(("src/**/*.ts", "!src/main.ts"), plan.targets)
+
+    def test_a_spec_that_imports_through_an_index_file_covers_what_it_re_exports(self):
+        files = {
+            "src/app/shapes/index.ts": 'export * from "./circle";\nexport { side } from "./inner";\n',
+            "src/app/shapes/circle.ts": "export const circle = 1;\n",
+            "src/app/shapes/inner/index.ts": 'export * from "./square";\n',
+            "src/app/shapes/inner/square.ts": "export const side = 1;\n",
+            "src/app/shapes/hidden.ts": "export const hidden = 1;\n",
+            "src/app/directory.spec.ts": 'import { circle } from "./shapes";\n',
+            "src/app/named.spec.ts": 'import { circle } from "./shapes/index";\n',
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(self.ANGULAR_FILES, files):
+            home = Path(tmp)
+            repo = self.angular_repository(home)
+            for target in ("src/app/shapes/circle.ts", "src/app/shapes/inner/square.ts"):
+                with self.subTest(target=target):
+                    plan = mt.build_plan(home, repo.name, targets=[target])
+                    self.assertEqual(("src/app/directory.spec.ts", "src/app/named.spec.ts"), plan.specs)
+            self.assertEqual(("src/app/shapes/hidden.ts",),
+                             mt.build_plan(home, repo.name, targets=["src/app/shapes/hidden.ts"]).unimported)
+
     def test_an_angular_target_no_spec_imports_runs_the_whole_suite(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -306,8 +348,11 @@ class MutationTestingTest(unittest.TestCase):
             home = Path(tmp)
             repo = self.angular_repository(home)
             plan = mt.build_plan(home, repo.name, targets=["src/app/filters.ts"], output_dir=home / "report")
+            run = subprocess.run
             for status, expected in (("Survived", 1), ("Killed", 0)):
-                def fake_run(command, cwd=None, **_kwargs):
+                def fake_run(command, cwd=None, **options):
+                    if command[0] not in ("npm", "npx"):
+                        return run(command, cwd=cwd, **options)
                     if command[:2] == ["npx", "stryker"]:
                         report = Path(cwd) / "reports" / "mutation" / "mutation.json"
                         report.parent.mkdir(parents=True)
@@ -317,7 +362,7 @@ class MutationTestingTest(unittest.TestCase):
 
                 said = []
                 with patch.object(mt.subprocess, "run", side_effect=fake_run):
-                    self.assertEqual(expected, mt.run_mutation(plan, cedar_home=home, printer=said.append))
+                    self.assertEqual(expected, mt.run_mutation(plan, printer=said.append))
                 self.assertEqual(expected == 1, any("inconclusive" in line for line in said))
 
     def test_specs_are_chosen_only_for_angular(self):
@@ -406,14 +451,123 @@ class MutationTestingTest(unittest.TestCase):
                 bad = self.runner.invoke(test_processes.app, ["mutate", "sample-java", "--plan"])
                 self.assertEqual(2, bad.exit_code)
 
-    @patch.object(mt, "embedded_mongo_processes")
-    @patch("org.metadatacenter.mutation_testing.os.kill")
+    @patch.object(BuildSafety, "embedded_mongo_processes")
+    @patch.object(BuildSafety.os, "kill")
     def test_cleanup_orphaned_embedmongo_stops_only_orphans(self, kill_mock, inventory_mock):
         orphan = EmbeddedMongoProcess(101, Path("/tmp/.embedmongo/mongod"), (), 1)
         owned = EmbeddedMongoProcess(202, Path("/tmp/.embedmongo/mongod"), (), 9999)
         inventory_mock.side_effect = [[orphan, owned], [owned]]
 
-        stopped = mt.cleanup_orphaned_embedmongo(printer=lambda _: None)
+        with patch.object(mt, "embedded_mongo_processes", return_value=[orphan, owned]):
+            stopped = mt.cleanup_orphaned_embedmongo(printer=lambda _: None)
 
         self.assertEqual(1, stopped)
-        kill_mock.assert_called_once_with(101, mt.signal.SIGTERM)
+        kill_mock.assert_called_once_with(101, signal.SIGTERM)
+
+    def test_an_orphan_that_does_not_stop_is_named_and_not_counted(self):
+        orphan = EmbeddedMongoProcess(101, Path("/tmp/.embedmongo/mongod"), (), 1)
+        said = []
+        with patch.object(mt, "embedded_mongo_processes", return_value=[orphan]), \
+                patch.object(mt, "stop_embedded_mongo_processes", return_value=[orphan]):
+            self.assertEqual(0, mt.cleanup_orphaned_embedmongo(printer=said.append))
+        self.assertIn("Embedded Mongo did not stop: PID 101", said[-1])
+
+
+class MutationRunTest(unittest.TestCase):
+    """What a run hands to the tools it starts, and what it concludes from what they leave behind."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name).resolve()
+        self.said = []
+
+    def plan(self, kind="typescript", **overrides):
+        java = kind == "java"
+        return mt.MutationPlan(**{
+            "repo_name": "example", "repo_path": self.home, "kind": kind, "tool": "pit" if java else "stryker",
+            "revision": "abcd1234", "short_sha": "abcd1234", "targets": ("org.example.Answer" if java else "src/a.ts",),
+            "modules": (), "report_dir": self.home / "report", "threads": 1,
+            "ts_runner": None if java else "vitest",
+            "command": ("./mvnw", "process-test-classes") if java else ("npx", "stryker", "run"), **overrides})
+
+    def run_plan(self, plan, report=None, exit_code=0, environment=None):
+        """Run a plan whose commands succeed; Stryker leaves the given report. Returns the code and the calls."""
+        calls = []
+
+        def archive(_repo, _revision, scratch):
+            self.scratch = scratch
+            (scratch / "pom.xml").write_text("<project/>")
+
+        def command(arguments, cwd=None, env=None, **_options):
+            calls.append((list(arguments), env))
+            if arguments[:2] == ["npx", "stryker"] and report is not None:
+                target = Path(cwd) / "reports/mutation/mutation.json"
+                target.parent.mkdir(parents=True)
+                target.write_text(json.dumps(report), encoding="utf-8")
+            return subprocess.CompletedProcess(arguments, exit_code if arguments[0] != "npm" else 0)
+
+        context = InvocationContext(environment={"HOME": str(self.home), **(environment or {})})
+        with use_context(context), patch.object(mt, "archive_commit", archive), \
+                patch.object(mt.subprocess, "run", side_effect=command):
+            code = mt.run_mutation(plan, printer=self.said.append)
+        return code, calls
+
+    @staticmethod
+    def stryker_report(*statuses):
+        return {"files": {"src/a.ts": {"mutants": [{"status": status} for status in statuses]}}}
+
+    def test_a_run_that_tests_no_mutant_is_inconclusive(self):
+        code, _ = self.run_plan(self.plan(), self.stryker_report("Ignored", "CompileError", "RuntimeError"))
+        self.assertEqual(1, code)
+        self.assertTrue(any("No mutant was tested" in line and "3 did not compile" in line for line in self.said))
+
+    def test_a_run_that_writes_no_report_is_inconclusive_even_beside_an_earlier_one(self):
+        earlier = self.home / "report" / "mutation" / "mutation.json"
+        earlier.parent.mkdir(parents=True)
+        earlier.write_text(json.dumps(self.stryker_report("Killed")), encoding="utf-8")
+        code, _ = self.run_plan(self.plan())
+        self.assertEqual(1, code)
+        self.assertTrue(any("wrote no mutation report" in line for line in self.said))
+        self.assertFalse(any("score=" in line for line in self.said))
+
+    def test_a_failed_run_keeps_its_own_exit_code(self):
+        self.assertEqual(3, self.run_plan(self.plan(), exit_code=3)[0])
+
+    def test_every_command_gets_the_invocation_s_environment_and_npm_the_shared_cache(self):
+        _, calls = self.run_plan(self.plan(), self.stryker_report("Killed"), environment={"CEDAR_MARK": "here"})
+        self.assertEqual(["npm", "npm", "npx"], [arguments[0] for arguments, _ in calls])
+        for arguments, environment in calls:
+            self.assertEqual("here", environment["CEDAR_MARK"], arguments)
+            self.assertEqual(str(BuildSafety.frontend_npm_cache({"HOME": str(self.home)}, self.scratch)),
+                             environment["npm_config_cache"])
+        _, calls = self.run_plan(self.plan("java"), environment={"CEDAR_MARK": "here"})
+        self.assertEqual("here", calls[0][1]["CEDAR_MARK"])
+
+    def test_the_scratch_copy_is_removed_when_the_mongo_inventory_cannot_be_read(self):
+        with patch.object(mt, "cleanup_orphaned_embedmongo", side_effect=BuildSafety.BuildSafetyError("ps failed")):
+            code, _ = self.run_plan(self.plan("java"))
+        self.assertEqual(1, code)
+        self.assertIn("ps failed", self.said)
+        self.assertFalse(self.scratch.exists())
+
+    def test_an_archive_that_fails_says_what_git_said(self):
+        subprocess.run(["git", "init", "-q", str(self.home / "repo")], check=True)
+        (self.home / "scratch").mkdir()
+        with self.assertRaisesRegex(RuntimeError, "(?s)Failed to archive repo@absent.*absent"):
+            mt.archive_commit(self.home / "repo", "absent", self.home / "scratch")
+
+    def test_a_property_that_xml_reserves_reaches_pit_unchanged(self):
+        surefire = mt.SurefireConfig(jvm_args=("-Dcedar.query=a&b<c>",), env_vars={"CEDAR_URL": "http://x/?a=1&b=<2>"})
+        configuration = ET.fromstring(mt.render_pit_plugin_xml(
+            self.plan("java", surefire=surefire, targets=("org.example.Pair<A&B>",)))).find("configuration")
+        self.assertEqual("-Dcedar.query=a&b<c>", configuration.findtext("jvmArgs/value"))
+        self.assertEqual("http://x/?a=1&b=<2>", configuration.findtext("environmentVariables/CEDAR_URL"))
+        self.assertEqual("org.example.Pair<A&B>", configuration.findtext("targetClasses/param"))
+
+    def test_a_jest_repository_without_a_configuration_file_is_refused_by_name(self):
+        with self.assertRaisesRegex(ValueError, "example has no jest.config.js or jest.config.cjs"):
+            mt.write_stryker_scratch_configs(self.home, self.plan(ts_runner="jest"))
+        (self.home / "jest.config.cjs").write_text("module.exports = {};\n", encoding="utf-8")
+        mt.write_stryker_scratch_configs(self.home, self.plan(ts_runner="jest"))
+        self.assertIn("require('./jest.config.cjs')", (self.home / "jest.stryker.config.js").read_text())

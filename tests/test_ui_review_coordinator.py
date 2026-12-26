@@ -468,8 +468,8 @@ class CoordinatorTest(unittest.TestCase):
 
     def test_cli_resolves_paths_from_the_callers_directory_and_preserves_exit_code(self):
         with patch.object(c, 'coordinate', return_value=2) as run, \
-                patch('org.metadatacenter.util.InvocationContext.invocation_environment',
-                      return_value={'CEDAR_CLI_CALLER_DIR': '/tmp/caller'}), \
+                patch.object(test_processes, 'invocation_environment',
+                             return_value={'CEDAR_CLI_CALLER_DIR': '/tmp/caller'}), \
                 patch('org.metadatacenter.util.Util.Util.cedar_home', '/tmp/home'):
             result = CliRunner().invoke(test_processes.app, ['ui-review-coordinate', '--capture', 'packet',
                 '--output', 'report', '--plan'])

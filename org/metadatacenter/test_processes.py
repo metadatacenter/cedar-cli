@@ -1,7 +1,4 @@
-import os
-import signal
 import subprocess
-import time
 from pathlib import Path
 from typing import Optional
 
@@ -9,7 +6,8 @@ import typer
 from rich.console import Console
 
 from org.metadatacenter.smoke_gate import run_smoke
-from org.metadatacenter.util.BuildSafety import embedded_mongo_processes
+from org.metadatacenter.util.BuildSafety import embedded_mongo_processes, stop_embedded_mongo_processes
+from org.metadatacenter.util.InvocationContext import invocation_environment
 
 
 app = typer.Typer(no_args_is_help=True)
@@ -75,7 +73,6 @@ def ui_review_coordinate(
         timeout: int = typer.Option(900, min=30, help="Maximum seconds per AI turn.")):
     """Review every captured state of an application with AI and report actionable findings and decisions."""
     from org.metadatacenter.ui_review_coordinator import coordinate
-    from org.metadatacenter.util.InvocationContext import invocation_environment
     from org.metadatacenter.util.Util import Util
     caller = Path(invocation_environment().get('CEDAR_CLI_CALLER_DIR', Path.cwd()))
     try:
@@ -96,7 +93,6 @@ def ui_review_board(
         plan: bool = typer.Option(False, help="List the retained reviews and decisions without serving.")):
     """Serve a local board for triaging retained UI reviews and recording your answers."""
     from org.metadatacenter.ui_review_board import plan as board_plan, serve
-    from org.metadatacenter.util.InvocationContext import invocation_environment
     from org.metadatacenter.util.Util import Util
     if reports is None:
         root = Path(Util.cedar_home) / '.cedar/reports'
@@ -254,9 +250,11 @@ def e2e(rest_workers: int = typer.Option(None, min=1, max=4,
     if (train is None) != (train_state is None):
         console.print("--train and --train-state go together")
         raise typer.Exit(2)
+    if train_state is not None:
+        # cli.sh runs the CLI from its own checkout, so a relative path is read from the caller's.
+        train_state = (Path(invocation_environment().get("CEDAR_CLI_CALLER_DIR", Path.cwd())) / train_state).resolve()
     raise typer.Exit(run_smoke(rest_workers=rest_workers, split_lanes=split_lanes,
-                               split_timeout_cap=split_timeout_cap, train=train,
-                               train_state=train_state.resolve() if train_state else None))
+                               split_timeout_cap=split_timeout_cap, train=train, train_state=train_state))
 
 
 @app.command("search")
@@ -295,7 +293,6 @@ def mutate(
     """Run targeted or diff-scoped PIT (Java) or Stryker (TypeScript) mutation testing in a scratch copy."""
     import json
     from org.metadatacenter.mutation_testing import build_plan, run_mutation
-    from org.metadatacenter.util.InvocationContext import invocation_environment
     from org.metadatacenter.util.Util import Util
 
     home = Path(Util.cedar_home)
@@ -323,7 +320,7 @@ def mutate(
         say(json.dumps(mutation_plan.to_dict(), indent=2))
         return
 
-    code = run_mutation(mutation_plan, cedar_home=home, keep_scratch=keep_scratch, printer=say)
+    code = run_mutation(mutation_plan, keep_scratch=keep_scratch, printer=say)
     raise typer.Exit(code)
 
 
@@ -361,18 +358,10 @@ def cleanup(
         return
     for process in processes:
         console.print(f"Stopping {process.describe()}", markup=False)
-        try:
-            os.kill(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    stopping = {process.pid for process in processes}
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        remaining = [process for process in embedded_mongo_processes() if process.pid in stopping]
-        if not remaining:
-            console.print(f"Stopped {len(processes)} embedded Mongo test process(es).")
-            return
-        time.sleep(0.1)
+    remaining = stop_embedded_mongo_processes(processes)
+    if not remaining:
+        console.print(f"Stopped {len(processes)} embedded Mongo test process(es).")
+        return
     detail = ", ".join(process.describe() for process in remaining)
     console.print(f"Embedded Mongo process(es) did not stop: {detail}", markup=False)
     raise typer.Exit(1)

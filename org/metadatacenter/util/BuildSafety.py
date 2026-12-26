@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -318,6 +319,34 @@ def _poll(select, *, timeout_seconds: float, poll_seconds: float) -> list[Embedd
         if not processes or time.monotonic() >= deadline:
             return processes
         time.sleep(poll_seconds)
+
+
+def stop_embedded_mongo_processes(processes, *, timeout_seconds=5.0) -> list[EmbeddedMongoProcess]:
+    """Ask these mongods to end, and return those still running when the time is up.
+
+    The operating system can give an ended process's PID to another program, so the processes are
+    listed again first, and only one that still runs the same mongod is signalled.
+    """
+    running = {process.pid: process.executable for process in embedded_mongo_processes()}
+    signalled = {}
+    for process in processes:
+        if running.get(process.pid) != process.executable:
+            continue
+        try:
+            os.kill(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass  # Another user's process. It is reported as still running.
+        signalled[process.pid] = process.executable
+    deadline = time.monotonic() + timeout_seconds
+    while signalled:
+        remaining = [process for process in embedded_mongo_processes()
+                     if signalled.get(process.pid) == process.executable]
+        if not remaining or time.monotonic() >= deadline:
+            return remaining
+        time.sleep(0.1)
+    return []
 
 
 def require_no_embedded_mongo_processes(

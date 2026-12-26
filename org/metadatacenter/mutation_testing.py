@@ -19,15 +19,17 @@ import posixpath
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import tempfile
-import time
 from typing import Callable, Optional
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
+from xml.sax.saxutils import escape
 
-from org.metadatacenter.util.BuildSafety import embedded_mongo_processes
+from org.metadatacenter.util.BuildSafety import (
+    BuildSafetyError, embedded_mongo_processes, frontend_npm_cache, stop_embedded_mongo_processes,
+)
+from org.metadatacenter.util.InvocationContext import invocation_environment
 
 
 PIT_MAVEN_VERSION = "1.30.2"
@@ -49,6 +51,10 @@ export default {
   }],
 };
 """
+
+# The classes Failsafe takes as integration tests, and those nested in them. PIT matches a pattern
+# against the whole class name.
+INTEGRATION_TESTS = ("*IT", "*IT$*", "*ITCase", "*ITCase$*", "*.IT*")
 
 _MVN_NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 _PROP_REF = re.compile(r"\$\{([^}]+)\}")
@@ -118,6 +124,7 @@ class MutationSummary:
     timed_out: int
     no_coverage: int
     other: int
+    untestable: int = 0  # mutants that did not compile or run, or that Stryker was told to ignore
 
     @property
     def detected(self) -> int:
@@ -297,8 +304,9 @@ def angular_specs(repo_path: Path, revision: str, targets: list[str],
                   runner=None) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The specs that import a target at a commit, and the targets that no spec imports.
 
-    Only a direct import counts. Following imports further reaches most of an application's suite
-    through its top-level component. A target can be a glob or carry Stryker's line range.
+    Only a direct import counts, or one through an index file that re-exports the target. Following
+    imports further reaches most of an application's suite through its top-level component. A target
+    can be a glob or carry Stryker's line range, and one that starts with ! takes files back out.
     """
     run = runner or subprocess.run
 
@@ -308,24 +316,49 @@ def angular_specs(repo_path: Path, revision: str, targets: list[str],
             raise ValueError(f"Could not search {repo_path.name} at {revision}: {proc.stderr.strip()}")
         return [line.removeprefix(f"{revision}:") for line in proc.stdout.splitlines()]
 
-    importers: dict[str, set[str]] = {}
-    suite = angular_suite(repo_path)
-    specs = posixpath.join(suite.source if suite else "", "**", "*.spec.ts")
-    for line in grep("--no-line-number", "-E", "-e", _RELATIVE_IMPORT, revision, "--", f":(glob){specs}"):
-        spec, _, text = line.partition(":")
-        for imported in _IMPORTED_PATH.findall(text):
-            path = posixpath.normpath(posixpath.join(posixpath.dirname(spec), imported))
-            importers.setdefault(path.removesuffix(".js").removesuffix(".ts"), set()).add(spec)
+    def imports(pattern: str) -> list[tuple[str, str]]:
+        """Each file the glob matches with each module it names, both without an extension."""
+        found = []
+        for line in grep("--no-line-number", "-E", "-e", _RELATIVE_IMPORT, revision, "--", f":(glob){pattern}"):
+            file, _, text = line.partition(":")
+            for imported in _IMPORTED_PATH.findall(text):
+                path = posixpath.normpath(posixpath.join(posixpath.dirname(file), imported))
+                found.append((file, path.removesuffix(".js").removesuffix(".ts")))
+        return found
 
+    source = suite.source if (suite := angular_suite(repo_path)) else ""
+    reexports: dict[str, list[str]] = {}
+    for file, module in imports(posixpath.join(source, "**", "index.ts")):
+        reexports.setdefault(file.removesuffix(".ts"), []).append(module)
+
+    importers: dict[str, set[str]] = {}
+    for spec, imported in imports(posixpath.join(source, "**", "*.spec.ts")):
+        waiting, seen = [imported], set()
+        while waiting:
+            module = waiting.pop()
+            if module in seen:
+                continue
+            seen.add(module)
+            importers.setdefault(module, set()).add(spec)
+            index = module if posixpath.basename(module) == "index" else f"{module}/index"
+            if index in reexports:
+                waiting += [index, *reexports[index]]
+
+    def matching(target: str) -> list[str]:
+        return grep("--files-with-matches", "-e", "", revision, "--", f":(glob){_LINE_RANGE.sub('', target)}")
+
+    excluded = {file for target in targets if target.startswith("!") for file in matching(target[1:])}
     chosen: set[str] = set()
     unimported: list[str] = []
     for target in targets:
         if target.startswith("!"):
             continue
-        files = grep("--files-with-matches", "-e", "", revision, "--", f":(glob){_LINE_RANGE.sub('', target)}")
+        files = matching(target)
         if not files:
             raise ValueError(f"Target {target} matches no file in {repo_path.name} at {revision[:10]}.")
         for file in files:
+            if file in excluded:
+                continue
             found = importers.get(file.removesuffix(".ts"), set())
             chosen |= found
             if not found and not file.endswith((".spec.ts", ".d.ts")):
@@ -460,13 +493,14 @@ def build_plan(
 
 def render_pit_plugin_xml(plan: MutationPlan) -> str:
     """Build the temporary PIT ``<plugin>`` XML block injected only into the scratch POM."""
-    target_classes = "\n".join(f"            <param>{t}</param>" for t in plan.targets)
+    target_classes = "\n".join(f"            <param>{escape(t)}</param>" for t in plan.targets)
     jvm_args = "\n".join(
-        f"            <value>{arg}</value>" for arg in (plan.surefire.jvm_args if plan.surefire else ())
+        f"            <value>{escape(arg)}</value>" for arg in (plan.surefire.jvm_args if plan.surefire else ())
     )
     env_entries = "\n".join(
-        f"            <{k}>{v}</{k}>" for k, v in (plan.surefire.env_vars.items() if plan.surefire else ())
+        f"            <{k}>{escape(v)}</{k}>" for k, v in (plan.surefire.env_vars.items() if plan.surefire else ())
     )
+    excluded_tests = "".join(f"<param>{pattern}</param>" for pattern in INTEGRATION_TESTS)
     return (
         "      <plugin>\n"
         "        <groupId>org.pitest</groupId>\n"
@@ -485,9 +519,9 @@ def render_pit_plugin_xml(plan: MutationPlan) -> str:
         "        <configuration>\n"
         f"          <targetClasses>\n{target_classes}\n          </targetClasses>\n"
         "          <targetTests><param>org.metadatacenter.*</param></targetTests>\n"
-        # Surefire leaves the *IT classes to a profile that expects an OpenSearch of its own. PIT would run them
-        # against whatever answers on port 9200, which on a workstation is the running stack.
-        "          <excludedTestClasses><param>*IT</param></excludedTestClasses>\n"
+        # Surefire leaves the integration tests to a profile that expects an OpenSearch of its own. PIT would run
+        # them against whatever answers on port 9200, which on a workstation is the running stack.
+        f"          <excludedTestClasses>{excluded_tests}</excludedTestClasses>\n"
         f"          <mutators><mutator>{plan.mutators}</mutator></mutators>\n"
         f"          <threads>{plan.threads}</threads>\n"
         "          <timestampedReports>false</timestampedReports>\n"
@@ -556,7 +590,9 @@ def write_stryker_scratch_configs(scratch: Path, plan: MutationPlan) -> None:
             "ignorers": ["angular"],
         }
     if plan.ts_runner == "jest":
-        jest_base = "jest.config.js" if (scratch / "jest.config.js").is_file() else "jest.config.cjs"
+        jest_base = next((name for name in ("jest.config.js", "jest.config.cjs") if (scratch / name).is_file()), None)
+        if jest_base is None:
+            raise ValueError(f"{plan.repo_name} has no jest.config.js or jest.config.cjs for Stryker to build on")
         (scratch / "jest.stryker.config.js").write_text(
             f"const base = require('./{jest_base}');\n"
             "module.exports = { ...base, reporters: ['default'], maxWorkers: 1 };\n",
@@ -588,7 +624,7 @@ def parse_pit_summary(mutations_xml: Path) -> MutationSummary:
 
 def parse_stryker_summary(mutation_json: Path) -> MutationSummary:
     data = json.loads(mutation_json.read_text(encoding="utf-8"))
-    killed = survived = timed_out = no_coverage = other = 0
+    killed = survived = timed_out = no_coverage = other = untestable = 0
     for file_entry in (data.get("files") or {}).values():
         for mut in file_entry.get("mutants") or []:
             status = mut.get("status", "")
@@ -601,11 +637,11 @@ def parse_stryker_summary(mutation_json: Path) -> MutationSummary:
             elif status == "NoCoverage":
                 no_coverage += 1
             elif status in ("Ignored", "CompileError", "RuntimeError"):
-                continue
+                untestable += 1
             else:
                 other += 1
     total = killed + survived + timed_out + no_coverage + other
-    return MutationSummary(total, killed, survived, timed_out, no_coverage, other)
+    return MutationSummary(total, killed, survived, timed_out, no_coverage, other, untestable)
 
 
 def cleanup_orphaned_embedmongo(printer: Callable[[str], None] = print) -> int:
@@ -615,35 +651,29 @@ def cleanup_orphaned_embedmongo(printer: Callable[[str], None] = print) -> int:
         return 0
     for proc in orphans:
         printer(f"Cleaning up orphaned embedded Mongo: {proc.describe()}")
-        try:
-            os.kill(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    deadline = time.monotonic() + 5
-    pids = {proc.pid for proc in orphans}
-    while time.monotonic() < deadline:
-        if not any(p.pid in pids for p in embedded_mongo_processes()):
-            break
-        time.sleep(0.1)
-    return len(orphans)
+    remaining = stop_embedded_mongo_processes(orphans)
+    for proc in remaining:
+        printer(f"Embedded Mongo did not stop: {proc.describe()}")
+    return len(orphans) - len(remaining)
 
 
 def archive_commit(repo_path: Path, revision: str, dest: Path) -> None:
-    archive = subprocess.Popen(
-        ["git", "-C", str(repo_path), "archive", revision],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    extract = subprocess.Popen(["tar", "-x", "-C", str(dest)], stdin=archive.stdout, stderr=subprocess.PIPE)
-    assert archive.stdout is not None
-    archive.stdout.close()
-    _, tar_err = extract.communicate()
-    _, git_err = archive.communicate()
-    if archive.returncode != 0 or extract.returncode != 0:
-        raise RuntimeError(
-            f"Failed to archive {repo_path.name}@{revision}: "
-            f"{git_err.decode(errors='replace')} {tar_err.decode(errors='replace')}"
+    environment = invocation_environment()
+    # git's messages go to a file. Left in a pipe nobody reads yet, enough of them would stop it.
+    with tempfile.TemporaryFile() as git_errors:
+        archive = subprocess.Popen(
+            ["git", "-C", str(repo_path), "archive", revision],
+            stdout=subprocess.PIPE, stderr=git_errors, env=environment,
         )
+        extracted = subprocess.run(["tar", "-x", "-C", str(dest)], stdin=archive.stdout,
+                                   stderr=subprocess.PIPE, env=environment)
+        archive.stdout.close()
+        if archive.wait() != 0 or extracted.returncode != 0:
+            git_errors.seek(0)
+            raise RuntimeError(
+                f"Failed to archive {repo_path.name}@{revision}: "
+                f"{git_errors.read().decode(errors='replace')} {extracted.stderr.decode(errors='replace')}"
+            )
 
 
 def describe_angular_specs(plan: MutationPlan) -> str:
@@ -660,7 +690,6 @@ def describe_angular_specs(plan: MutationPlan) -> str:
 def run_mutation(
     plan: MutationPlan,
     *,
-    cedar_home: Path,
     keep_scratch: bool = False,
     printer: Callable[[str], None] = print,
 ) -> int:
@@ -669,6 +698,7 @@ def run_mutation(
     plan.report_dir.mkdir(parents=True, exist_ok=True)
     (plan.report_dir / "plan.json").write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
     log_path = plan.report_dir / f"{plan.tool}.log"
+    environment = dict(invocation_environment())
 
     try:
         printer(f"Archiving {plan.repo_name}@{plan.short_sha} into scratch copy {scratch}")
@@ -684,7 +714,8 @@ def run_mutation(
 
             printer(f"Running PIT ({plan.mutators}, {plan.threads} threads) on {len(plan.targets)} target(s)...")
             with log_path.open("w", encoding="utf-8") as log_file:
-                proc = subprocess.run(list(plan.command), cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT)
+                proc = subprocess.run(list(plan.command), cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT,
+                                      env=environment)
 
             summaries: list[tuple[str, MutationSummary]] = []
             for pit_dir in sorted(scratch.rglob("target/pit-reports")):
@@ -716,8 +747,11 @@ def run_mutation(
             packages.append(f"@stryker-mutator/{plan.ts_runner}-runner@{STRYKER_VERSION}")
         write_stryker_scratch_configs(scratch, plan)
         printer(f"Installing dependencies + Stryker {STRYKER_VERSION} in scratch copy...")
+        # The download cache the frontend builds share, so a run fetches only what no build has.
+        environment["npm_config_cache"] = str(frontend_npm_cache(environment, scratch))
         with log_path.open("w", encoding="utf-8") as log_file:
-            install_ci = subprocess.run(["npm", "ci"], cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT)
+            install_ci = subprocess.run(["npm", "ci"], cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT,
+                                        env=environment)
             if install_ci.returncode != 0:
                 printer(f"npm ci failed in scratch copy; see {log_path}")
                 return install_ci.returncode
@@ -726,6 +760,7 @@ def run_mutation(
                 cwd=scratch,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
+                env=environment,
             )
             if install_stryker.returncode != 0:
                 printer(f"Installing Stryker failed; see {log_path}")
@@ -733,31 +768,41 @@ def run_mutation(
             if plan.ts_runner == "angular":
                 printer(describe_angular_specs(plan))
             printer(f"Running Stryker ({plan.ts_runner}, concurrency={plan.threads}) on {len(plan.targets)} target(s)...")
-            proc = subprocess.run(list(plan.command), cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT)
+            proc = subprocess.run(list(plan.command), cwd=scratch, stdout=log_file, stderr=subprocess.STDOUT,
+                                  env=environment)
 
-        mut_dir = scratch / "reports" / "mutation"
-        if mut_dir.is_dir():
-            dest = plan.report_dir / "mutation"
-            shutil.copytree(mut_dir, dest, dirs_exist_ok=True)
-            json_report = dest / "mutation.json"
-            if json_report.is_file():
-                summary = parse_stryker_summary(json_report)
-                printer(
-                    f"Stryker: score={summary.score_percent}% "
-                    f"(killed={summary.killed}, timed_out={summary.timed_out}, "
-                    f"survived={summary.survived}, no_coverage={summary.no_coverage}, total={summary.total})"
-                )
-                if summary.total and not summary.detected:
-                    printer("No mutant was caught, so this run is inconclusive: either these tests check nothing "
-                            "in the targets, or they never ran the changed code.")
-                    printer(f"Reports saved to {plan.report_dir}")
-                    return proc.returncode or 1
+        inconclusive = None
+        # Read from the scratch copy: a chosen report directory can still hold an earlier run's report.
+        written = scratch / "reports" / "mutation"
+        if written.is_dir():
+            shutil.copytree(written, plan.report_dir / "mutation", dirs_exist_ok=True)
+        if (written / "mutation.json").is_file():
+            summary = parse_stryker_summary(written / "mutation.json")
+            printer(
+                f"Stryker: score={summary.score_percent}% "
+                f"(killed={summary.killed}, timed_out={summary.timed_out}, "
+                f"survived={summary.survived}, no_coverage={summary.no_coverage}, total={summary.total})"
+            )
+            if not summary.total:
+                inconclusive = (f"No mutant was tested, so this run is inconclusive: {summary.untestable} did not "
+                                "compile, did not run or were ignored.")
+            elif not summary.detected:
+                inconclusive = ("No mutant was caught, so this run is inconclusive: either these tests check nothing "
+                                "in the targets, or they never ran the changed code.")
+        elif proc.returncode == 0:
+            inconclusive = f"Stryker wrote no mutation report, so this run is inconclusive; see {log_path}"
+        if inconclusive:
+            printer(inconclusive)
         printer(f"Reports saved to {plan.report_dir}")
-        return proc.returncode
+        return proc.returncode or (1 if inconclusive else 0)
     finally:
-        if plan.kind == "java":
-            cleanup_orphaned_embedmongo(printer=printer)
-        if not keep_scratch:
-            shutil.rmtree(scratch, ignore_errors=True)
-        else:
-            printer(f"Kept scratch copy at {scratch}")
+        try:
+            if plan.kind == "java":
+                cleanup_orphaned_embedmongo(printer=printer)
+        except BuildSafetyError as error:
+            printer(str(error))
+        finally:
+            if not keep_scratch:
+                shutil.rmtree(scratch, ignore_errors=True)
+            else:
+                printer(f"Kept scratch copy at {scratch}")
