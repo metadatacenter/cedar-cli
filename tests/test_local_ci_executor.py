@@ -264,7 +264,7 @@ def test_a_secret_reaches_neither_the_log_nor_a_file_that_outlives_its_step(work
             - name: Use it
               run: |
                 value='${{ secrets.BMIR_NEXUS_PASSWORD }}'
-                test "$(stat -f %Lp "$0" 2>/dev/null || stat -c %a "$0")" = 600
+                test "$(stat -c %a "$0" 2>/dev/null || stat -f %Lp "$0")" = 600
                 echo "password is $value"
                 printf %s "$value" | base64
         """, secrets={"BMIR_NEXUS_PASSWORD": "hunter2-and-more"})
