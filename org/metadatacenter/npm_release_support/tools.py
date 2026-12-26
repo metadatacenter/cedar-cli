@@ -7,11 +7,13 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 
-from org.metadatacenter.npm_release_support.errors import NpmReleaseError
+from org.metadatacenter.npm_release_support.errors import NpmReleaseCancelled, NpmReleaseError
+from org.metadatacenter.util.process_group import stop_group
 
 
 @dataclass(frozen=True)
@@ -31,17 +33,41 @@ class Tools:
 
     Short commands are captured, since their output is evidence the route reads. Gates and builds
     run for many minutes and write a log of their own, of which the route keeps only the path.
+
+    Packages advance on threads of their own, which an interrupt never reaches. `cancel` ends the
+    long commands they are waiting for, wakes the ones that sleep, and refuses the next command.
     """
 
-    def __init__(self, environment: dict, *, sleeper=time.sleep, clock=time.monotonic, reporter=print):
+    def __init__(self, environment: dict, *, sleeper=None, clock=time.monotonic, reporter=print):
         self.environment = environment
-        self.sleep = sleeper
         self.clock = clock
         self.report = reporter
+        self._sleeper = sleeper
+        self._cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._running: set[subprocess.Popen] = set()
+
+    # Cancellation ----------------------------------------------------------------------------
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled.set()
+            running = list(self._running)
+        for process in running:
+            stop_group(process, grace=10)
+
+    def refuse_if_cancelled(self) -> None:
+        if self._cancelled.is_set():
+            raise NpmReleaseCancelled("the run was interrupted")
+
+    def sleep(self, seconds: float) -> None:
+        (self._sleeper or self._cancelled.wait)(seconds)
+        self.refuse_if_cancelled()
 
     # Captured commands -----------------------------------------------------------------------
 
     def run(self, argv: list[str], cwd: Path | None = None, *, check: bool = True) -> Result:
+        self.refuse_if_cancelled()
         try:
             completed = subprocess.run(
                 argv, cwd=str(cwd) if cwd else None, env=self.environment,
@@ -87,11 +113,7 @@ class Tools:
         with log.open("ab") as stream:
             stream.write(f"\n$ (cd {cwd} && {command})\n".encode())
             stream.flush()
-            try:
-                process = subprocess.Popen(
-                    argv, cwd=str(cwd), env=self.environment, stdout=stream, stderr=subprocess.STDOUT)
-            except OSError as error:
-                raise NpmReleaseError(f"cannot run {argv[0]}: {error}") from error
+            process = self._start(argv, cwd, stream)
             try:
                 while True:
                     try:
@@ -100,17 +122,28 @@ class Tools:
                     except subprocess.TimeoutExpired:
                         self.report(f"  still running after {_elapsed(self.clock() - started)}: {command}")
             except BaseException:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                stop_group(process, grace=10)
                 raise
+            finally:
+                with self._lock:
+                    self._running.discard(process)
+        self.refuse_if_cancelled()
         elapsed = _elapsed(self.clock() - started)
         if returncode:
             raise NpmReleaseError(f"{command} failed in {cwd} after {elapsed}; the output is in {log}")
         self.report(f"  passed in {elapsed}: {command}")
+
+    def _start(self, argv: list[str], cwd: Path, stream) -> subprocess.Popen:
+        """Start a command in a group of its own, known to `cancel` from the moment it exists."""
+        with self._lock:
+            self.refuse_if_cancelled()
+            try:
+                process = subprocess.Popen(argv, cwd=str(cwd), env=self.environment, stdout=stream,
+                                           stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as error:
+                raise NpmReleaseError(f"cannot run {argv[0]}: {error}") from error
+            self._running.add(process)
+            return process
 
     # Registry --------------------------------------------------------------------------------
 

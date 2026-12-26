@@ -1108,3 +1108,430 @@ def test_verify_retries_a_404_tarball_until_npmjs_serves_it(world, tmp_path):
 
     assert finished["conclusion"] == "released"
     assert attempts["count"] == 2
+
+
+# Interruption and recovery -------------------------------------------------------------------
+
+
+def _model_run(world, tmp_path, **kwargs):
+    _make_repository(world.home, world.origins, PACKAGES["model"], _model_files())
+    state = NpmReleaseState(tmp_path / "state")
+    request = parse_run_request(["model@1.0.28"], ["model@1.0.29"], None, None, [])
+    return state, _run(world, state, request.packages, **kwargs)
+
+
+def test_a_run_interrupted_while_it_concludes_is_concluded(tmp_path, monkeypatch):
+    """The ledger is written before the pointer, so it alone can hold the conclusion."""
+    state = NpmReleaseState(tmp_path / "state")
+    state.start({"id": "run-1", "packages": [], "completed": [], "evidence": {}})
+    run, _ = state.read()
+    write = NpmReleaseState._write
+
+    def write_ledger_only(path, value):
+        if path == state.current_path:
+            raise KeyboardInterrupt
+        write(path, value)
+
+    monkeypatch.setattr(NpmReleaseState, "_write", staticmethod(write_ledger_only))
+    with pytest.raises(KeyboardInterrupt):
+        state.conclude(run, "released")
+    monkeypatch.setattr(NpmReleaseState, "_write", staticmethod(write))
+
+    assert state.active() is None
+    with pytest.raises(NpmReleaseError, match="run-1 concluded as released; there is nothing to resume"):
+        state.read()
+    assert state.read(include_concluded=True)[0]["conclusion"] == "released"
+    state.start({"id": "run-2", "packages": [], "completed": [], "evidence": {}})
+    assert state.active()["run"] == "run-2"
+
+
+@pytest.mark.parametrize("content", ["{", "[]", '"run-1"'])
+def test_state_that_is_not_a_ledger_is_refused_by_name(tmp_path, content):
+    state = NpmReleaseState(tmp_path / "state")
+    state.start({"id": "run-1", "packages": [], "completed": [], "evidence": {}})
+    state.run_path("run-1").write_text(content)
+    with pytest.raises(NpmReleaseError, match="invalid npm release ledger"):
+        state.read()
+    assert state.active()["run"] == "run-1", "a run whose ledger cannot be read is not over"
+    state.current_path.write_text(content)
+    with pytest.raises(NpmReleaseError, match="invalid npm release state"):
+        state.active()
+
+
+def test_a_platform_release_whose_record_cannot_be_read_counts_as_unknown(tmp_path, monkeypatch):
+    from org.metadatacenter import npm_release
+    from org.metadatacenter.release_support.state import ReleaseState
+
+    monkeypatch.setenv("CEDAR_RELEASE_STATE_DIR", str(tmp_path))
+    current = ReleaseState().current_path
+    assert str(current).startswith(str(tmp_path))
+    assert npm_release._platform_release_active() is False
+    current.parent.mkdir(parents=True, exist_ok=True)
+    current.write_text('{"manifest": "x"}')
+    assert npm_release._platform_release_active() is True
+    current.write_text('{"concludedAt": "2026-12-01T00:00:00Z"}')
+    assert npm_release._platform_release_active() is False
+    for unreadable in ("{", "[]"):
+        current.write_text(unreadable)
+        with pytest.raises(NpmReleaseError, match="cannot tell whether a platform release is active"):
+            npm_release._platform_release_active()
+
+
+def test_cancelling_ends_a_long_command_and_everything_it_started(tmp_path):
+    import os
+    import threading
+    import time
+
+    from org.metadatacenter.npm_release_support.errors import NpmReleaseCancelled
+
+    tools = Tools({"PATH": "/usr/bin:/bin"}, reporter=lambda line: None)
+    child = tmp_path / "child"
+    raised = []
+
+    def gate():
+        try:
+            tools.logged(["sh", "-c", f"sleep 60 & echo $! > {child}.part; mv {child}.part {child}; wait"],
+                         tmp_path, tmp_path / "gate.log")
+        except NpmReleaseError as error:
+            raised.append(error)
+
+    worker = threading.Thread(target=gate)
+    worker.start()
+    deadline = time.monotonic() + 10
+    while not child.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    tools.cancel()
+    worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert isinstance(raised[0], NpmReleaseCancelled)
+    pid = int(child.read_text())
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError("the command's own child outlived it")
+
+    for command in (lambda: tools.run(["true"]), lambda: tools.sleep(600),
+                    lambda: tools.logged(["true"], tmp_path, tmp_path / "gate.log")):
+        with pytest.raises(NpmReleaseCancelled):
+            command()
+
+
+def _two_packages(world, tmp_path):
+    ced_notes = _notes(tmp_path)
+    request = parse_run_request(["ced@0.1.0", "cevcd@1.0.0"], ["ced@0.1.1", "cevcd@1.0.1"], "1.0.28", None,
+                                [f"ced={ced_notes}", f"cevcd={ced_notes}"])
+    for name in ("ced", "cevcd"):
+        _make_repository(world.home, world.origins, PACKAGES[name], _component_files(PACKAGES[name].repository))
+    state = NpmReleaseState(tmp_path / "state")
+    return state, _run(world, state, request.packages)
+
+
+def test_every_package_that_stops_is_recorded_and_reported(world, tmp_path, monkeypatch):
+    import threading
+    state, run = _two_packages(world, tmp_path)
+    route = _route(world, state)
+    together = threading.Barrier(2)
+
+    def prepare(definition, record, _run):
+        together.wait(timeout=10)
+        raise NpmReleaseError(f"{definition.id} cannot be prepared")
+
+    route._prepare = prepare
+    with pytest.raises(NpmReleaseError) as raised:
+        route.drive(run)
+    assert "ced: ced cannot be prepared" in str(raised.value)
+    assert "cevcd: cevcd cannot be prepared" in str(raised.value)
+    stopped, _ = state.read()
+    assert {entry["package"] for entry in stopped["failures"]} == {"ced", "cevcd"}
+    assert stopped["failure"] == stopped["failures"][0]
+
+    from typer.testing import CliRunner
+
+    from org.metadatacenter import npm_release
+    monkeypatch.setenv("CEDAR_NPM_RELEASE_STATE_DIR", str(tmp_path / "state"))
+    shown = CliRunner().invoke(npm_release.app, ["status"]).output
+    assert "ced prepare: ced cannot be prepared" in shown
+    assert "cevcd prepare: cevcd cannot be prepared" in shown
+
+    # A run that goes on forgets why it stopped before.
+    del route._prepare
+    finished = route.drive(stopped)
+    assert finished["conclusion"] == "released"
+    assert not finished["failure"] and not finished["failures"]
+
+
+def test_a_wait_beside_a_failure_is_recorded_and_the_failure_is_raised(world, tmp_path):
+    state, run = _two_packages(world, tmp_path)
+    route = _route(world, state)
+
+    def prepare(definition, record, _run):
+        raise NpmReleaseWait("not yet") if definition.id == "ced" else NpmReleaseError("broken")
+
+    route._prepare = prepare
+    with pytest.raises(NpmReleaseError, match="^broken$"):
+        route.drive(run)
+    stopped, _ = state.read()
+    assert stopped["waiting"]["package"] == "ced" and stopped["failure"]["package"] == "cevcd"
+
+
+def test_an_interrupt_stops_the_packages_that_advance_on_their_own_threads(world, tmp_path):
+    import threading
+    state, run = _two_packages(world, tmp_path)
+    route = _route(world, state)
+    world._sleeper = None
+    waiting = threading.Event()
+    later = []
+
+    def prepare(definition, record, _run):
+        if definition.id == "ced":
+            waiting.wait(timeout=10)
+            raise KeyboardInterrupt  # What the main thread meets while it waits for this package.
+        waiting.set()
+        world.sleep(600)
+
+    route._prepare = prepare
+    route._gate = lambda definition, record, _run: later.append(definition.id)
+    with pytest.raises(KeyboardInterrupt):
+        route.drive(run)
+    assert later == []
+    stopped, _ = state.read()
+    assert not stopped["failures"] and all(not record["completed"] for record in stopped["packages"])
+
+
+@pytest.mark.parametrize("error", [
+    route_module.NpmPackageError("package.json is unreadable"), IndexError("list index out of range"),
+    FileNotFoundError("README.md"), json.JSONDecodeError("Expecting value", "", 0)])
+def test_a_file_a_stage_cannot_read_stops_the_run_with_a_record_of_it(world, tmp_path, error):
+    state, run = _model_run(world, tmp_path)
+    route = _route(world, state)
+
+    def prepare(*_arguments):
+        raise error
+
+    route._prepare = prepare
+    with pytest.raises(NpmReleaseError, match="model prepare could not read what it needs"):
+        route.drive(run)
+    assert type(error).__name__ in state.read()[0]["failure"]["detail"]
+
+
+def test_a_defect_in_the_route_is_recorded_before_it_is_raised(world, tmp_path):
+    state, run = _model_run(world, tmp_path)
+    route = _route(world, state)
+    route._prepare = lambda *_arguments: None + 1
+    with pytest.raises(TypeError):
+        route.drive(run)
+    assert state.read()[0]["failure"]["stage"] == "prepare"
+
+
+# Waiting for GitHub --------------------------------------------------------------------------
+
+
+COMMIT = "c" * 40
+
+
+def _actions(*runs):
+    return lambda repository, commit, **_: GithubCIProbe(repository, commit, tuple(
+        {"head_sha": COMMIT, "status": "completed", "event": "push", "html_url": f"https://ci/{row['id']}", **row}
+        for row in runs), 1)
+
+
+def _wait(world, tmp_path, probe, **kwargs):
+    lines = []
+    route = NpmReleaseRoute(world.home, world, NpmReleaseState(tmp_path / "state"), reporter=lines.append,
+                            ci_probe=probe, local_ci=lambda repository, commit: None, **kwargs)
+    route.report_lines = lines
+    return route, lambda: route._wait_for_runs(PACKAGES["model"], COMMIT, pull_request=None, label="development")
+
+
+def test_a_cancelled_run_is_answered_by_the_run_that_replaced_it(world, tmp_path):
+    _, wait = _wait(world, tmp_path, _actions(
+        {"id": 2, "name": "Test", "event": "pull_request", "conclusion": "success"},
+        {"id": 1, "name": "Test", "conclusion": "cancelled"},
+        {"id": 3, "name": "Train", "conclusion": "failure", "path": route_module.TRAIN_WORKFLOW_PATH}))
+    assert [run["id"] for run in wait()["runs"]] == [2]
+
+
+def test_a_workflow_whose_every_run_was_cancelled_is_not_passed_by_another(world, tmp_path):
+    _, wait = _wait(world, tmp_path, _actions(
+        {"id": 1, "name": "Test", "conclusion": "cancelled"},
+        {"id": 2, "name": "Lint", "conclusion": "success"}))
+    with pytest.raises(NpmReleaseWait, match="was cancelled, so it answers nothing for Test"):
+        wait()
+
+
+def test_a_refused_rerun_stops_at_once_rather_than_at_the_deadline(world, tmp_path):
+    probe = _actions({"id": 7, "name": "Test", "conclusion": "startup_failure", "run_attempt": 1})
+    _, wait = _wait(world, tmp_path, probe)
+    world.gh = lambda *args, check=True: Result(1, "", "HTTP 403: run cannot be rerun")
+    started = world.time
+    with pytest.raises(NpmReleaseWait, match=r"refused to rerun it \(HTTP 403: run cannot be rerun\).*https://ci/7"):
+        wait()
+    assert world.time - started < 20
+
+
+def test_a_run_github_keeps_failing_to_start_is_rerun_a_few_times_only(world, tmp_path):
+    attempts = iter([1, 1, 1, 2, 2, 3, 4, 5, 6, 7])
+    route, wait = _wait(world, tmp_path, lambda repository, commit, **_: _actions(
+        {"id": 7, "name": "Test", "conclusion": "startup_failure",
+         "run_attempt": next(attempts)})(repository, commit))
+    with pytest.raises(NpmReleaseWait, match="failed to start Test on cccccccc 4 times"):
+        wait()
+    assert world.reruns == ["7"] * route_module.CI_START_ATTEMPTS
+
+
+def test_the_first_poll_does_not_report_a_wait_of_five_minutes(world, tmp_path):
+    polls = []
+
+    def probe(repository, commit, **kwargs):
+        polls.append(commit)
+        running = len(polls) < 5
+        return _actions({"id": 1, "name": "Test", "status": "in_progress" if running else "completed",
+                         "conclusion": None if running else "success"})(repository, commit)
+
+    world.time = 100_000.0
+    route, wait = _wait(world, tmp_path, probe)
+    wait()
+    assert not any("waiting for development CI" in line for line in route.report_lines)
+
+
+# The advance of develop ----------------------------------------------------------------------
+
+
+def _publishing(world, results):
+    """Stand in for Nexus: each publish of a development package takes the next result."""
+    published = []
+    original = world.npm
+
+    def npm(cwd, *args, check=True):
+        if args[0] == "publish" and args[1].startswith("./"):
+            published.append(json.loads((Path(cwd) / args[1] / "package.json").read_text()))
+            result = next(results)
+            return result(published[-1]) if callable(result) else result
+        return original(cwd, *args, check=check)
+
+    world.npm = npm
+    world.environment.update(BMIR_NEXUS_USERNAME="releaser", BMIR_NEXUS_PASSWORD="secret")
+    return published
+
+
+def test_a_resumed_advance_builds_its_package_again_and_keeps_its_evidence(world, tmp_path):
+    """The stage directory holds the public package by then, which is not what Nexus takes."""
+    state, run = _model_run(world, tmp_path)
+    published = _publishing(world, iter([Result(1, "", "npm error 502 Bad Gateway"), Result(0, "+ done", "")]))
+    run["skipMechanicalDevelopmentChecks"] = True
+    with pytest.raises(NpmReleaseError, match="to Nexus failed"):
+        _route(world, state).drive(run)
+    checkout = world.home / PACKAGES["model"].repository
+    _write_json(checkout / "dist/package.json", {"name": "cedar-model-typescript-library", "version": "1.0.28"})
+    world.commands.clear()
+
+    posted = []
+    gh = world.gh
+
+    def attest(*args, check=True):
+        if args[:3] == ("api", "--method", "POST"):
+            posted.append(args)
+            return Result(0, "{}", "")
+        return gh(*args, check=check)
+
+    world.gh = attest
+    finished = _route(world, state).drive(state.read()[0])
+
+    evidence = finished["packages"][0]["evidence"]
+    assert [row["name"] for row in published] == [PACKAGES["model"].dev_name] * 2
+    assert world.commands.index(("npm", "ci")) < world.commands.index(("npm", "run", "test:package"))
+    assert evidence["develop"]["base"] == evidence["merge"]["commit"]
+    assert evidence["develop"]["paths"] == ["package-dist.json", "package-lock.json", "package.json"]
+    assert evidence["development-checks"]["mechanicalAdvance"] is True and len(posted) == 1
+
+
+def test_a_resumed_consumer_advance_records_the_model_it_returned_to(world, tmp_path):
+    _make_repository(world.home, world.origins, PACKAGES["cee"], _cee_files())
+    state = NpmReleaseState(tmp_path / "state")
+    request = parse_run_request(["cee@2.0.34"], ["cee@2.0.35"], "1.0.28", None, [f"cee={_notes(tmp_path)}"])
+    run = _run(world, state, request.packages)
+    route = _route(world, state)
+    push = route._push_advance
+    route._push_advance = lambda *args, **kwargs: (_ for _ in ()).throw(NpmReleaseError("origin is unreachable"))
+    with pytest.raises(NpmReleaseError, match="unreachable"):
+        route.drive(run)
+    route._push_advance = push
+    finished = route.drive(state.read()[0])
+    record = finished["packages"][0]
+    assert record["evidence"]["develop"]["modelPin"] == "1.0.28-dev.20261107.g06be587cca8c.t1858"
+    assert route._is_mechanical_develop_advance(PACKAGES["cee"], record)
+
+
+def test_a_development_package_ci_published_first_is_reused(world, tmp_path):
+    def lose_the_race(manifest):
+        stage = tmp_path / "ci"
+        _write_json(stage / "package.json", manifest)
+        world.registry[f"{manifest['name']}@{manifest['version']}"] = _tarball(stage)
+        return Result(1, "", "npm error code E403 cannot publish over the existing version")
+
+    state, run = _model_run(world, tmp_path)
+    _publishing(world, iter([lose_the_race]))
+    finished = _route(world, state).drive(run)
+    develop = finished["packages"][0]["evidence"]["develop"]
+    assert develop["devReused"] is True and develop["devPublished"] is False
+
+
+def test_an_all_digit_commit_is_named_as_npm_writes_it(world, tmp_path):
+    state, run = _model_run(world, tmp_path)
+    published = _publishing(world, iter([Result(0, "+ done", "")]))
+    real = world.git
+
+    def git_result(repository, *args, check=True):
+        if args[0] == "rev-parse" and args[1].startswith("--short"):
+            return "0900316"
+        return real(repository, *args, check=check)
+
+    world.git = git_result
+    finished = _route(world, state).drive(run)
+    stamped = [command[2] for command in world.commands if command[:2] == ("npm", "version")]
+    assert re.fullmatch(r"1\.0\.29-dev\.\d{8}\.900316", stamped[-1])
+    assert published[0]["version"].endswith(".900316")
+    assert finished["packages"][0]["evidence"]["develop"]["devVersion"] == published[0]["version"]
+
+
+# Preflight, continued ------------------------------------------------------------------------
+
+
+def test_preflight_refuses_a_named_development_model_nexus_does_not_serve(world, tmp_path):
+    _make_repository(world.home, world.origins, PACKAGES["cee"], _cee_files())
+    world.registry["cedar-model-typescript-library@1.0.28"] = _tarball_of("cedar-model-typescript-library", "1.0.28", tmp_path)
+    request = parse_run_request(["cee@2.0.34"], ["cee@2.0.35"], "1.0.28", "1.0.29-dev.20261201.abcdef1",
+                                [f"cee={_notes(tmp_path)}"])
+    preflight = NpmReleasePreflight(world.home, world)
+    assert preflight._package(request.packages[0], request)[1] == []
+    world.unreachable.add(route_module.nexus_tarball_url(
+        "@org.metadatacenter/cedar-model-typescript-library", "1.0.29-dev.20261201.abcdef1"))
+    _, findings = preflight._package(request.packages[0], request)
+    assert len(findings) == 1 and "Nexus does not serve the development model" in findings[0]
+
+
+@pytest.mark.parametrize("latest,refused", [
+    ("1.0.28-beta.1", False), ("1.0.29-beta.1", True), ("1.0.27", False), ("1.0.28+build.5", True)])
+def test_a_public_latest_that_is_a_prerelease_is_compared_rather_than_a_crash(world, tmp_path, latest, refused):
+    _make_repository(world.home, world.origins, PACKAGES["model"], _model_files())
+    view = world.npm_view
+    world.npm_view = lambda spec, registry: (
+        {"dist-tags": {"latest": latest}} if "@" not in spec[1:] else view(spec, registry))
+    request = parse_run_request(["model@1.0.28"], ["model@1.0.30"], None, None, [])
+    _, findings = NpmReleasePreflight(world.home, world)._package(request.packages[0], request)
+    assert any("would not be newer" in finding for finding in findings) is refused
+
+
+def test_a_file_the_preflight_cannot_read_is_a_finding(world, tmp_path):
+    files = {**_cee_files(), "package.json": "{"}
+    _make_repository(world.home, world.origins, PACKAGES["cee"], files)
+    request = parse_run_request(["cee@2.0.34"], ["cee@2.0.35"], "1.0.28", None, [f"cee={_notes(tmp_path)}"])
+    preflight = NpmReleasePreflight(world.home, world)
+    preflight._toolchain = lambda: []
+    findings, records = preflight.run(request)
+    assert any("cedar-embeddable-editor holds a file this cannot read" in finding for finding in findings)
+    assert records[0]["package"] == "cee"

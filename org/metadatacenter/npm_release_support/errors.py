@@ -11,3 +11,7 @@ class NpmReleaseWait(NpmReleaseError):
 
     The run stops without a failure, and `resume` asks again.
     """
+
+
+class NpmReleaseCancelled(NpmReleaseError):
+    """The operator interrupted the run, so a stage stopped where it was. The ledger records no failure."""

@@ -16,6 +16,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 from dataclasses import dataclass
@@ -66,6 +67,9 @@ def file_sha256(path: Path) -> str:
 
 def host() -> str:
     return socket.gethostname().split(".")[0]
+
+
+_REGISTRY_MARK = re.compile(r"\bregistry ([0-9a-f]{8})\b")
 
 
 def _registry_mark(digest: str) -> str:
@@ -150,13 +154,15 @@ def status_verdict(repository: str, revision: str, context: str, runner=subproce
 
     A status outlives the coverage it was posted under. With `registry_digest`, one that names
     another registry entry answers nothing, as a record made under another entry answers nothing.
+    One that names no entry is a release's attestation that a commit moves only versions and pins
+    on top of a tree already verified. It rests on that tree rather than on the registry.
     """
     newest, reason = newest_commit_status(github_name(repository), revision, context, runner=runner,
                                           environment=environment)
     if newest is None:
         return LocalVerdict("none", reason)
-    if registry_digest is not None and _registry_mark(registry_digest) not in (
-            newest.get("description") or ""):
+    named = _REGISTRY_MARK.search(newest.get("description") or "")
+    if registry_digest is not None and named and named[1] != registry_digest[:8]:
         return LocalVerdict("none", f"the {context} status on {revision[:8]} was posted under an earlier "
                                     "registry entry; run local CI again", "status")
     if newest.get("state") == "success":

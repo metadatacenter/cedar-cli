@@ -14,6 +14,7 @@ from org.metadatacenter.npm_release_support.requests import parse_run_request, r
 from org.metadatacenter.npm_release_support.route import ABANDONABLE_BEFORE, PACKAGE_STAGES, NpmReleaseRoute
 from org.metadatacenter.npm_release_support.state import NpmReleaseState, now
 from org.metadatacenter.npm_release_support.tools import Tools
+from org.metadatacenter.release_support.errors import ReleaseError
 from org.metadatacenter.release_support.output import console
 from org.metadatacenter.release_support.state import ReleaseState
 from org.metadatacenter.release_support.toolchain import ToolchainResolver
@@ -51,11 +52,16 @@ def _context() -> tuple[Path, Tools]:
 
 
 def _platform_release_active() -> bool:
-    try:
-        current = ReleaseState().read_current()
-    except Exception:
+    """Whether a platform release is under way. One whose record cannot be read may well be."""
+    state = ReleaseState()
+    if not state.current_path.exists():
         return False
-    return not current.get("concludedAt")
+    try:
+        return not state.read_current().get("concludedAt")
+    except (ReleaseError, OSError, AttributeError) as error:
+        raise NpmReleaseError(
+            f"cannot tell whether a platform release is active: {error}; repair its record, then "
+            "resume") from error
 
 
 def _refresh_baselines(repositories: list[str]) -> int:
@@ -256,9 +262,8 @@ def status():
         nxt = next((stage for stage in PACKAGE_STAGES if stage not in record["completed"]), None)
         _say(f"{definition.public_name}@{record['version']}: {done}/{len(PACKAGE_STAGES)} stages"
              + (f", next {nxt}" if nxt else ", complete"))
-    for key, label in (("failure", "Stopped"), ("waiting", "Waiting")):
-        if run.get(key):
-            item = run[key]
+    for key, every, label in (("failure", "failures", "Stopped"), ("waiting", "waits", "Waiting")):
+        for item in (run.get(every) or [run[key]]) if run.get(key) else ():
             _say(f"{label}:  {item['package']} {item['stage']}: {item['detail']}")
 
 

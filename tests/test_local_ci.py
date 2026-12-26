@@ -672,6 +672,15 @@ def test_a_status_posted_under_an_earlier_registry_entry_answers_for_nothing(tmp
     assert answer.state == "none" and "earlier registry entry" in answer.detail
 
 
+def test_a_release_attestation_names_no_registry_entry_and_still_answers(tmp_path):
+    """It says that a commit moves only versions on top of a verified tree, whatever the registry holds."""
+    gh = FakeGh([{"context": "cedar/local-ci", "state": "success", "updated_at": "2026-11-10T10:00:00Z",
+                  "description": "mechanical 3.0.14-SNAPSHOT advance; verified via local cedar-project"}])
+    answer = evidence.verdict(tmp_path, "r", "d" * 40, registry=PUBLISHING_REGISTRY, runner=gh,
+                              environment={"CEDAR_LOCAL_CI_DIR": str(tmp_path)})
+    assert answer.green and answer.source == "status"
+
+
 def test_two_runs_that_record_one_commit_at_once_leave_a_whole_record(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     environment = {"CEDAR_LOCAL_CI_DIR": str(tmp_path)}

@@ -29,7 +29,12 @@ from org.metadatacenter.github_ci import (
     unanswered_workflows,
 )
 from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
-from org.metadatacenter.npm_package import NpmPackageError, inspect_tarball, pack_and_inspect
+from org.metadatacenter.npm_package import (
+    NpmPackageError,
+    commit_identifier,
+    inspect_tarball,
+    pack_and_inspect,
+)
 from org.metadatacenter.npm_release_support.definitions import (
     MODEL_DEV_NAME,
     MODEL_PUBLIC_NAME,
@@ -46,7 +51,11 @@ from org.metadatacenter.npm_release_support.edits import (
     published_manifest_name,
     stamp_load_trace,
 )
-from org.metadatacenter.npm_release_support.errors import NpmReleaseError, NpmReleaseWait
+from org.metadatacenter.npm_release_support.errors import (
+    NpmReleaseCancelled,
+    NpmReleaseError,
+    NpmReleaseWait,
+)
 from org.metadatacenter.npm_release_support.state import NpmReleaseState, now
 from org.metadatacenter.npm_release_support.tools import Tools, sha256
 
@@ -77,6 +86,9 @@ REPREPARED_STAGES = ("gate", "commit", "push", "pull-request", "checks")
 RUN_STAGES = ("baselines",)
 CI_POLL_SECONDS = 30
 CI_TIMEOUT_SECONDS = 3 * 3600
+CI_REPORT_SECONDS = 300
+# How often one run is rerun when GitHub keeps failing to start it, before the operator is asked.
+CI_START_ATTEMPTS = 3
 REGISTRY_DELAYS = (2, 3, 5, 5, 10, 10, 15, 15, 30, 30, 45, 60, 60, 60, 60)
 _EMBEDDED_PACKAGE_MARKERS = (
     '"devDependencies"',
@@ -162,9 +174,9 @@ class NpmReleaseRoute:
         When the TypeScript model library is part of the run, it runs through `verify` first so
         npmjs serves it to downstream packages. Afterwards, its tail stages (`tag`..`development-checks`)
         and any independent components (`cee`, `ced`, `cevcd`) run concurrently in separate checkouts.
+        One package's failure leaves the others to go as far as they can, and every failure is kept.
         """
-        run["failure"] = None
-        run["waiting"] = None
+        self._clear_stops(run)
         self.state.save(run)
         self._attach_worker_pool()
         records = list(run["packages"])
@@ -179,24 +191,7 @@ class NpmReleaseRoute:
             if any(s not in record["completed"] for s in PACKAGE_STAGES):
                 work.append((record, PACKAGE_STAGES))
         if self.parallel and len(work) > 1:
-            errors: list[NpmReleaseError] = []
-            waits: list[NpmReleaseWait] = []
-            with ThreadPoolExecutor(max_workers=len(work)) as pool:
-                futures = [
-                    pool.submit(self._drive_record_stages, run, record, stages)
-                    for record, stages in work
-                ]
-                for future in futures:
-                    try:
-                        future.result()
-                    except NpmReleaseWait as wait:
-                        waits.append(wait)
-                    except NpmReleaseError as error:
-                        errors.append(error)
-            if errors:
-                raise errors[0]
-            if waits:
-                raise waits[0]
+            self._drive_together(run, work)
         else:
             for record, stages in work:
                 self._drive_record_stages(run, record, stages)
@@ -207,6 +202,52 @@ class NpmReleaseRoute:
         self.state.conclude(run, "released")
         return run
 
+    def _drive_together(self, run: dict, work: list[tuple[dict, tuple[str, ...]]]) -> None:
+        errors: dict[str, NpmReleaseError] = {}
+        waits: dict[str, NpmReleaseWait] = {}
+        unexpected: list[Exception] = []
+        with ThreadPoolExecutor(max_workers=len(work)) as pool:
+            futures = {
+                record["package"]: pool.submit(self._drive_record_stages, run, record, stages)
+                for record, stages in work
+            }
+            try:
+                for package, future in futures.items():
+                    try:
+                        future.result()
+                    except NpmReleaseWait as wait:
+                        waits[package] = wait
+                    except NpmReleaseError as error:
+                        errors[package] = error
+                    except Exception as error:
+                        unexpected.append(error)
+            except BaseException:
+                # The interrupt reached this thread alone. Leaving the pool waits for its workers,
+                # each of which would otherwise carry its package on through the release.
+                self.tools.cancel()
+                raise
+        if unexpected:
+            raise unexpected[0]
+        for stops in (errors, waits):
+            if len(stops) == 1:
+                raise next(iter(stops.values()))
+            if stops:
+                kind = NpmReleaseError if stops is errors else NpmReleaseWait
+                raise kind("; ".join(f"{package}: {stop}" for package, stop in stops.items()))
+
+    @staticmethod
+    def _clear_stops(run: dict) -> None:
+        run.update(failure=None, waiting=None, failures=[], waits=[])
+
+    def _record_stop(self, run: dict, package: str, stage: str, stop: Exception) -> None:
+        """Keep every package's reason to stop, and the first under the key older ledgers used."""
+        first, every = ("waiting", "waits") if isinstance(stop, NpmReleaseWait) else ("failure", "failures")
+        entry = {"package": package, "stage": stage, "detail": str(stop) or type(stop).__name__, "at": now()}
+        with self._lock:
+            run.setdefault(every, []).append(entry)
+            run[first] = run.get(first) or entry
+            self.state.save(run)
+
     def _run_stage(self, run: dict, record: dict, stage: str, action) -> None:
         label = record.get("package", "run")
         self.report(f"{label}: {stage}")
@@ -216,15 +257,19 @@ class NpmReleaseRoute:
             self.state.save(run)
         try:
             evidence = action()
-        except NpmReleaseWait as wait:
-            with self._lock:
-                run["waiting"] = {"package": label, "stage": stage, "detail": str(wait), "at": now()}
-                self.state.save(run)
+        except NpmReleaseCancelled:
             raise
         except NpmReleaseError as error:
-            with self._lock:
-                run["failure"] = {"package": label, "stage": stage, "detail": str(error), "at": now()}
-                self.state.save(run)
+            self._record_stop(run, label, stage, error)
+            raise
+        except (NpmPackageError, OSError, ValueError, LookupError) as error:
+            # A file, a tarball or an answer that does not hold what the stage reads from it.
+            stop = NpmReleaseError(f"{label} {stage} could not read what it needs: "
+                                   f"{type(error).__name__}: {error}")
+            self._record_stop(run, label, stage, stop)
+            raise stop from error
+        except Exception as error:
+            self._record_stop(run, label, stage, error)
             raise
         with self._lock:
             record.setdefault("evidence", {})[stage] = {**(evidence or {}), "completedAt": now()}
@@ -443,6 +488,7 @@ class NpmReleaseRoute:
             self.report(f"  waiting for another package's local CI before running {label} CI")
             self._local_ci_lock.acquire()
         try:
+            self.tools.refuse_if_cancelled()
             self.report(f"  running {label} CI locally on {commit[:8]}")
             outcome = self.local_ci(definition.repository, commit)
         finally:
@@ -457,44 +503,76 @@ class NpmReleaseRoute:
                                                    "detail": outcome.detail,
                                                    "status": outcome.status}}
         self.report(f"  local CI does not cover {definition.repository}; waiting for GitHub")
-        from org.metadatacenter.local_ci.gates import github_failed_to_start, rerun
-        reruns: set = set()
-        deadline = self.tools.clock() + self.ci_timeout_seconds
-        last_report = 0.0
+        return self._wait_for_github(definition, commit, pull_request=pull_request, label=label)
+
+    def _rerun_unstarted(self, definition: NpmPackage, commit: str, runs: list[dict], reruns: dict) -> None:
+        """Ask GitHub once more for each run it failed to start, or stop when asking cannot help.
+
+        `reruns` holds the attempts already answered. GitHub reports the old attempt for a moment
+        after it accepts a rerun, so the same attempt is not asked for twice.
+        """
+        from org.metadatacenter.local_ci.gates import rerun
+        for run in runs:
+            asked = reruns.setdefault(run.get("id"), set())
+            if run.get("run_attempt") in asked:
+                continue
+            name = f"{run.get('name')} on {commit[:8]}"
+            if len(asked) >= CI_START_ATTEMPTS:
+                raise NpmReleaseWait(
+                    f"GitHub failed to start {name} {len(asked) + 1} times; rerun it once Actions "
+                    f"recovers, then resume: {run_url(run)}")
+            asked.add(run.get("run_attempt"))
+            refusal = rerun(definition.repository, run.get("id"),
+                            runner=self._gh_command, environment=self.tools.environment)
+            if refusal:
+                raise NpmReleaseWait(
+                    f"GitHub failed to start {name} and refused to rerun it ({refusal}); rerun it "
+                    f"there, then resume: {run_url(run)}")
+            self.report(f"  GitHub failed to start {name}; rerunning it")
+
+    def _wait_for_github(self, definition: NpmPackage, commit: str, *, pull_request: int | None,
+                         label: str) -> dict:
+        from org.metadatacenter.local_ci.gates import github_failed_to_start
+        reruns: dict = {}
+        started = last_report = self.tools.clock()
+        deadline = started + self.ci_timeout_seconds
         while True:
             try:
                 probe = self.ci_probe(definition.repository, commit, environment=self.tools.environment,
                                       sleeper=self.tools.sleep)
             except GithubCIProbeError as error:
                 raise NpmReleaseError(str(error)) from error
-            runs = [run for run in probe.runs if run.get("head_sha") == commit]
-            push_runs = [run for run in runs if run.get("event") == "push"]
+            known = [run for run in probe.runs
+                     if isinstance(run, dict) and run.get("head_sha") == commit
+                     and run.get("path") != TRAIN_WORKFLOW_PATH]
+            # A cancelled run says nothing about the code. Another run of its workflow answers.
+            runs = finished_runs(known)
+            push_runs = [run for run in known if run.get("event") == "push"]
             failed = [run for run in runs if run.get("status") == "completed"
                       and run.get("conclusion") not in GREEN_CONCLUSIONS]
             unstarted = [run for run in failed if github_failed_to_start(
                 definition.repository, run, runner=self._gh_command,
                 environment=self.tools.environment)]
-            for run in unstarted:
-                if run.get("id") not in reruns:
-                    reruns.add(run.get("id"))
-                    refusal = rerun(definition.repository, run.get("id"),
-                                    runner=self._gh_command, environment=self.tools.environment)
-                    self.report(f"  GitHub failed to start {run.get('name')} on {commit[:8]}; "
-                                + (f"its rerun was refused: {refusal}" if refusal else "rerunning it"))
             failed = [run for run in failed if run not in unstarted]
             if failed:
                 detail = "; ".join(f"{run.get('name')} {run.get('conclusion')} {run_url(run)}" for run in failed)
                 raise NpmReleaseError(f"{definition.repository} {label} {commit[:8]} failed CI: {detail}")
+            self._rerun_unstarted(definition, commit, unstarted, reruns)
             pending = [run for run in runs if run.get("status") != "completed"] + unstarted
+            cancelled = unanswered_workflows(known)
+            if cancelled and not pending:
+                raise NpmReleaseWait(
+                    f"{definition.repository} CI on {commit[:8]} was cancelled, so it answers nothing for "
+                    f"{', '.join(cancelled)}; rerun it on GitHub, then resume")
             rollup, rollup_pending = self._inspect_pr_rollup(definition, commit, pull_request)
-            if push_runs and not pending and not rollup_pending:
+            if push_runs and not cancelled and not pending and not rollup_pending:
                 return self._actions_result(commit, runs, rollup)
             remaining = deadline - self.tools.clock()
             if remaining <= 0:
                 raise NpmReleaseWait(
                     f"{definition.repository} CI on {commit[:8]} is still running; "
                     "resume once it finishes")
-            if self.tools.clock() - last_report >= 300:
+            if self.tools.clock() - last_report >= CI_REPORT_SECONDS:
                 names = ", ".join(sorted({str(run.get("name")) for run in pending})) or "not yet indexed"
                 self.report(f"  waiting for {label} CI on {commit[:8]}: {names}")
                 last_report = self.tools.clock()
@@ -564,7 +642,7 @@ class NpmReleaseRoute:
             evidence.pop(stage, None)
         record["completed"] = [stage for stage in completed if stage not in ("pull-request", "checks")]
         record["stage"] = None
-        run["failure"] = None
+        self._clear_stops(run)
         return [f"{definition.repository}: releases develop {remote[:8]}, gated again, in place of "
                 f"{previous[:8]}"] + [f"  {line}" for line in commits]
 
@@ -986,7 +1064,8 @@ class NpmReleaseRoute:
         for candidate in (remote, head):
             if (self.tools.git(repository, "log", "-1", "--format=%s", candidate) == message
                     and self.tools.git_result(repository, "merge-base", "--is-ancestor", merge, candidate).returncode == 0):
-                return self._push_advance(definition, record, candidate, run)
+                return {**self._advance_evidence(definition, candidate),
+                        **self._push_advance(definition, record, candidate, run)}
         dirty = self._dirty(repository)
         stray = sorted(set(dirty) - self._allowed_paths(definition))
         if stray:
@@ -1012,7 +1091,7 @@ class NpmReleaseRoute:
         # builds, in UTC. That commit does not exist yet, so this string names the one below it.
         seconds = int(self.tools.git(repository, "show", "-s", "--format=%ct", "HEAD"))
         date = dt.datetime.fromtimestamp(seconds, dt.timezone.utc).strftime("%Y%m%d")
-        development_version = f"{record['nextBase']}-dev.{date}.{short}"
+        development_version = f"{record['nextBase']}-dev.{date}.{commit_identifier(short)}"
         log = self._logs(run, definition, "develop")
         self.tools.logged(["npm", "version", development_version, "--no-git-tag-version"], repository, log)
         evidence: dict = {"version": development_version, "base": head}
@@ -1039,10 +1118,37 @@ class NpmReleaseRoute:
         self.tools.git(repository, "add", "--", *changed)
         self.tools.git(repository, "commit", "-m", message)
         advance = self.tools.git(repository, "rev-parse", "HEAD")
-        return {**evidence, **self._push_advance(definition, record, advance, run), "paths": changed}
+        return {**evidence, **self._push_advance(definition, record, advance, run, built=True),
+                "paths": changed}
 
-    def _publish_dev_package(self, definition: NpmPackage, advance: str, run: dict) -> dict | None:
-        """Publish the Nexus `-dev` tarball matching `test.yml` directly after pushing `advance`."""
+    def _advance_evidence(self, definition: NpmPackage, advance: str) -> dict:
+        """What an advance commit made by an interrupted attempt would have recorded about itself.
+
+        The development checks read it to decide whether the commit moves only versions and pins.
+        """
+        git = self.tools.git
+        repository = self.repository(definition)
+        base = git(repository, "rev-parse", f"{advance}^")
+        evidence: dict = {"base": base,
+                          "paths": sorted(git(repository, "diff", "--name-only", base, advance).splitlines())}
+        pins = set()
+        for directory in definition.model_manifests:
+            path = "package.json" if directory == "." else f"{directory}/package.json"
+            manifest = json.loads(git(repository, "show", f"{advance}:{path}"))
+            pins.add(str((manifest.get("dependencies") or {}).get(MODEL_PUBLIC_NAME))
+                     .removeprefix(f"npm:{MODEL_DEV_NAME}@"))
+        if len(pins) == 1:
+            evidence["modelPin"] = pins.pop()
+        return evidence
+
+    def _publish_dev_package(self, definition: NpmPackage, advance: str, run: dict, *,
+                             built: bool = False) -> dict | None:
+        """Publish the Nexus `-dev` tarball matching `test.yml` directly after pushing `advance`.
+
+        `built` says this attempt has just staged the package from `advance`. Without it, whatever
+        the stage directory holds came from another commit, the public release's among them, so the
+        package is built again from the lock `advance` carries.
+        """
         if not definition.publishes_dev_package:
             return None
         credentials = environment_with_nexus_credentials(dict(self.tools.environment))
@@ -1053,23 +1159,28 @@ class NpmReleaseRoute:
         repository = self.repository(definition)
         if self.tools.git(repository, "rev-parse", "HEAD") != advance:
             self.tools.git(repository, "merge", "--ff-only", advance)
+        if self.tools.git(repository, "rev-parse", "HEAD") != advance:
+            self.report(f"  develop is ahead of {advance[:8]}, so its CI publishes the development package")
+            return None
         manifest = json.loads(self.tools.git(repository, "show", f"{advance}:package.json"))
         base = str(manifest.get("version") or "").split("-", 1)[0]
         seconds = int(self.tools.git(repository, "show", "-s", "--format=%ct", advance))
         date = dt.datetime.fromtimestamp(seconds, dt.timezone.utc).strftime("%Y%m%d")
         sha = self.tools.git(repository, "rev-parse", "--short=7", advance)
-        dev_version = f"{base}-dev.{date}.{sha}"
-        existing = self.tools.npm_view(f"{definition.dev_name}@{dev_version}", NEXUS_REGISTRY)
-        if existing is not None:
-            return {
-                "devPackage": f"{definition.dev_name}@{dev_version}",
-                "devVersion": dev_version,
-                "devPublished": False,
-                "devReused": True,
-            }
+        dev_version = f"{base}-dev.{date}.{commit_identifier(sha)}"
+        reused = {
+            "devPackage": f"{definition.dev_name}@{dev_version}",
+            "devVersion": dev_version,
+            "devPublished": False,
+            "devReused": True,
+        }
+        if self.tools.npm_view(f"{definition.dev_name}@{dev_version}", NEXUS_REGISTRY) is not None:
+            return reused
         stage_manifest_path = repository / definition.stage_directory / "package.json"
-        if not stage_manifest_path.is_file():
+        if not built or not stage_manifest_path.is_file():
             log = self._logs(run, definition, "develop")
+            for directory in definition.installs:
+                self.tools.logged(["npm", "ci"], repository if directory == "." else repository / directory, log)
             for command in definition.development_check:
                 self.tools.logged(list(command), repository, log)
         stage_manifest = json.loads(stage_manifest_path.read_text(encoding="utf-8"))
@@ -1092,15 +1203,22 @@ class NpmReleaseRoute:
                     f"//nexus.bmir.stanford.edu/repository/npm-cedar/:_password={encoded}\n"
                     "//nexus.bmir.stanford.edu/repository/npm-cedar/:always-auth=true\n"
                 )
-            self.tools.npm(
+            result = self.tools.npm(
                 repository,
                 "publish", f"./{definition.stage_directory}",
                 "--tag", "dev",
                 f"--userconfig={userconfig}",
                 f"--registry={NEXUS_REGISTRY}",
+                check=False,
             )
         finally:
             Path(userconfig).unlink(missing_ok=True)
+        if result.returncode:
+            # The repository's own CI publishes the same version from the same push.
+            if self.tools.npm_view(f"{definition.dev_name}@{dev_version}", NEXUS_REGISTRY) is not None:
+                return reused
+            raise NpmReleaseError(
+                f"npm publish {definition.dev_name}@{dev_version} to Nexus failed: {result.detail}")
         self.report(f"  published {definition.dev_name}@{dev_version} to Nexus from {advance[:8]}")
         return {
             "devPackage": f"{definition.dev_name}@{dev_version}",
@@ -1109,7 +1227,7 @@ class NpmReleaseRoute:
         }
 
     def _push_advance(self, definition: NpmPackage, record: dict, advance: str,
-                      run: dict | None = None) -> dict:
+                      run: dict | None = None, *, built: bool = False) -> dict:
         repository = self.repository(definition)
         remote = self._remote_ref(repository, "refs/heads/develop")
         if remote != advance:
@@ -1123,7 +1241,7 @@ class NpmReleaseRoute:
         manifest = json.loads(self.tools.git(repository, "show", f"{advance}:package.json"))
         result: dict = {"commit": advance, "version": manifest.get("version")}
         if run is not None:
-            dev_info = self._publish_dev_package(definition, advance, run)
+            dev_info = self._publish_dev_package(definition, advance, run, built=built)
             if dev_info:
                 result.update(dev_info)
         return result

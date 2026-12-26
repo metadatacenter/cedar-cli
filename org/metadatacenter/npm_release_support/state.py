@@ -6,11 +6,11 @@ import copy
 import datetime as dt
 import fcntl
 import json
-import os
 from pathlib import Path
 import threading
 
 from org.metadatacenter.npm_release_support.errors import NpmReleaseError
+from org.metadatacenter.util import atomic_file
 from org.metadatacenter.util.InvocationContext import invocation_environment
 
 SCHEMA_VERSION = 1
@@ -18,10 +18,6 @@ SCHEMA_VERSION = 1
 
 def now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-
-
-def _json_bytes(value: dict) -> bytes:
-    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
 
 
 class NpmReleaseState:
@@ -68,19 +64,35 @@ class NpmReleaseState:
     @staticmethod
     def _write(path: Path, value: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(f"{path.suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
-        temporary.write_bytes(_json_bytes(value))
-        temporary.replace(path)
+        # The ledger is the only record of what is already public, so it has to survive a power loss.
+        atomic_file.write_json(path, value, durable=True, indent=2, sort_keys=True)
+
+    @staticmethod
+    def _read(path: Path, what: str) -> dict:
+        try:
+            value = json.loads(path.read_bytes())
+        except (OSError, ValueError) as error:
+            raise NpmReleaseError(f"invalid npm release {what} at {path}") from error
+        if not isinstance(value, dict):
+            raise NpmReleaseError(f"invalid npm release {what} at {path}")
+        return value
 
     def active(self) -> dict | None:
-        """The pointer to the run in progress, or None when the last run has concluded."""
+        """The pointer to the run in progress, or None when the last run has concluded.
+
+        The ledger is concluded before the pointer to it, so an interruption between the two leaves
+        a pointer that still names the run as active. The ledger answers then.
+        """
         if not self.current_path.exists():
             return None
+        current = self._read(self.current_path, "state")
+        if current.get("concludedAt"):
+            return None
         try:
-            current = json.loads(self.current_path.read_bytes())
-        except json.JSONDecodeError as error:
-            raise NpmReleaseError(f"invalid npm release state at {self.current_path}") from error
-        return None if current.get("concludedAt") else current
+            ledger = self._read(Path(current.get("ledger", "")), "ledger")
+        except NpmReleaseError:
+            return current
+        return None if ledger.get("concludedAt") else current
 
     def start(self, run: dict) -> Path:
         active = self.active()
@@ -103,23 +115,19 @@ class NpmReleaseState:
     def read(self, *, include_concluded: bool = False) -> tuple[dict, Path]:
         if not self.current_path.exists():
             raise NpmReleaseError("there is no npm release run")
-        try:
-            current = json.loads(self.current_path.read_bytes())
-        except json.JSONDecodeError as error:
-            raise NpmReleaseError(f"invalid npm release state at {self.current_path}") from error
-        if current.get("concludedAt") and not include_concluded:
-            raise NpmReleaseError(
-                f"npm release run {current['run']} concluded as {current.get('conclusion')}; "
-                "there is nothing to resume")
+        current = self._read(self.current_path, "state")
         path = Path(current.get("ledger", ""))
         if path.parent.resolve() != (self.root / "runs").resolve() or not path.is_file():
             raise NpmReleaseError(f"the active npm release ledger is missing or misplaced: {path}")
-        try:
-            run = json.loads(path.read_bytes())
-        except json.JSONDecodeError as error:
-            raise NpmReleaseError(f"invalid npm release ledger at {path}") from error
+        run = self._read(path, "ledger")
         if run.get("id") != current.get("run"):
             raise NpmReleaseError("the npm release pointer and its ledger disagree")
+        # Either record of the conclusion settles it, since an interruption can leave only the first.
+        concluded = run if run.get("concludedAt") else current
+        if concluded.get("concludedAt") and not include_concluded:
+            raise NpmReleaseError(
+                f"npm release run {run['id']} concluded as {concluded.get('conclusion')}; "
+                "there is nothing to resume")
         return run, path
 
     def save(self, run: dict) -> None:
@@ -131,7 +139,7 @@ class NpmReleaseState:
             run["concludedAt"] = now()
             run["conclusion"] = conclusion
             self.save(run)
-            current = json.loads(self.current_path.read_bytes())
+            current = self._read(self.current_path, "state")
             current["concludedAt"] = run["concludedAt"]
             current["conclusion"] = conclusion
             self._write(self.current_path, current)
