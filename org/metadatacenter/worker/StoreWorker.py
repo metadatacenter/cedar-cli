@@ -1,13 +1,14 @@
 import json
 import shutil
 from typing import Dict, List, Optional
+from urllib.parse import quote
 
 from rich.console import Console
 from rich.table import Table
 
-from org.metadatacenter.util.GlobalContext import GlobalContext
+from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.ModeManager import ModeManager
-from org.metadatacenter.util.ProcessRunner import run_shell
+from org.metadatacenter.util.ProcessRunner import run_process
 from org.metadatacenter.worker.Worker import Worker
 
 console = Console()
@@ -15,16 +16,22 @@ console = Console()
 # As artifactServer.collections in cedar-main.yml names them
 ARTIFACT_COLLECTIONS = ["templates", "template-elements", "template-fields", "template-instances", "value-constraints"]
 
+# The variable that hands the store's address, and the password in it, to the Mongo shell. A command
+# line can be read by every user of the host; a process's environment cannot.
+STORE_URI_VARIABLE = "CEDAR_STORE_CHECK_URI"
+
 # Written for both the modern shell and the legacy one, so a host carrying either can answer:
 # ES5 only, and one tab-separated line per collection.
 PROBE_SCRIPT = """
+var address = typeof process === "undefined" ? _getEnv("%s") : process.env["%s"];
+var store = connect(address);
 var names = %s;
 for (var i = 0; i < names.length; i++) {
   var name = names[i];
   var unique = false;
   var indexes;
   try {
-    indexes = db[name].getIndexes();
+    indexes = store.getCollection(name).getIndexes();
   } catch (error) {
     // MongoDB raises NamespaceNotFound for an installation predating this collection.
     if (error.code !== 26 && error.codeName !== "NamespaceNotFound") { throw error; }
@@ -35,7 +42,7 @@ for (var i = 0; i < names.length; i++) {
     if (indexes[j].key && Object.keys(indexes[j].key).length === 1 &&
         indexes[j].key["@id"] && indexes[j].unique && !indexes[j].partialFilterExpression) { unique = true; }
   }
-  print(name + "\\t" + db[name].count() + "\\t" + (unique ? "unique" : "missing"));
+  print(name + "\\t" + store.getCollection(name).count() + "\\t" + (unique ? "unique" : "missing"));
 }
 """
 
@@ -79,8 +86,8 @@ class StoreWorker(Worker):
         # The app user is created in the application database, so it is also the authentication
         # database and needs no authSource
         uri = "mongodb://{user}:{password}@{host}:{port}/cedar".format(
-            user=environment["CEDAR_MONGO_APP_USER_NAME"],
-            password=environment["CEDAR_MONGO_APP_USER_PASSWORD"],
+            user=quote(environment["CEDAR_MONGO_APP_USER_NAME"], safe=""),
+            password=quote(environment["CEDAR_MONGO_APP_USER_PASSWORD"], safe=""),
             host=environment["CEDAR_MONGO_HOST"],
             port=environment["CEDAR_MONGO_PORT"])
         return uri, []
@@ -113,13 +120,10 @@ class StoreWorker(Worker):
                 f"{', '.join(missing)}.[/red]")
             return 1
 
-        script = PROBE_SCRIPT % json.dumps(ARTIFACT_COLLECTIONS)
-        command = "{shell} {uri} --quiet --eval {script}".format(
-            shell=shell,
-            uri=_quote(uri),
-            script=_quote(script))
-        # Never echoed: the command line carries the store's password
-        run = runner or (lambda: run_shell(command, shell=GlobalContext.get_shell()))
+        script = PROBE_SCRIPT % (STORE_URI_VARIABLE, STORE_URI_VARIABLE, json.dumps(ARTIFACT_COLLECTIONS))
+        command = [shell, "--nodb", "--quiet", "--eval", script]
+        run = runner or (lambda: run_process(
+            command, env={**invocation_environment(), STORE_URI_VARIABLE: uri}))
         output = run()
         rows = cls._rows(list(output))
 
@@ -155,7 +159,3 @@ class StoreWorker(Worker):
 
         console.print("Every artifact collection carries its unique @id index.")
         return 0
-
-
-def _quote(value: str) -> str:
-    return "'" + value.replace("'", "'\"'\"'") + "'"

@@ -1,6 +1,7 @@
 """The artifact document store's unique @id indexes, as the check reports them."""
 import unittest
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 
 from org.metadatacenter.util.ProcessRunner import CommandOutput
 from org.metadatacenter.worker.StoreWorker import StoreWorker
@@ -81,8 +82,25 @@ class StoreCheckTest(unittest.TestCase):
         with patch.object(StoreWorker, "_shell", return_value=None):
             self.assertEqual(1, StoreWorker.check_stores(runner=lambda: PROVISIONED))
 
+    def test_the_password_travels_in_the_environment_and_never_on_the_command_line(self):
+        password = "p@ss:w/rd%'$(x)"
+        environment = {**ENVIRONMENT, "CEDAR_MONGO_APP_USER_PASSWORD": password}
+        with patch.object(StoreWorker, "_shell", return_value="/usr/bin/mongosh"), \
+                patch("org.metadatacenter.worker.StoreWorker.ModeManager.profile_environment",
+                      return_value=environment), \
+                patch("org.metadatacenter.worker.StoreWorker.run_process", return_value=PROVISIONED) as run:
+            self.assertEqual(0, StoreWorker.check_stores())
+        command = run.call_args.args[0]
+        uri = run.call_args.kwargs["env"]["CEDAR_STORE_CHECK_URI"]
+        self.assertEqual(["/usr/bin/mongosh", "--nodb", "--quiet", "--eval"], command[:4])
+        for argument in command:
+            self.assertNotIn(password, argument)
+            self.assertNotIn("mongodb://", argument)
+        self.assertEqual("mongodb://cedarMongoUser:p%40ss%3Aw%2Frd%25%27%24%28x%29@127.0.0.1:27017/cedar", uri)
+        self.assertEqual(password, unquote(urlsplit(uri).password))
+
     def test_the_probe_never_carries_the_password_into_its_output(self):
-        """The command line holds the URI; nothing the check prints may."""
+        """The shell is handed the URI; nothing the check prints may hold it."""
         with patch.object(StoreWorker, "_shell", return_value="mongosh"), \
                 patch("org.metadatacenter.worker.StoreWorker.ModeManager.profile_environment",
                       return_value=ENVIRONMENT), \

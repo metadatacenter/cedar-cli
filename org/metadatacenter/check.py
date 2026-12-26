@@ -237,8 +237,8 @@ def infrastructure():
     """Check all six servers' source pins across local train repositories, entirely offline."""
     from pathlib import Path
     from org.metadatacenter.infrastructure_pins import working_tree
-    from org.metadatacenter.util.InvocationContext import invocation_environment
-    errors = working_tree(Path(invocation_environment()["CEDAR_HOME"]))
+    from org.metadatacenter.util.Util import Util
+    errors = working_tree(Path(Util.check_cedar_home()))
     for error in errors:
         typer.echo(error, err=True)
     if errors:

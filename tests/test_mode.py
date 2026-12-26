@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ import cedar
 from org.metadatacenter import docker, native
 from org.metadatacenter.model.CedarMode import CedarMode
 from org.metadatacenter.model.CedarProfile import CedarProfile
+from org.metadatacenter.release_support.toolchain_manifest import TOOLCHAIN
 from org.metadatacenter.util.ModeManager import ModeError, ModeManager
 from org.metadatacenter.model.DockerDeploymentMode import DockerDeploymentMode
 from org.metadatacenter.worker.DockerWorker import DockerWorker
@@ -104,6 +106,15 @@ class ModeCommandTest(unittest.TestCase):
         self.assertEqual(1, result.exit_code, result.output)
         self.assertIn("runs no native applications", result.output)
         self.assertFalse(self.state_path.exists())
+
+    def test_a_recorded_docker_mode_adopts_no_native_profile_either(self):
+        self.state_path.write_text('{"mode": "docker"}\n', encoding="utf-8")
+
+        result = self.runner.invoke(cedar.app, ["mode", "docker", "--profile", "develop"])
+
+        self.assertEqual(1, result.exit_code, result.output)
+        self.assertIn("runs no native applications", result.output)
+        self.assertEqual({"mode": "docker"}, json.loads(self.state_path.read_text()))
 
     def test_mode_query_reports_unconfigured_state(self):
         result = self.runner.invoke(cedar.app, ["mode"])
@@ -400,8 +411,54 @@ class ModeRuntimeSafetyTest(unittest.TestCase):
         apply_profile.assert_not_called()
 
 
-if __name__ == "__main__":
-    unittest.main()
+class JavaHomeTest(unittest.TestCase):
+    """Native CEDAR runs on the declared JDK, never on whichever one the host offers instead."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def jdk(self, name, version):
+        home = self.root / name
+        (home / "bin").mkdir(parents=True)
+        (home / "bin" / "java").touch()
+        if version:
+            (home / "release").write_text(f'IMPLEMENTOR="Eclipse"\nJAVA_VERSION="{version}"\n')
+        return str(home)
+
+    def linux(self, environment):
+        with patch.object(ModeManager, "LINUX_JVM_ROOT", str(self.root / "jvm")), \
+             patch("org.metadatacenter.util.ModeManager.Path", side_effect=lambda *parts: (
+                 Path("/nonexistent") if parts == ("/usr/libexec/java_home",) else Path(*parts))):
+            return ModeManager.java_home(environment)
+
+    def test_macos_is_asked_to_fail_rather_than_offer_another_version(self):
+        major = TOOLCHAIN.java_major
+        answer = subprocess.CompletedProcess([], 1, stdout="", stderr="Unable to find any JVMs")
+        with patch("org.metadatacenter.util.ModeManager.Path.is_file", return_value=True), \
+             patch("org.metadatacenter.util.ModeManager.subprocess.run", return_value=answer) as run:
+            with self.assertRaisesRegex(ModeError, f"Java {major} is required"):
+                ModeManager.java_home({})
+        self.assertEqual(["/usr/libexec/java_home", "--failfast", "-v", str(major)], run.call_args.args[0])
+
+    def test_a_configured_jdk_of_another_version_gives_way_to_the_declared_one(self):
+        major = TOOLCHAIN.java_major
+        other = self.jdk("other", f"{major - 4}.0.9")
+        with self.assertRaisesRegex(ModeError, f"JAVA_HOME names Java {major - 4}"):
+            self.linux({"JAVA_HOME": other})
+        declared = self.jdk(f"jvm/java-{major}-openjdk", f"{major}.0.2")
+        self.assertEqual(declared, self.linux({"JAVA_HOME": other}))
+
+    def test_a_configured_jdk_of_the_declared_or_an_unstated_version_is_kept(self):
+        major = TOOLCHAIN.java_major
+        self.jdk(f"jvm/java-{major}-openjdk", f"{major}.0.2")
+        for name, version in (("declared", f"{major}"), ("unstated", None)):
+            configured = self.jdk(name, version)
+            self.assertEqual(configured, self.linux({"JAVA_HOME": configured}))
+
+    def test_a_java_8_release_file_names_8(self):
+        self.assertEqual(8, ModeManager.java_major(self.jdk("eight", "1.8.0_402")))
 
 
 class NativeProfileTest(unittest.TestCase):
@@ -491,3 +548,7 @@ class NativeProfileTest(unittest.TestCase):
                 ModeManager.require_profile()
 
         self.assertIn("mode native --profile develop|server", str(refused.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

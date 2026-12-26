@@ -1,3 +1,8 @@
+import contextlib
+import io
+import shutil
+import stat
+import subprocess
 import unittest
 import os
 import tempfile
@@ -203,6 +208,34 @@ class CertificateTargetsTest(unittest.TestCase):
             self.assertEqual(7, returncode)
             self.assertEqual("existing key", Path(ca_home, "ca.key").read_text())
             self.assertEqual("existing certificate", Path(ca_home, "ca.crt").read_text())
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+    @patch("org.metadatacenter.worker.CertificateWorker.GlobalContext.subdomains")
+    def test_generated_keys_are_private_and_open_with_an_awkward_password(self, subdomains):
+        """Real OpenSSL, because a password the shell splits or expands passes every mocked test."""
+        subdomains.map = SubdomainsFactory.build_subdomains().map
+        password = "two words $HOME 'quoted'"
+        printed = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_home = Path(temp_dir, "ca")
+            environment = {**self.CA_ENVIRONMENT, "CEDAR_CA_PASSWORD": password,
+                           "CEDAR_CA_HOME": str(ca_home), "CEDAR_HOST": "metadatacenter.orgx"}
+            previous = os.umask(0o022)
+            try:
+                with patch.dict(os.environ, environment), contextlib.redirect_stdout(printed):
+                    CertificateWorker.setup()
+                    self.assertEqual(0, CertificateWorker.generate_ca() or 0)
+                    self.assertEqual(0, CertificateWorker.generate_domains(["workspace"]) or 0)
+            finally:
+                os.umask(previous)
+            keys = sorted(ca_home.rglob("*.key"))
+            self.assertEqual(["ca.key", "workspace.metadatacenter.orgx.key"], [key.name for key in keys])
+            self.assertEqual([0o600, 0o600], [stat.S_IMODE(key.stat().st_mode) for key in keys])
+            opened = subprocess.run(
+                ["openssl", "rsa", "-in", str(ca_home / "ca.key"), "-passin", "env:CA", "-check", "-noout"],
+                env={**os.environ, "CA": password}, capture_output=True, text=True)
+            self.assertEqual(0, opened.returncode, opened.stderr)
+        self.assertNotIn(password, printed.getvalue())
 
     @patch("org.metadatacenter.worker.CertificateWorker.GlobalContext.subdomains")
     def test_domains_refuse_to_overwrite_without_force(self, subdomains):

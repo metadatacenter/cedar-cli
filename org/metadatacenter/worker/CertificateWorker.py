@@ -188,10 +188,12 @@ class CertificateWorker(Worker):
         temp_key = ca_home / '.ca.key.tmp'
         temp_certificate = ca_home / '.ca.crt.tmp'
         cls._remove_files((temp_key, temp_certificate))
+        # OpenSSL reads the password from the environment itself. On a command line it would be
+        # visible to every user of the host, and split or expanded by the shell.
         command = (
-            f"openssl genrsa -des3 -passout pass:${{CEDAR_CA_PASSWORD}} -out {shlex.quote(temp_key.name)} 4096"
+            f"(umask 077 && openssl genrsa -des3 -passout env:CEDAR_CA_PASSWORD -out {shlex.quote(temp_key.name)} 4096)"
             " && "
-            f"openssl req -new -x509 -days 3650 -passin pass:${{CEDAR_CA_PASSWORD}} "
+            "openssl req -new -x509 -days 3650 -passin env:CEDAR_CA_PASSWORD "
             f"-key {shlex.quote(temp_key.name)} -out {shlex.quote(temp_certificate.name)} "
             f"-config {shlex.quote(str(config.relative_to(ca_home)))}"
         )
@@ -203,6 +205,7 @@ class CertificateWorker(Worker):
         if result.returncode:
             cls._remove_files((temp_key, temp_certificate))
             return result.returncode
+        temp_key.chmod(0o600)
         os.replace(temp_key, key)
         os.replace(temp_certificate, certificate)
         return 0
@@ -248,14 +251,14 @@ class CertificateWorker(Worker):
             temp_certificate = cert_dir / f'.{subdomain_name}.crt.tmp'
             cls._remove_files((temp_key, temp_request, temp_certificate))
             command = (
-                f"openssl genrsa -out {shlex.quote(temp_key.name)} 2048"
+                f"(umask 077 && openssl genrsa -out {shlex.quote(temp_key.name)} 2048)"
                 " && "
                 f"openssl req -new -sha256 -key {shlex.quote(temp_key.name)} "
                 f"-out {shlex.quote(temp_request.name)} -config ../../configs/{shlex.quote(config_file_name)}"
                 " && "
                 f"openssl ca -batch -cert ../../ca.crt -keyfile ../../ca.key "
                 f"-in {shlex.quote(temp_request.name)} -out {shlex.quote(temp_certificate.name)} "
-                "-passin pass:$CEDAR_CA_PASSWORD -outdir ./ "
+                "-passin env:CEDAR_CA_PASSWORD -outdir ./ "
                 f"-config ../../configs/{shlex.quote(config_file_name)} -verbose -extensions v3_req"
             )
             result = Worker.execute_generic_shell_commands(
@@ -266,6 +269,7 @@ class CertificateWorker(Worker):
             if result.returncode:
                 cls._remove_files((temp_key, temp_request, temp_certificate))
                 return result.returncode
+            temp_key.chmod(0o600)
             os.replace(temp_key, key)
             os.replace(temp_request, request)
             os.replace(temp_certificate, certificate)

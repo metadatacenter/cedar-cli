@@ -11,6 +11,7 @@ import yaml
 
 from org.metadatacenter.release_support import toolchain_manifest
 from org.metadatacenter.release_support.toolchain_check import DOCKER_PIN_NAMES, OPENSEARCH_CONSUMERS, opensearch_source_pins
+from org.metadatacenter.util.InvocationContext import invocation_environment
 
 LOCK = "cedar-cli/org/metadatacenter/release_support/toolchain.json"
 PARENT = "cedar-parent/pom.xml"
@@ -276,7 +277,7 @@ def working_tree(home: Path):
             return None
 
     def capture(args):
-        result = subprocess.run(args, capture_output=True, text=True, check=False)
+        result = subprocess.run(args, capture_output=True, text=True, check=False, env=invocation_environment())
         return result.returncode, result.stdout, result.stderr
 
     train = "cedar-development/ops/build/build-train.json"
