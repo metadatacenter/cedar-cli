@@ -175,6 +175,14 @@ def _uv_python(root: Path, shims: Path, version: str, environment: dict, run: Ru
     return found.stdout.strip().splitlines()[-1]
 
 
+def _points_at(link: Path, target: str) -> bool:
+    """Whether `link` is a link to `target`. macOS refuses to read one that is being replaced."""
+    try:
+        return os.readlink(link) == target
+    except OSError:
+        return False
+
+
 def _link(link: Path, target: str) -> None:
     """Point `link` at `target` in one step, under a name no concurrent command shares."""
     temporary = link.with_name(f".{link.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.new")
@@ -206,7 +214,7 @@ def provision_python(cedar_home: str | Path, environment: dict, *,
         shims.mkdir(parents=True, exist_ok=True)
         for name in ("python3", "python"):
             link = shims / name
-            if not (link.is_symlink() and os.readlink(link) == interpreter):
+            if not _points_at(link, interpreter):
                 _link(link, interpreter)
     except OSError as error:
         raise ToolProvisionError(f"Python {version} could not be linked under {shims}: {error}") from error

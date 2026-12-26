@@ -7,6 +7,7 @@ import subprocess
 import tarfile
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import typer
@@ -283,6 +284,15 @@ def test_commands_that_link_python_at_once_do_not_collide(tmp_path):
         [shims] = set(pool.map(provision, range(200)))
     assert os.readlink(shims / "python3") in interpreters
     assert sorted(path.name for path in shims.iterdir()) == ["python", "python3"]
+
+
+def test_a_link_that_cannot_be_read_while_it_is_replaced_is_written_again(tmp_path, monkeypatch):
+    wanted = tool_provision.python_candidates(TOOLCHAIN.python_version)[0]
+    shims = tool_provision.provision_python(tmp_path, {}, exists=lambda path: path == wanted)
+    with monkeypatch.context() as patched:
+        patched.setattr(tool_provision.os, "readlink", Mock(side_effect=OSError(22, "Invalid argument")))
+        assert tool_provision.provision_python(tmp_path, {}, exists=lambda path: path == wanted) == shims
+    assert os.readlink(shims / "python3") == wanted
 
 
 def test_a_missing_npm_is_a_provisioning_failure(tmp_path):
