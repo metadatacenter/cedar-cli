@@ -2,14 +2,6 @@
 let testMode=false,testData=null,testView='attention',testCategory='all',testSearch='',testSelected=null,testPage=0,testMachine='',testLoad=0,testPending=0,testRender=0;
 const testEvidence=new Map();
 const testTitles={attention:'Recent failures',suites:'Latest suite runs',all:'All tests',history:'Run history'};
-function unpackTests(payload){
- if(payload.encoding!=='cedar-test-inventory-v1')return payload;
- const {inventory:data,values,schemas}=payload,fields=['source','machine','message','diagnostic','name','suite','command','run','at','origin','repository','category','status'];
- const record=packed=>{const r=Array.isArray(packed)?Object.fromEntries(schemas[packed[0]].map((key,n)=>[key,packed[1][n]])):packed;for(const field of fields)if(Object.hasOwn(r,field))r[field]=values[r[field]];if(r.attemptRecords)r.attemptRecords=r.attemptRecords.map(record);return r;};
- data.runs.forEach(record);data.suites.forEach(record);
- for(const t of data.tests){record(t);t.history=t.history.map(record);t.latest=t.history[t.latest];}
- return data;
-}
 async function loadTestEvidence(data,test){
  if(test.history)return test;
  const key=data.version+':'+test.id;
@@ -23,7 +15,7 @@ async function loadTestEvidence(data,test){
  return testEvidence.get(key);
 }
 function leaveTests(){testMode=false;testRender++;$('#test-monitor').hidden=true;$('#list').hidden=false;$('#detail').hidden=false;render();}
-async function openTests(refresh=false,quiet=false,current=false){if(quiet&&testPending)return;testMode=true;if(!quiet)testRender++;$('#list').hidden=true;$('#detail').hidden=true;$('#test-monitor').hidden=false;
+async function openTests(refresh=false,quiet=false,current=false,retried=false){if(quiet&&testPending)return;testMode=true;if(!quiet)testRender++;$('#list').hidden=true;$('#detail').hidden=true;$('#test-monitor').hidden=false;
  if(!quiet){
   $('#nav').innerHTML='<h2>Test monitor</h2>'+Object.entries(testTitles).map(([k,v])=>`<button class="entry ${testView===k?'on':''}" data-test-view="${k}">${v}</button>`).join('');
   $('#nav').querySelectorAll('[data-test-view]').forEach(b=>b.onclick=()=>{testView=b.dataset.testView;testSelected=null;testPage=0;openTests();});
@@ -38,14 +30,15 @@ async function openTests(refresh=false,quiet=false,current=false){if(quiet&&test
  }catch(e){if(!quiet)$('#test-monitor').textContent='Could not read test history: '+e.message;return;}finally{testPending--;}}
  if(quiet&&!changed){const sync=$('#test-sync-status');if(sync&&testData.sync?.lastSuccess)sync.textContent=`Shared history last synchronized ${new Date(testData.sync.lastSuccess).toLocaleString()}. ${testData.sync.pending||0} bundles awaiting upload.`;return;}
   const inspecting=$('#test-monitor details[open]')||$('#test-run-detail')?.textContent.trim();
-  if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))await renderTests();}
+  if(testMode&&(!quiet||(!inspecting&&!document.activeElement?.matches('#test-monitor input,#test-monitor select,#test-monitor textarea'))))await renderTests(false,retried);}
 // Refresh records first exchanges history with Nexus, then waits for an index of the evidence as it
 // now stands; every other read shows the last index while it is updated. The minute's quiet refresh
 // waits while the exchange holds testPending, so it cannot redraw the page underneath it.
 async function syncTests(){
  testPending++;$('#test-monitor').textContent='Synchronizing test history with Nexus…';
- try{await fetch('/api/test-sync',{method:'POST'});}catch(e){}finally{testPending--;}
- await openTests(true,false,true);
+ try{await fetch('/api/test-sync',{method:'POST',headers:{'Content-Type':'application/json'}});}catch(e){}finally{testPending--;}
+ // The exchange can take minutes. A person who has left the page meanwhile stays where they are.
+ if(testMode)await openTests(true,false,true);else testData=null;
 }
 function testResultKind(test){
  if(test.supersededBy)return 'retired';
@@ -68,7 +61,7 @@ function testNote(){
   +'“Not run since” marks a test that a later complete run of its suite no longer contains, because it was renamed or removed, or because it is reported only when it fails.'
   +(testView==='attention'?' Recent failures leaves those tests out.':'')+'</p>';
 }
-async function renderTests(revealSelection=false){
+async function renderTests(revealSelection=false,retried=false){
  const request=++testRender;
  const scroll=$('#test-monitor').scrollTop;
  const d=testData, match=r=>(testCategory==='all'||r.category===testCategory)&&[r.name,r.repository,r.suite,r.command,r.origin].join(' ').toLowerCase().includes(testSearch.toLowerCase());
@@ -92,11 +85,11 @@ async function renderTests(revealSelection=false){
  const start=testPage*100,pageRows=rows.slice(start,start+100);
  const selected=pageRows.find(t=>t.id===testSelected)||pageRows[0];testSelected=selected?.id;
  const paging=rows.length>100?`<p class="test-controls"><button id="test-prev" ${testPage===0?'disabled':''}>Previous 100</button><span>${start+1}–${Math.min(start+100,rows.length)} of ${rows.length} tests</span><button id="test-next" ${start+100>=rows.length?'disabled':''}>Next 100</button></p>`:'';
- content=(testView==='attention'?`<p id="test-attention-summary">${testAttentionSummary(rows)}</p>`:'')+testNote()+paging+table(['Test','Latest recorded result','Failed first attempts','Last 20 (newest → oldest)'],pageRows.map((t,n)=>`<tr class="${t.id===testSelected?'test-selected':''}"><td><button class="test-link" data-test-id="${t.id}">${start+n+1}. ${esc(t.name)}</button><br><span class="note">${esc(t.repository)} · ${esc(t.suite)}</span></td><td>${latest(t)}<br><span class="note">${host(t.latest)}</span></td><td>${t.failures}/${t.attempts}</td><td>${(t.recent||t.history.filter(h=>!h.retryOf).slice(0,20)).map(h=>status(h.status)).join(' ')}</td></tr>`));
+ content=(testView==='attention'?`<p id="test-attention-summary">${testAttentionSummary(rows)}</p>`:'')+testNote()+paging+table(['Test','Latest recorded result','Failed first attempts','Last 20 (newest → oldest)'],pageRows.map((t,n)=>`<tr class="${t.id===testSelected?'test-selected':''}"><td><button class="test-link" data-test-id="${esc(t.id)}">${start+n+1}. ${esc(t.name)}</button><br><span class="note">${esc(t.repository)} · ${esc(t.suite)}</span></td><td>${latest(t)}<br><span class="note">${host(t.latest)}</span></td><td>${t.failures}/${t.attempts}</td><td>${(t.recent||t.history.filter(h=>!h.retryOf).slice(0,20)).map(h=>status(h.status)).join(' ')}</td></tr>`));
  if(!rows.length)content+='<p class="empty">No recorded tests match these filters.</p>';
  let history=[];
- if(selected){try{history=(await loadTestEvidence(d,selected)).history;}catch(e){if(request!==testRender||testData!==d||!testMode)return;if(e.status===409){await openTests(true);return;}$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}
- if(selected)content+=`<section class="test-detail" aria-labelledby="test-detail-title"><div class="item-heading"><h2 id="test-detail-title" tabindex="-1">${esc(selected.name)}</h2><span class="item-position">${rows.indexOf(selected)+1}/${rows.length}</span></div><p>${esc(selected.repository)} · ${esc(selected.suite)}</p><p>${latest(selected)}</p><p>${selected.recovered} recoveries on retry</p>`+table(['Recorded','Machine','Outcome','Source','Failure / evidence'],history.slice(0,40).map(h=>`<tr><td>${date(h.at)}${h.retryOf?'<br>Linked retry':''}</td><td>${host(h)}</td><td>${status(h.status)}</td><td><details><summary>Source identity</summary><pre>${esc(JSON.stringify(h.source,null,2)||'Unavailable')}</pre></details></td><td>${esc(h.message)}${h.attemptRecords?.length>1?`<details><summary>${h.attemptRecords.length} attempts / repeats</summary>${h.attemptRecords.map(a=>`<p>Repeat ${(a.repeat||0)+1}, attempt ${(a.retry||0)+1}: ${status(a.status)} ${esc(a.message)}</p>`).join('')}</details>`:''}<br>${runLink(h.run)}</td></tr>`))+'</section>';
+ if(selected){try{history=(await loadTestEvidence(d,selected)).history;}catch(e){if(request!==testRender||testData!==d||!testMode)return;if(e.status===409&&!retried){await openTests(true,false,false,true);return;}$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}
+ if(selected)content+=`<section class="test-detail" aria-labelledby="test-detail-title"><div class="item-heading"><h2 id="test-detail-title" tabindex="-1">${esc(selected.name)}</h2><span class="item-position">${rows.indexOf(selected)+1}/${rows.length}</span></div><p>${esc(selected.repository)} · ${esc(selected.suite)}</p><p>${latest(selected)}</p><p>${selected.recovered} recoveries on retry</p>`+table(['Recorded','Machine','Outcome','Source','Failure / evidence'],history.slice(0,40).map(h=>`<tr><td>${date(h.at)}${h.retryOf?'<br>Linked retry':''}</td><td>${host(h)}</td><td>${status(h.status)}</td><td><details><summary>Source identity</summary><pre>${esc(JSON.stringify(h.source,null,2)||'Unavailable')}</pre></details></td><td>${esc(h.message)}${h.attemptRecords?.length>1?`<details><summary>${h.attemptRecords.length} attempts / repeats</summary>${h.attemptRecords.map(a=>`<p>Repeat ${esc((a.repeat||0)+1)}, attempt ${esc((a.retry||0)+1)}: ${status(a.status)} ${esc(a.message)}</p>`).join('')}</details>`:''}<br>${runLink(h.run)}</td></tr>`))+'</section>';
  }
  if(request!==testRender||testData!==d||!testMode)return;
  const search=$('#test-search'),selection=search&&document.activeElement===search?[search.selectionStart,search.selectionEnd]:null;
@@ -108,9 +101,9 @@ async function renderTests(revealSelection=false){
  $('#test-refresh').onclick=()=>syncTests();
  $('#test-machine').onchange=e=>{testMachine=e.target.value;testSelected=null;testPage=0;openTests(true);};
  $('#test-category').onchange=e=>{testCategory=e.target.value;testSelected=null;testPage=0;renderTests();};
- $('#test-search').oninput=e=>{testSearch=e.target.value;testPage=0;renderTests();};
+ $('#test-search').oninput=e=>{testSearch=e.target.value;testPage=0;afterTyping(()=>{if(testMode)renderTests();});};
  $('#test-monitor').querySelectorAll('[data-test-id]').forEach(b=>b.onclick=()=>{testSelected=b.dataset.testId;renderTests(true);});
- $('#test-monitor').querySelectorAll('[data-test-run]').forEach(b=>b.onclick=()=>{const r=d.runs.find(r=>r.id===b.dataset.testRun);$('#test-run-detail').innerHTML=`<h3>Run evidence</h3><p>${esc(r.repository)} · ${esc(r.origin)} · ${date(r.at)} · ${host(r)}</p><pre>${esc(JSON.stringify(r,null,2))}</pre>`;$('#test-run-detail').scrollIntoView({block:'start'});});
+ $('#test-monitor').querySelectorAll('[data-test-run]').forEach(b=>b.onclick=()=>{const r=d.runs.find(r=>r.id===b.dataset.testRun);$('#test-run-detail').innerHTML=!r?'<h3>Run evidence</h3><p>These records do not include this run.</p>':`<h3>Run evidence</h3><p>${esc(r.repository)} · ${esc(r.origin)} · ${date(r.at)} · ${host(r)}</p><pre>${esc(JSON.stringify(r,null,2))}</pre>`;$('#test-run-detail').scrollIntoView({block:'start'});});
 }
 $('#testsButton').onclick=()=>openTests();$('#designButton').onclick=leaveTests;
 
