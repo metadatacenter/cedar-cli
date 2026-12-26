@@ -631,6 +631,10 @@ class ModeManager:
         persisted_environment.update(requested_environment)
         cls.record(mode, persisted_environment, profile)
 
+    # The docker commands that take a deployment apart, which a mode in conflict with the recorded
+    # deployment must not block.
+    DOCKER_CLEANUP = ("stop", "remove")
+
     @classmethod
     def bootstrap(cls, arguments):
         cls.cedar_home()
@@ -643,7 +647,8 @@ class ModeManager:
         if surface == "docker" and len(arguments) > 1 and arguments[1] == "build":
             return
         if surface in ("native", "docker"):
-            cleanup = len(arguments) > 1 and arguments[1] == "stop"
+            cleanup = len(arguments) > 1 and arguments[1] in (
+                cls.DOCKER_CLEANUP if surface == "docker" else ("stop",))
             cls.apply_profile(surface, check_runtime=not cleanup)
             return
         # Remote deployment uses the target server's profile, never the caller's.

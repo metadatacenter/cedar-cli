@@ -399,6 +399,21 @@ class ModeRuntimeSafetyTest(unittest.TestCase):
         apply_profile.assert_called_once_with("docker", check_runtime=False)
 
     @patch.object(ModeManager, "apply_profile")
+    def test_docker_remove_runs_whatever_mode_the_deployment_records(self, apply_profile):
+        ModeManager.bootstrap(["docker", "remove", "containers"])
+        apply_profile.assert_called_once_with("docker", check_runtime=False)
+
+        apply_profile.reset_mock()
+        ModeManager.bootstrap(["native", "remove", "all"])
+        apply_profile.assert_called_once_with("native", check_runtime=True)
+
+        with patch.object(ModeManager, "require_surface") as surface, \
+                patch("org.metadatacenter.docker_remove.DockerWorker.remove_network", return_value=0):
+            result = CliRunner().invoke(docker.app, ["remove", "network"])
+        self.assertEqual(0, result.exit_code, result.output)
+        surface.assert_called_once_with("docker", check_runtime=False)
+
+    @patch.object(ModeManager, "apply_profile")
     def test_bootstrap_keeps_runtime_gate_for_start(self, apply_profile):
         ModeManager.bootstrap(["docker", "start", "all"])
 

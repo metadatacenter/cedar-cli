@@ -1,5 +1,6 @@
 """CEDAR docker lifecycle."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment, process_environment
 from org.metadatacenter.model.DockerDeploymentMode import DockerDeploymentMode
 from org.metadatacenter.util.DockerImages import DockerImages
@@ -138,7 +139,7 @@ def start_all(mode, pull='never', timeout=600, train=None):
         environment['CEDAR_DOCKER_VERSION'] = train
     if environment_errors:
         for error in environment_errors:
-            _output_component.console.print(f'[red]❌ {error}[/red]')
+            _output_component.console.print(f'[red]❌ {escape(str(error))}[/red]')
         return 1
     if not preflight(mode, environment):
         return 1
@@ -190,7 +191,7 @@ def start_all(mode, pull='never', timeout=600, train=None):
     except OSError as error:
         _output_component.console.print(
             '[red]Containers are ready, but the active deployment mode could not be '
-            f'recorded: {error}[/red]'
+            f'recorded: {escape(str(error))}[/red]'
         )
         return 1
     qualifier = '' if mode is DockerDeploymentMode.FULL else ' hybrid'

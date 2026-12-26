@@ -2,9 +2,6 @@
 from __future__ import annotations
 
 
-GIT_STATUS_CHAR_LIMIT = 300
-
-
 FRONTEND_NAMES = (
     'EDITOR',
     'CONTENT',

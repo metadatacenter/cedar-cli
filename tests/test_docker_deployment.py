@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import re
@@ -350,6 +351,32 @@ class DockerDeploymentTest(unittest.TestCase):
             {'microservices': ('server-artifact',)},
         ))
         command.assert_called_once_with(['image', 'inspect', reference])
+
+    @patch("org.metadatacenter.docker_support.engine._docker_command")
+    @patch.object(DockerTrain, 'completion')
+    def test_a_locally_built_image_is_not_the_completed_train_image(self, completion, command):
+        version = '2.9.3-dev.20260824.1847'
+        completion.return_value = {'version': version, 'images': [{
+            'image': 'cedar-server-artifact',
+            'reference': f'registry.example/cedar/cedar-server-artifact:{version}',
+            'digest': 'sha256:' + 'a' * 64,
+        }]}
+        command.return_value = type('Result', (), {
+            'returncode': 0, 'stdout': json.dumps([{'RepoDigests': None}]), 'stderr': '',
+        })()
+
+        self.assertFalse(DockerWorker._prepare_train_images(
+            version, ['microservices'], 'never',
+            {'CEDAR_IMAGE_PREFIX': 'registry.example/cedar'},
+            {'microservices': ('server-artifact',)},
+        ))
+
+    def test_a_server_that_drops_the_connection_is_reported_as_not_ready(self):
+        from org.metadatacenter.docker_support import acceptance
+        for error in (http.client.RemoteDisconnected('closed'), http.client.BadStatusLine('?')):
+            with self.subTest(error=type(error).__name__), \
+                    patch('urllib.request.urlopen', side_effect=error):
+                self.assertIn('is not ready', acceptance._url_error('https://cedar.example'))
 
     @patch("org.metadatacenter.docker_support.engine._docker_command")
     def test_volume_preparation_runs_as_root_only_for_fixed_volume_ownership(self, command):

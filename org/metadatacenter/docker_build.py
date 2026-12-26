@@ -3,6 +3,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from org.metadatacenter.util.DockerImages import DockerImages
 from org.metadatacenter.util.BuildTrain import BuildTrain
@@ -87,7 +88,7 @@ def build(
         try:
             selected_train = BuildTrain.resolve(train)
         except ValueError as error:
-            console.print(f"[red]{error}[/red]")
+            console.print(f"[red]{escape(str(error))}[/red]")
             raise typer.Exit(code=1)
         console.print(f"Using completed build train {selected_train}")
 

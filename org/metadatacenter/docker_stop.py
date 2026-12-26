@@ -1,5 +1,6 @@
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from org.metadatacenter.model.DockerComponentTarget import (
     DockerFrontendTarget,
@@ -17,7 +18,7 @@ def require_docker_mode():
     try:
         ModeManager.require_surface("docker", check_runtime=False)
     except ModeError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(code=1)
 
 

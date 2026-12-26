@@ -1,7 +1,7 @@
 """CEDAR docker acceptance."""
 from __future__ import annotations
 from org.metadatacenter.util.InvocationContext import invocation_environment
-import os
+import http.client
 import ssl
 import urllib.request
 from org.metadatacenter.docker_support import engine as _engine_component
@@ -34,7 +34,7 @@ def _url_error(url, timeout=10):
             if response.status == 200:
                 return None
             return f'{url} returned HTTP {response.status}'
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+    except (OSError, http.client.HTTPException) as error:
         return f'{url} is not ready: {error}'
 
 

@@ -1,9 +1,9 @@
 """CEDAR docker setup."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.worker.CertificateWorker import CertificateError, CertificateWorker
 from org.metadatacenter.worker.Worker import Worker
-import os
 from org.metadatacenter.docker_support import output as _output_component
 from org.metadatacenter.docker_support import state as _state_component
 
@@ -15,7 +15,7 @@ def validate(environment=None):
         prefix = DockerImages.image_prefix(environment)
         base_prefix = DockerImages.base_image_prefix(environment)
     except ValueError as error:
-        _output_component.console.print(f'[red]FAIL Docker image configuration: {error}[/red]')
+        _output_component.console.print(f'[red]FAIL Docker image configuration: {escape(str(error))}[/red]')
         return 1
 
     validation_environment = (invocation_environment() if environment is None else environment).copy()
@@ -107,7 +107,7 @@ def copy_certificates():
     try:
         returncode = CertificateWorker.ensure_ca_and_domains()
     except CertificateError as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
     if returncode:
         return returncode
@@ -138,7 +138,7 @@ def remove_containers():
     try:
         prefix = DockerImages.image_prefix()
     except ValueError as error:
-        _output_component.console.print(f'[red]Removal configuration is invalid: {error}[/red]')
+        _output_component.console.print(f'[red]Removal configuration is invalid: {escape(str(error))}[/red]')
         return 1
     output = Worker.execute_generic_shell_commands([
         f"""
@@ -167,21 +167,23 @@ def remove_images():
         prefix = DockerImages.image_prefix()
         base_prefix = DockerImages.base_image_prefix()
     except ValueError as error:
-        _output_component.console.print(f'[red]Removal configuration is invalid: {error}[/red]')
+        _output_component.console.print(f'[red]Removal configuration is invalid: {escape(str(error))}[/red]')
         return 1
+    # Docker refuses to remove by its ID an image that holds several tags, so each tag is named.
+    # Only an untagged image goes by its ID.
     output = Worker.execute_generic_shell_commands([
         f"""
-ids=$(
-docker images --format '{{{{.Repository}}}} {{{{.ID}}}}' |
+images=$(
+docker images --format '{{{{.Repository}}}} {{{{.Tag}}}} {{{{.ID}}}}' |
     awk -v prefix="{prefix}/cedar-" -v base="{base_prefix}/cedar-" \
-        'index($1, prefix) == 1 || index($1, base) == 1 {{print $2}}' |
+        'index($1, prefix) == 1 || index($1, base) == 1 {{print ($2 == "<none>" ? $3 : $1 ":" $2)}}' |
     sort -u
 )
-if [ -z "${{ids}}" ]; then
+if [ -z "${{images}}" ]; then
 echo 'No CEDAR images found.'
 exit 0
 fi
-docker rmi ${{ids}}
+docker rmi ${{images}}
 """
     ],
         title="Removing all CEDAR images",

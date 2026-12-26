@@ -1,5 +1,6 @@
 """CEDAR docker images."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.BuildTrain import DockerTrain
 from org.metadatacenter.util.DockerImages import DockerImages
@@ -45,7 +46,7 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
     try:
         completion = DockerTrain.completion(train)
     except ValueError as error:
-        _output_component.console.print(f'[red]❌ {error}[/red]')
+        _output_component.console.print(f'[red]❌ {escape(str(error))}[/red]')
         return False
     inventory = {entry['image']: entry for entry in completion['images']}
     required = []
@@ -85,7 +86,8 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
 
         repository = expected_reference.rsplit(':', 1)[0]
         expected_digest = f'{repository}@{record["digest"]}'
-        if expected_digest not in inspected.get('RepoDigests', []):
+        # A locally built image has no registry digest, which Docker reports as null.
+        if expected_digest not in (inspected.get('RepoDigests') or []):
             _output_component.console.print(
                 f'[red]❌ {expected_reference} is not the completed train image '
                 f'{expected_digest}. Refusing to start it.[/red]'
@@ -172,7 +174,7 @@ def build_images(images, local=False, train=None):
         _, version, prefix = DockerImages.manifest(environment)
         base_prefix = DockerImages.base_image_prefix(environment)
     except ValueError as error:
-        _output_component.console.print(f'[red]Build configuration is invalid: {error}[/red]')
+        _output_component.console.print(f'[red]Build configuration is invalid: {escape(str(error))}[/red]')
         return 1
     build_home = DockerImages.build_home()
 
