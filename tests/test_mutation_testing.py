@@ -132,6 +132,14 @@ class MutationTestingTest(unittest.TestCase):
             self.assertIn("<phase>process-test-classes</phase>", content)
             self.assertIn("<goal>mutationCoverage</goal>", content)
 
+    def test_pit_leaves_out_the_tests_that_need_a_running_opensearch(self):
+        plan = mt.MutationPlan(
+            repo_name="example", repo_path=Path("."), kind="java", tool="pit", revision="abcd1234",
+            short_sha="abcd1234", targets=("example.Answer",), modules=(), report_dir=Path("reports"), threads=1,
+        )
+        configuration = ET.fromstring(mt.render_pit_plugin_xml(plan)).find("configuration")
+        self.assertEqual(["*IT"], [param.text for param in configuration.findall("excludedTestClasses/param")])
+
     def test_pit_only_uses_the_active_build_plugins(self):
         profile = "<profiles><profile><build><plugins/></build></profile></profiles>"
         managed = "<build><pluginManagement><plugins/></pluginManagement></build>"

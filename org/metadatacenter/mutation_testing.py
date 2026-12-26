@@ -485,6 +485,9 @@ def render_pit_plugin_xml(plan: MutationPlan) -> str:
         "        <configuration>\n"
         f"          <targetClasses>\n{target_classes}\n          </targetClasses>\n"
         "          <targetTests><param>org.metadatacenter.*</param></targetTests>\n"
+        # Surefire leaves the *IT classes to a profile that expects an OpenSearch of its own. PIT would run them
+        # against whatever answers on port 9200, which on a workstation is the running stack.
+        "          <excludedTestClasses><param>*IT</param></excludedTestClasses>\n"
         f"          <mutators><mutator>{plan.mutators}</mutator></mutators>\n"
         f"          <threads>{plan.threads}</threads>\n"
         "          <timestampedReports>false</timestampedReports>\n"
