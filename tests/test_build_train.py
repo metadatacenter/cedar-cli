@@ -3,7 +3,9 @@ import io
 import json
 import os
 import datetime as _train_status_dt
+import subprocess
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
@@ -12,6 +14,7 @@ from unittest.mock import patch
 from typer.testing import CliRunner
 
 from org.metadatacenter import build, publish, smoke_gate
+from org.metadatacenter.train_support import status as train_status, workflow as train_workflow
 from org.metadatacenter.util.BuildTrain import BuildTrain, DockerTrain, NpmTrain
 from org.metadatacenter.util.Util import Util
 from org.metadatacenter.worker.BuildTrainWorker import BuildTrainWorker
@@ -414,6 +417,29 @@ class BuildTrainTest(unittest.TestCase):
         self.assertEqual(0, result.exit_code, result.output)
         self.assertNotIn('Decision: completing', result.output)
         self.assertIn('source state is recorded and publication is incomplete', result.output)
+
+    def test_a_clock_behind_github_s_does_not_read_as_stopped_long_ago(self):
+        self.assertTrue(train_status._finishing(self._concluded(-20)))
+        self.assertTrue(train_status._finishing(self._concluded(20)))
+        self.assertFalse(train_status._finishing(self._concluded(3600)))
+        self.assertFalse(train_status._finishing(self._concluded(-3600)))
+
+    def test_progress_says_when_the_workflow_ended(self):
+        ended = '2026-08-24T18:47:00Z'
+        answers = {
+            'jobs': {'total_count': 0, 'jobs': []},
+            'run': {'status': 'completed', 'conclusion': 'success', 'updated_at': ended,
+                    'html_url': 'https://github.com/run/13', 'run_attempt': 1},
+        }
+
+        def api(command, **_kwargs):
+            body = answers['jobs' if '/jobs' in ' '.join(command) else 'run']
+            return subprocess.CompletedProcess(command, 0, json.dumps(body), '')
+
+        with patch('subprocess.run', side_effect=api):
+            progress = train_workflow._workflow_progress(13)
+
+        self.assertEqual(ended, progress['updatedAt'])
 
     @staticmethod
     def _complete_train(path):
@@ -1567,6 +1593,25 @@ class MainAheadSurveyTest(unittest.TestCase):
 
         self.assertEqual('missing', verdicts[0].state)
         self.assertFalse(verdicts[0].unmerged)
+
+    def test_repositories_are_surveyed_together_and_reported_in_order(self):
+        names = [f'cedar-{letter}' for letter in 'abcd']
+        together = threading.Barrier(4, timeout=10)
+        answer = self._git_for({name: {'main': [f'{name}.html'], 'develop': []} for name in names})
+
+        def git(root, *arguments):
+            if arguments[0] == 'fetch':
+                together.wait()
+            return answer(root, *arguments)
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._home(directory, names)
+            with patch.object(Util, 'cedar_home', directory), \
+                    patch("org.metadatacenter.train_support.git._git", side_effect=git):
+                verdicts = BuildTrainWorker.main_ahead_survey(names)
+
+        self.assertEqual([(name, (f'{name}.html',)) for name in names],
+                         [(verdict.repository, verdict.paths) for verdict in verdicts])
 
     def test_the_report_fails_when_any_repository_is_ahead(self):
         ahead = BuildTrainWorker.BranchDivergence('cedar-a', ('app/fix.html',), 'app/fix.html',

@@ -1,5 +1,6 @@
 """CEDAR train dispatch."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.BuildTrain import BuildTrain
 import shlex
@@ -36,7 +37,7 @@ def _dry_run(selected, resume, command, *, skip_local_smoke=False):
         summary, _source = _preflight_component._preflight(
             selected, resume, rehearsal=True, **preflight_kwargs)
     except ValueError as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
     repository_count, model, cee, frontend_count, additional_count = summary
 
@@ -84,7 +85,7 @@ def _dry_run(selected, resume, command, *, skip_local_smoke=False):
                 if 'does not exist' in str(error):
                     next_stage = label
                     break
-                _output_component.console.print(f'[red]{error}[/red]')
+                _output_component.console.print(f'[red]{escape(str(error))}[/red]')
                 return 1
         _output_component.console.print(f'Next incomplete stage: {next_stage or "none (train is complete)"}')
 
@@ -130,7 +131,7 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
     try:
         selected = BuildTrain.validate(resume) if resume else BuildTrain.allocate()
     except (OSError, ValueError) as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
 
     if intent:
@@ -175,7 +176,7 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
             _preflight_component._preflight(selected, resume)
         command = _resume_command(selected, command) if resume else command
     except ValueError as error:
-        _output_component.console.print(f'[red]Build-train preflight failed: {error}[/red]')
+        _output_component.console.print(f'[red]Build-train preflight failed: {escape(str(error))}[/red]')
         return 1
 
     if command is None:
@@ -191,7 +192,7 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
             env=invocation_environment(),
         )
     except OSError as error:
-        _output_component.console.print(f'[red]Could not run GitHub CLI: {error}[/red]')
+        _output_component.console.print(f'[red]Could not run GitHub CLI: {escape(str(error))}[/red]')
         return 1
     if result.returncode:
         detail = (result.stderr or result.stdout or '').strip()

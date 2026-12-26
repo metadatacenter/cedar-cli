@@ -125,6 +125,7 @@ def _workflow_progress(run_id, *, attempt=None):
     return {
         'status': meta.get('status'),
         'conclusion': meta.get('conclusion'),
+        'updatedAt': meta.get('updated_at'),
         'url': meta.get('html_url') or meta.get('url') or '',
         'attempt': run_attempt,
         'jobs': jobs,

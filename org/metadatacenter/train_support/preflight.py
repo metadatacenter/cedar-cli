@@ -1,5 +1,6 @@
 """CEDAR train preflight."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment, process_environment
 from org.metadatacenter import smoke_gate
 from org.metadatacenter.worker.ComponentWorker import (
@@ -657,7 +658,7 @@ def _test_tag_preflight():
     try:
         findings = IntegrationTagWorker.findings()
     except Exception as error:  # An advisory must not be what stops a train.
-        _output_component.console.print(f'  [yellow]Integration tags not checked: {error}[/yellow]')
+        _output_component.console.print(f'  [yellow]Integration tags not checked: {escape(str(error))}[/yellow]')
         return
     if not findings:
         return
@@ -680,7 +681,7 @@ def _ci_env_preflight():
     try:
         code, output = _ci_env_component.ci_env_report()
     except ValueError as error:
-        _output_component.console.print(f'  [yellow]CI environment not checked: {error}[/yellow]')
+        _output_component.console.print(f'  [yellow]CI environment not checked: {escape(str(error))}[/yellow]')
         return
     if not code:
         return

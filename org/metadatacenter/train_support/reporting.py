@@ -1,5 +1,6 @@
 """CEDAR train reporting."""
 from __future__ import annotations
+from rich.markup import escape
 from rich.table import Column, Table
 from rich.text import Text
 from org.metadatacenter.train_support import contracts as _contracts_component
@@ -28,7 +29,7 @@ def report_source_ci(show_all=False, dispatch_stale_contracts=False):
     try:
         verdicts = _survey_component.source_ci_survey()
     except ValueError as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
     styles = {
         'green': 'green', 'red': 'red', 'pending': 'yellow',
@@ -123,7 +124,7 @@ def report_main_ahead(show_all=False):
     try:
         verdicts = _survey_component.main_ahead_survey()
     except ValueError as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
     styles = {'merged': 'green', 'ahead': 'red', 'missing': 'yellow', 'error': 'red'}
     shown = [verdict for verdict in verdicts if show_all or verdict.state != 'merged']

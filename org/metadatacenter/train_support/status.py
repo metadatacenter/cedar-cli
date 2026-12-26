@@ -1,5 +1,6 @@
 """CEDAR train status."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.BuildTrain import BuildTrain
 import datetime as dt
 import re
@@ -126,8 +127,9 @@ def _finishing(workflow):
         ended = dt.datetime.fromisoformat(str(finished).replace('Z', '+00:00'))
     except ValueError:
         return False
+    # This clock can run behind GitHub's, which puts the end of the workflow in its future.
     age = (dt.datetime.now(dt.timezone.utc) - ended).total_seconds()
-    return 0 <= age <= COMPLETION_RECORD_GRACE_SECONDS
+    return abs(age) <= COMPLETION_RECORD_GRACE_SECONDS
 
 
 def _render_recovery(version, records, workflow):
@@ -211,14 +213,14 @@ def status(version=None, watch=False):
             selected = _workflow_component._newest_dispatched_train()
             _output_component.console.print(f'Newest dispatched train: {selected}')
     except ValueError as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
 
     try:
         workflow = _workflow_component._workflow_run(selected)
     except ValueError as error:
         workflow = None
-        _output_component.console.print(f'[yellow]{error}[/yellow]')
+        _output_component.console.print(f'[yellow]{escape(str(error))}[/yellow]')
 
     progress = None
     watch_aborted = False
@@ -273,7 +275,7 @@ def status(version=None, watch=False):
             return 130
         except ValueError as error:
             watch_aborted = watch
-            _output_component.console.print(f'[yellow]{error}[/yellow]')
+            _output_component.console.print(f'[yellow]{escape(str(error))}[/yellow]')
 
     records = _workflow_component._stage_records(selected)
     _output_component.console.print(f'Build train {selected}')
