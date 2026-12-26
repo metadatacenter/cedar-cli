@@ -90,6 +90,7 @@ class PerformanceScheduleTest(unittest.TestCase):
             with patch.object(schedule.Util, 'cedar_home', directory), patch.object(schedule, 'invocation_environment', return_value={}), \
                     patch.object(schedule, 'due', return_value=True), \
                     patch.object(schedule, 'idle_sample', return_value={'idleSeconds':1000,'otherCpuPercent':0}), \
+                    patch.object(schedule, 'ToolchainResolver', return_value=Mock(resolve=Mock(return_value=[]))), \
                     patch.object(schedule, 'require_build_node'), patch.object(schedule, 'monitor_environment', return_value={}), \
                     patch.object(schedule.shutil, 'disk_usage', return_value=Mock(free=20*1024**3)), \
                     patch.object(schedule.subprocess, 'run', return_value=Mock(stdout='',returncode=0)), \
@@ -108,6 +109,130 @@ class PerformanceScheduleTest(unittest.TestCase):
         self.assertTrue(schedule.supervise(child,state,activity=Mock(),sleep=lambda _s:None,clock=lambda:next(ticks)))
         child.send_signal.assert_called_once_with(signal.SIGINT)
         self.assertIn('deadline',state['reason'])
+
+    def test_a_suite_that_ignores_its_interrupt_is_terminated_and_then_killed(self):
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        now = iter(range(0, 24 * 60 * 60, 15))
+        signals = []
+        child.send_signal.side_effect = lambda number: signals.append((number, clock.current))
+        child.terminate.side_effect = lambda: signals.append((signal.SIGTERM, clock.current))
+
+        def clock():
+            clock.current = next(now)
+            return clock.current
+
+        def kill(group, number):
+            signals.append((number, clock.current))
+            child.poll.return_value = -9
+        with patch.object(schedule.os, 'killpg', side_effect=kill) as killpg:
+            self.assertTrue(schedule.supervise(child, {}, activity=Mock(side_effect=ValueError('unreadable')),
+                                               sleep=lambda _s: None, clock=clock))
+        killpg.assert_called_once_with(123, signal.SIGKILL)
+        self.assertEqual([signal.SIGINT, signal.SIGTERM, signal.SIGKILL], [number for number, _at in signals])
+        interrupted, terminated, killed = (at for _number, at in signals)
+        self.assertGreaterEqual(terminated - interrupted, schedule.CLEANUP_SECONDS)
+        self.assertGreaterEqual(killed - terminated, schedule.TERMINATION_SECONDS)
+
+    def sweep(self, home, launch, *, preflight=None):
+        """One scheduled run on an idle machine, whose suite is `launch`."""
+        with patch.object(schedule.Util, 'cedar_home', str(home)), patch.object(schedule, 'invocation_environment', return_value={}), \
+                patch.object(schedule, 'due', return_value=True), \
+                patch.object(schedule, 'idle_sample', return_value={'idleSeconds': 1000, 'otherCpuPercent': 0}), \
+                patch.object(schedule, 'ToolchainResolver', return_value=Mock(resolve=Mock(return_value=[]))), \
+                patch.object(schedule, 'require_build_node'), patch.object(schedule, 'monitor_environment', return_value={}), \
+                patch.object(schedule.shutil, 'disk_usage', return_value=Mock(free=20 * 1024**3)), \
+                patch.object(schedule.subprocess, 'run', side_effect=preflight,
+                             return_value=Mock(stdout='', returncode=0)), \
+                patch.object(schedule.subprocess, 'Popen', side_effect=launch) as process, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            code = schedule.run_scheduled()
+        root = home / '.cedar/reports/frontend-performance/scheduled'
+        last = json.loads((root / 'last-run.json').read_text())
+        return code, last, process, output.getvalue()
+
+    @staticmethod
+    def suite(files, code=1):
+        def launch(command, **_options):
+            output = Path(next(value.split('=', 1)[1] for value in command if value.startswith('--output=')))
+            for name, content in files.items():
+                (output / name).write_text(json.dumps(content))
+            return Mock(pid=123, returncode=code, poll=Mock(return_value=code))
+        return launch
+
+    def test_a_suite_that_failed_before_it_made_anything_does_not_stop_the_next_night(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, last, _process, _output = self.sweep(Path(directory), self.suite({}))
+            self.assertEqual((1, 'failed', []), (code, last['status'], last['cleanupErrors']))
+            self.assertIn('no readable report', last['reason'])
+            self.assertEqual(last, json.loads((Path(last['report']) / 'scheduled.json').read_text()))
+
+    def test_a_suite_that_may_have_left_fixtures_stops_the_next_night(self):
+        for report in ({}, {'report.json': {'samples': [], 'complete': False}}):
+            with self.subTest(report=report), tempfile.TemporaryDirectory() as directory:
+                _code, last, _process, _output = self.sweep(
+                    Path(directory), self.suite({'fixtures.json': {'created': [{'id': 'folder'}]}, **report}))
+                self.assertEqual('failed', last['status'])
+                self.assertIn('fixtures.json', last['cleanupErrors'][0])
+                last_run = Path(last['report']).parent / 'last-run.json'
+                last_run.write_text(json.dumps({**last, 'scheduledDate': '2020-01-01'}))
+                _code, _last, process, output = self.sweep(Path(directory), self.suite({}))
+                process.assert_not_called()
+                self.assertIn('no verified completion', output)
+
+    def test_a_sweep_that_never_launched_its_suite_leaves_nothing_to_investigate(self):
+        import subprocess
+
+        def preflight(command, **_options):
+            if command[0] == 'bash':
+                raise subprocess.TimeoutExpired(command, 120)
+            return Mock(stdout='', returncode=0)
+        for launch, options in ((AssertionError('launched'), {'preflight': preflight}),
+                                (FileNotFoundError('node'), {})):
+            with self.subTest(launch=launch), tempfile.TemporaryDirectory() as directory:
+                code, last, _process, _output = self.sweep(Path(directory), launch, **options)
+                self.assertEqual((1, 'failed'), (code, last['status']))
+                self.assertTrue((Path(last['report']) / 'scheduled.json').is_file())
+
+    def test_the_sweep_follows_a_node_pin_that_moved_after_the_agent_was_installed(self):
+        with patch.object(schedule, 'due', return_value=True), \
+                patch.object(schedule, 'idle_sample', return_value={'idleSeconds': 1000, 'otherCpuPercent': 0}), \
+                patch.object(schedule, 'invocation_environment', return_value={'PATH': '/old-node/bin'}), \
+                patch.object(schedule.subprocess, 'run', return_value=Mock(stdout='', returncode=0)), \
+                patch.object(schedule, 'require_build_node', side_effect=ValueError('stop here')) as required, \
+                tempfile.TemporaryDirectory() as directory, patch.object(schedule.Util, 'cedar_home', directory), \
+                patch.object(schedule, 'ToolchainResolver') as resolver, contextlib.redirect_stdout(io.StringIO()):
+            def resolve():
+                resolver.call_args.args[0]['PATH'] = '/pinned-node/bin'
+                return ['Node 24 from /pinned-node/bin']
+            resolver.return_value.resolve.side_effect = resolve
+            self.assertEqual(1, schedule.run_scheduled())
+        self.assertEqual('/pinned-node/bin', required.call_args.args[1]['PATH'])
+
+    def test_idle_time_is_refused_where_it_cannot_be_read(self):
+        with patch.object(schedule.sys, 'platform', 'linux'), \
+                patch.object(schedule.subprocess, 'run') as run, self.assertRaisesRegex(ValueError, 'macOS'):
+            schedule.idle_sample()
+        run.assert_not_called()
+
+    def test_removal_clears_a_dangling_link_and_keeps_an_agent_launchd_would_not_unload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'Library/LaunchAgents' / (schedule.LABEL + '.plist')
+            target.parent.mkdir(parents=True)
+            for loaded in (False, True):
+                target.symlink_to(Path(directory) / 'gone.plist')
+                answers = {'bootout': 5, 'print': 0 if loaded else 113}
+                with patch.object(schedule.sys, 'platform', 'darwin'), \
+                        patch.object(schedule.Path, 'home', return_value=Path(directory)), \
+                        patch.object(schedule.Util, 'cedar_home', directory), \
+                        patch.object(schedule.subprocess, 'run', side_effect=lambda command, **_options:
+                                     Mock(returncode=answers[command[1]])):
+                    if loaded:
+                        with self.assertRaisesRegex(ValueError, 'did not unload'):
+                            schedule.configure_schedule('remove')
+                    else:
+                        self.assertEqual(0, schedule.configure_schedule('remove'))
+                self.assertEqual(loaded, target.is_symlink())
 
     def test_non_macos_install_refuses_before_writing_configuration(self):
         with patch.object(schedule.sys, 'platform', 'linux'), patch.object(schedule.Path, 'home') as home:
