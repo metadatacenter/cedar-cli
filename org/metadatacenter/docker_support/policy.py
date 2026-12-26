@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 
+# The images one train builds and one release promotes.
+CORE_IMAGE_COUNT = 27
+
+
 FRONTEND_NAMES = (
     'EDITOR',
     'CONTENT',

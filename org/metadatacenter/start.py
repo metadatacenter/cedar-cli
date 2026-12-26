@@ -1,4 +1,3 @@
-import os
 import time
 
 import typer
@@ -8,7 +7,7 @@ from org.metadatacenter import start_frontend, start_microservice
 from org.metadatacenter.model.CedarMode import CedarMode
 from org.metadatacenter.util.InvocationContext import current_context
 from org.metadatacenter.util.ModeManager import ModeError, ModeManager
-from org.metadatacenter.util.CliResult import exit_on_failure
+from org.metadatacenter.util.CliResult import exit_on_failure, exit_on_mode_error
 from org.metadatacenter.worker.StartFrontendWorker import StartFrontendWorker
 from org.metadatacenter.worker.StartInfrastructureWorker import StartInfrastructureWorker
 from org.metadatacenter.worker.StartMicroserviceWorker import StartMicroserviceWorker
@@ -32,15 +31,12 @@ def require_allowed_native_start(
     # lockfiles at once, which is the case this exists for.
     if refresh_dependencies:
         current_context().settings.refresh_stale_dependencies = True
-    try:
+    with exit_on_mode_error(console):
         mode = ModeManager.require_surface("native")
         if mode is CedarMode.HYBRID and ctx.invoked_subcommand not in ("frontends", "frontend"):
             raise ModeError(
                 f"CEDAR mode is hybrid; native start {ctx.invoked_subcommand} would operate on the Docker backend"
             )
-    except ModeError as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)
 
 
 app.add_typer(start_frontend.app, name="frontend")

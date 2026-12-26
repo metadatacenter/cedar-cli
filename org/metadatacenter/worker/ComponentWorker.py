@@ -27,6 +27,7 @@ from org.metadatacenter.model.VersionReport import VersionReport
 from org.metadatacenter.util.GitSync import GitSync
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.Util import Util
+from org.metadatacenter.util.git_output import git_output
 
 console = Console()
 
@@ -43,9 +44,6 @@ STATE_ICON = {
 
 # Where the component inventories live: the lists that say which pins a publication advances.
 TRAIN_CONFIGURATION = Path("cedar-development") / "ops" / "build" / "frontend-train.json"
-
-UNDECLARED_REMEDY = ("declare the host as a consumer of the component in "
-                     "cedar-development/ops/build/frontend-train.json")
 
 # Where a host keeps the bundles it serves and the record of what it staged.
 STAGED_MANIFEST = Path("app/components/manifest.json")
@@ -255,7 +253,7 @@ class ComponentWorker:
         """
         if ComponentWorker._is_ancestor(directory, commit, "origin/develop"):
             return "behind"
-        present = ComponentWorker._git(directory, ["cat-file", "-e", f"{commit}^{{commit}}"]) is not None
+        present = git_output(directory, ["cat-file", "-e", f"{commit}^{{commit}}"]) is not None
         age = GitSync.state_for_dir(str(directory)).fetch_age_seconds
         if not present and (age is None or age >= VersionReport.STALE_FETCH_SECONDS):
             return "unfetched"
@@ -349,22 +347,15 @@ class ComponentWorker:
     # Git
 
     @staticmethod
-    def _git(directory, arguments):
-        completed = subprocess.run(["git", "-C", str(directory)] + arguments,
-                                   capture_output=True, text=True, check=False,
-                                   env=invocation_environment())
-        return completed.stdout.strip() if completed.returncode == 0 else None
-
-    @staticmethod
     def _head(directory):
         """The develop head, which is the branch every component publishes from."""
-        return ComponentWorker._git(directory, ["rev-parse", "--verify", "develop"])
+        return git_output(directory, ["rev-parse", "--verify", "develop"])
 
     @staticmethod
     def _release_commit(directory, version):
         """The commit a plain release version was tagged at, for a host that pins a release."""
         tag = release_tag(version)
-        return ComponentWorker._git(directory, ["rev-parse", "--verify", f"{tag}^{{commit}}"]) if tag else None
+        return git_output(directory, ["rev-parse", "--verify", f"{tag}^{{commit}}"]) if tag else None
 
     @staticmethod
     def _is_ancestor(directory, commit, branch="develop"):
@@ -376,7 +367,7 @@ class ComponentWorker:
     @staticmethod
     def _subjects(directory, commit):
         """The subjects of the commits on develop that this pin was built before."""
-        log = ComponentWorker._git(directory, ["log", "--format=%s", f"{commit}..develop"])
+        log = git_output(directory, ["log", "--format=%s", f"{commit}..develop"])
         return tuple(line for line in (log or "").splitlines() if line)
 
     # Files

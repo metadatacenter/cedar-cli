@@ -33,7 +33,10 @@ PAGE = Path(__file__).resolve().parents[2] / 'assets' / 'ui-review-board' / 'ind
 STATUSES = ('approved', 'needs-fix', 'deferred', 'option')
 IMAGE_TYPES = ('.png', '.jpg', '.jpeg', '.webp')
 DEFAULT_PORT = 47831
-APP_NAMES = {'designer': 'Designer', 'field-designer': 'Field Designer', 'workspace': 'Workspace', 'metadata-editor': 'Metadata Editor', 'openview': 'OpenView'}
+# The applications the review catalog captures, by the name a capture records and the name a person
+# reads, in the order the board lists them.
+APP_NAMES = {'designer': 'Designer', 'field-designer': 'Field Designer', 'workspace': 'Workspace',
+             'metadata-editor': 'Metadata Editor', 'openview': 'OpenView'}
 ANSWERS = 'answers.json'
 LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 BODY_LIMIT = 20000

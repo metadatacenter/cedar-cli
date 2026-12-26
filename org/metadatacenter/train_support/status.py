@@ -1,6 +1,7 @@
 """CEDAR train status."""
 from __future__ import annotations
 from rich.markup import escape
+from org.metadatacenter.docker_support.policy import CORE_IMAGE_COUNT
 from org.metadatacenter.util.BuildTrain import BuildTrain
 import datetime as dt
 import re
@@ -64,7 +65,7 @@ def _workflow_summary(payload):
     return (
         f'Workflow {workflow_state} | Maven {one(maven)} | '
         f'npm {_group_summary(npm, 3)} | Docker plan {one(docker_plan)} | '
-        f'images {_group_summary(docker, 27)} | verify {one(verify)}'
+        f'images {_group_summary(docker, CORE_IMAGE_COUNT)} | verify {one(verify)}'
     )
 
 
@@ -137,7 +138,8 @@ def _render_recovery(version, records, workflow):
     active = workflow and workflow.get('status') in {'queued', 'in_progress', 'waiting', 'pending'}
     if state.get('Docker') == 'recorded':
         _output_component.console.print('[green]Decision: complete; do not resume or abandon this train.[/green]')
-        _output_component.console.print('Publication: Maven, npm, and all 27 Docker images are verified.')
+        _output_component.console.print(
+            f'Publication: Maven, npm, and all {CORE_IMAGE_COUNT} Docker images are verified.')
         return True
     if active:
         _output_component.console.print('[yellow]Decision: still running; do not dispatch another train.[/yellow]')

@@ -1,9 +1,9 @@
 import typer
 from rich.console import Console
-from rich.markup import escape
 
 from org.metadatacenter import docker_build, docker_remove, docker_setup, docker_start, docker_stop
-from org.metadatacenter.util.ModeManager import ModeError, ModeManager
+from org.metadatacenter.util.CliResult import exit_on_failure, exit_on_mode_error
+from org.metadatacenter.util.ModeManager import ModeManager
 from org.metadatacenter.worker.DockerWorker import DockerWorker
 
 app = typer.Typer(no_args_is_help=True)
@@ -17,13 +17,10 @@ def require_docker_mode(ctx: typer.Context):
     # setup, validation, and removal commands remain behind the normal Docker-mode safety gate.
     if ctx.invoked_subcommand == "build":
         return
-    try:
+    with exit_on_mode_error(console):
         # Cleanup must remain available when the recorded deployment and selected mode disagree.
         ModeManager.require_surface(
             "docker", check_runtime=ctx.invoked_subcommand not in ModeManager.DOCKER_CLEANUP)
-    except ModeError as error:
-        console.print(f"[red]{escape(str(error))}[/red]")
-        raise typer.Exit(code=1)
 
 
 app.command("build")(docker_build.build)
@@ -43,11 +40,6 @@ app.add_typer(
     name="stop",
     help="Stop a complete deployment, Compose project, or individual component.",
 )
-
-
-def exit_on_failure(returncode):
-    if returncode:
-        raise typer.Exit(code=returncode)
 
 
 @app.command("status")

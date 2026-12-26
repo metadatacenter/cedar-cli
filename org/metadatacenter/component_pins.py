@@ -50,6 +50,7 @@ from org.metadatacenter.util.BuildSafety import BuildSafetyError
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.NodeBuildCheck import require_build_node
 from org.metadatacenter.util.Util import Util
+from org.metadatacenter.util.git_output import git_output as _git
 
 console = Console()
 
@@ -565,13 +566,6 @@ def _head(directory):
     if completed is None:
         raise ComponentPinError(f"cannot read the develop head of {directory.name}")
     return completed
-
-
-def _git(directory, arguments, environment=None):
-    completed = subprocess.run(["git", "-C", str(directory)] + arguments,
-                               capture_output=True, text=True, check=False,
-                               env={**invocation_environment(), **(environment or {})})
-    return completed.stdout.strip() if completed.returncode == 0 else None
 
 
 def _read_json(path):

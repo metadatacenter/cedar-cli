@@ -21,11 +21,10 @@ import threading
 import time
 import uuid
 
+from org.metadatacenter.ui_review_board import APP_NAMES
 from org.metadatacenter.util import atomic_file, process_group
 
 ASPECTS = ('alignment', 'grouping', 'hierarchy', 'wrapping', 'visibility', 'interaction')
-# The applications the review catalog captures, by the name a capture records and the name a person reads.
-APPS = {'designer': 'Designer', 'field-designer': 'Field Designer', 'workspace': 'Workspace', 'metadata-editor': 'Metadata Editor', 'openview': 'OpenView'}
 SCOPE = ('Review of recorded Designer evidence, not live interaction verification or release '
          'certification. Image delivery and complete assessments are recorded; model attention '
          'and absence of missed defects cannot be proved.')
@@ -53,11 +52,11 @@ separately by the coordinator.
 
 
 def scope(app):
-    return SCOPE.replace('recorded Designer evidence', f'recorded {APPS[app]} evidence')
+    return SCOPE.replace('recorded Designer evidence', f'recorded {APP_NAMES[app]} evidence')
 
 
 def rubric(app):
-    return RUBRIC.replace('the assembled CEDAR Designer', f'the assembled CEDAR {APPS[app]}')
+    return RUBRIC.replace('the assembled CEDAR Designer', f'the assembled CEDAR {APP_NAMES[app]}')
 
 
 def digest(data):
@@ -290,7 +289,7 @@ def inspect_packet(source):
     source = Path(source)
     raw = safe_file(source, 'capture.json').read_bytes()
     capture = json.loads(raw)
-    if capture.get('app') not in APPS:
+    if capture.get('app') not in APP_NAMES:
         raise ValueError('Capture names no application the review catalog covers: ' + repr(capture.get('app')))
     states = capture.get('states')
     if not isinstance(states, list) or not states:
@@ -1102,7 +1101,7 @@ def render_report(output, report):
                                'failed the existing calibration gate. Findings remain provisional; individual '
                                'scores and answers are retained under jobs/.')
     blockers = '<ol>' + ''.join('<li>' + esc(b) + '</li>' for b in visible_blockers) + '</ol>' if visible_blockers else ''
-    name = APPS.get(report['app'], report['app'])
+    name = APP_NAMES.get(report['app'], report['app'])
     page = ('<!doctype html><meta charset="utf-8"><title>' + esc(name) + ' review</title><style>'
             'body{font:16px system-ui;max-width:1000px;margin:32px auto;padding:0 20px;color:#173e3c}'
             'img{max-width:100%;max-height:650px;border:1px solid #ddd}li{margin:20px 0}</style>'
@@ -1319,7 +1318,7 @@ def coordinate(source, output, home, *, batch_size=8, workers=2, model=None, tim
         write_json(output / 'coverage.json', {'captureSha256': sha, 'states': ledger})
         write_json(output / 'report.json', report)
         render_report(output, report)
-        printer(f'{APPS[plan["app"]]} {verdict}: {len(ledger) - len(missing)}/{len(ledger)} states assessed; '
+        printer(f'{APP_NAMES[plan["app"]]} {verdict}: {len(ledger) - len(missing)}/{len(ledger)} states assessed; '
                 f'{len(report["findings"]) + len(automatic)} findings, {len(report["designDecisions"])} design decisions. '
                 f'{output / "report.html"}')
         return 2 if blockers else 1 if findings or automatic or designs else 0

@@ -3,6 +3,7 @@ from __future__ import annotations
 from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment, process_environment
 from org.metadatacenter import smoke_gate
+from org.metadatacenter.docker_support.policy import CORE_IMAGE_COUNT
 from org.metadatacenter.worker.ComponentWorker import (
     COMPONENT_REMEDY, ComponentGateError, ComponentWorker,
 )
@@ -14,7 +15,7 @@ from org.metadatacenter.util.BuildTrain import BuildTrain
 from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
 from org.metadatacenter.util.Util import Util
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import json
 import os
 import subprocess
@@ -93,8 +94,8 @@ def _configuration_summary():
         if not images or len(images) != len(set(images)) or any(not image for image in images):
             raise ValueError(f'Docker train {group} images must be present and unique')
         ordered_images.extend(images)
-    if len(ordered_images) != 27 or len(set(ordered_images)) != 27:
-        raise ValueError('Docker train must contain 27 unique core images')
+    if len(ordered_images) != CORE_IMAGE_COUNT or len(set(ordered_images)) != CORE_IMAGE_COUNT:
+        raise ValueError(f'Docker train must contain {CORE_IMAGE_COUNT} unique core images')
     if {item['image'] for item in frontends} != set(groups['frontends']):
         raise ValueError('frontend and Docker train image sets differ')
     return len(repositories), model, cee, len(frontends), len(additional)

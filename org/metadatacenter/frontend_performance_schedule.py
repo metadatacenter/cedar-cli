@@ -14,7 +14,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from org.metadatacenter.release_support.toolchain import ToolchainResolver
-from org.metadatacenter.util import atomic_file
+from org.metadatacenter.util import atomic_file, process_group
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.NodeBuildCheck import require_build_node
 from org.metadatacenter.util.Util import Util
@@ -247,7 +247,8 @@ def supervise(child, state, activity=idle_sample, sleep=time.sleep, clock=time.m
                 # its unfinished report says that its cleanup was not verified.
                 overdue = now-interrupted_at-CLEANUP_SECONDS
                 if overdue >= TERMINATION_SECONDS:
-                    kill_group(child)
+                    # The browser shares the session the suite was launched in.
+                    process_group.signal_group(child, signal.SIGKILL)
                 elif overdue >= 0 and not terminated:
                     child.terminate()
                     terminated = True
@@ -268,14 +269,6 @@ def supervise(child, state, activity=idle_sample, sleep=time.sleep, clock=time.m
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
-
-
-def kill_group(child):
-    """Kill the suite and the browser it started, which share the session it was launched in."""
-    try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
 
 
 def launch_agent(home, environment):

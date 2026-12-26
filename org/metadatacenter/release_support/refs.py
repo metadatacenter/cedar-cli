@@ -1,9 +1,8 @@
 """CEDAR release refs."""
 from __future__ import annotations
 from org.metadatacenter.util.InvocationContext import invocation_environment
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import datetime as dt
-import os
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
 )
@@ -18,6 +17,7 @@ from org.metadatacenter.release_support.state import (
 )
 from org.metadatacenter.release_support.workspace import (
     ReleaseWorkspacePreparer,
+    working_changes,
 )
 
 
@@ -130,15 +130,6 @@ class ReleaseRefCreator:
             )
         return name, email
 
-    def _working_changes(self, root: Path) -> set[str]:
-        changed = set(filter(None, self.git._run([
-            "git", "-C", str(root), "diff", "--name-only", "HEAD", "--",
-        ]).splitlines()))
-        untracked = set(filter(None, self.git._run([
-            "git", "-C", str(root), "ls-files", "--others", "--exclude-standard",
-        ]).splitlines()))
-        return changed | untracked
-
     @staticmethod
     def _verify_file_hashes(root: Path, expected: dict[str, str | None]) -> None:
         for relative, digest in expected.items():
@@ -193,7 +184,7 @@ class ReleaseRefCreator:
             head = self.git._run(["git", "-C", str(root), "rev-parse", "HEAD"])
             if head != source:
                 raise ReleaseError(f"{root} is at {head}, expected source {source}")
-            actual = self._working_changes(root)
+            actual = working_changes(self.git, root)
             expected_changes = set(task.get("expectedChangedFiles", task["expectedFiles"]))
             if actual != expected_changes:
                 raise ReleaseError(
@@ -207,7 +198,7 @@ class ReleaseRefCreator:
             self.git._run(["git", "-C", str(root), "switch", "--quiet", task["branch"]])
 
         if branch_tip == source:
-            actual = self._working_changes(root)
+            actual = working_changes(self.git, root)
             expected_changes = set(task.get("expectedChangedFiles", task["expectedFiles"]))
             if actual != expected_changes:
                 raise ReleaseError(
@@ -235,7 +226,7 @@ class ReleaseRefCreator:
             branch_tip = self.git._run(["git", "-C", str(root), "rev-parse", "HEAD"])
 
         record = self._verify_commit(root, task, branch_tip)
-        if self._working_changes(root):
+        if working_changes(self.git, root):
             raise ReleaseError(f"local ref creation left tracked changes in {task['repository']}")
         if task["tag"]:
             tag_ref = f"refs/tags/{task['tag']}"

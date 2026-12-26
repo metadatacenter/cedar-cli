@@ -488,6 +488,16 @@ class DockerDeploymentTest(unittest.TestCase):
         self.assertEqual(1, DockerWorker.start_frontends(detach=True))
         compose.assert_not_called()
 
+    def test_a_failed_write_leaves_the_recorded_deployment(self):
+        with tempfile.TemporaryDirectory() as cedar_home, patch.object(Util, 'cedar_home', cedar_home):
+            DockerWorker._record_active_deployment(DockerDeploymentMode.HYBRID, train='2.9.5-dev.20260901.1200')
+            with patch('os.replace', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                DockerWorker._record_active_deployment(DockerDeploymentMode.FULL)
+            self.assertEqual(DockerDeploymentMode.HYBRID, DockerWorker.active_deployment())
+            self.assertEqual('2.9.5-dev.20260901.1200', DockerWorker.active_train())
+            self.assertEqual(['docker-deployment.json'],
+                             os.listdir(os.path.dirname(DockerWorker._deployment_state_path())))
+
     def test_active_deployment_state_round_trips(self):
         with tempfile.TemporaryDirectory() as cedar_home, patch.object(Util, 'cedar_home', cedar_home):
             DockerWorker._record_active_deployment(DockerDeploymentMode.HYBRID)

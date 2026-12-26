@@ -1,4 +1,19 @@
+from contextlib import contextmanager
+
 import typer
+from rich.markup import escape
+
+from org.metadatacenter.util.ModeManager import ModeError
+
+
+@contextmanager
+def exit_on_mode_error(console, *also):
+    """Print a mode error, or an error of a type in `also`, and exit 1 rather than raise it."""
+    try:
+        yield
+    except (ModeError, *also) as error:
+        console.print(f"[red]{escape(str(error))}[/red]")
+        raise typer.Exit(code=1)
 
 
 def exit_on_failure(result):

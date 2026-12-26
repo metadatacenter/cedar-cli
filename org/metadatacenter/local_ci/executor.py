@@ -43,6 +43,7 @@ from org.metadatacenter.local_ci.expressions import (
     UnsupportedExpression, condition, interpolate, to_string)
 from org.metadatacenter.local_ci.workflows import git, step_key
 from org.metadatacenter.release_support.policy import REQUIRED_JAVA_MAJOR, REQUIRED_NODE_VERSION
+from org.metadatacenter.util import process_group
 
 DEFAULT_JOB_MINUTES = 360
 SAFE_VARIABLES = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "SHELL", "DOCKER_HOST",
@@ -643,9 +644,7 @@ class JobRunner:
                                       errors="replace", start_new_session=True)
 
         def stop(reason: str):
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+            if not process_group.signal_group(process, signal.SIGKILL):
                 process.kill()
             if container is not None:
                 # Killing docker exec leaves the step running inside; only ending the container

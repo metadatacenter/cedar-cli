@@ -1,7 +1,8 @@
 """CEDAR release planning."""
 from __future__ import annotations
+from org.metadatacenter.docker_support.policy import CORE_IMAGE_COUNT
 from org.metadatacenter.util.BuildTrain import BuildTrain
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 import copy
 import functools
 import datetime as dt
@@ -318,10 +319,10 @@ class ReleasePlanner:
         planned_names = [item.get("image") for item in planned if isinstance(item, dict)]
         verified_names = [item.get("image") for item in verified if isinstance(item, dict)]
         if (
-            len(planned_names) != 27 or len(set(planned_names)) != 27
+            len(planned_names) != CORE_IMAGE_COUNT or len(set(planned_names)) != CORE_IMAGE_COUNT
             or verified_names != planned_names
         ):
-            raise ReleaseError("Docker train is not complete for all 27 planned images")
+            raise ReleaseError(f"Docker train is not complete for all {CORE_IMAGE_COUNT} planned images")
         for item in verified:
             if not re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest", "")):
                 raise ReleaseError(

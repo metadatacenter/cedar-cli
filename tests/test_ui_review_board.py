@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -790,6 +791,15 @@ class DroppedConnectionTest(unittest.TestCase):
                     # One failed write, and no second attempt to send the client an error.
                     self.assertEqual(1, handler.wfile.writes)
                     self.assertTrue(handler.close_connection)
+
+
+class PageTest(unittest.TestCase):
+    def test_the_page_names_and_orders_the_applications_as_the_server_does(self):
+        page = board.PAGE.read_text(encoding='utf-8')
+        order = re.search(r"\bAPPS=\[([^\]]*)\]", page).group(1)
+        names = re.search(r"function appName\(a\)\{return \{([^}]*)\}", page).group(1)
+        self.assertEqual(list(board.APP_NAMES), re.findall(r"'([^']+)'", order))
+        self.assertEqual(board.APP_NAMES, dict(re.findall(r"'?([\w-]+)'?:'([^']+)'", names)))
 
 
 class BoardCommandTest(unittest.TestCase):

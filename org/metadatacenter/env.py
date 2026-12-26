@@ -4,7 +4,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from org.metadatacenter.util.ModeManager import ModeError
+from org.metadatacenter.util.CliResult import exit_on_mode_error
 from org.metadatacenter.worker.EnvWorker import EnvWorker
 
 app = typer.Typer(no_args_is_help=True)
@@ -25,19 +25,13 @@ class ArtifactKeyAction(str, Enum):
 @app.command("artifact-key", help="Initialize, rotate, or retire artifact's private service credential")
 def artifact_key(action: ArtifactKeyAction):
     from org.metadatacenter.util.ArtifactServiceKey import manage_artifact_key
-    try:
+    with exit_on_mode_error(console, OSError):
         console.print(manage_artifact_key(action.value))
-    except (ModeError, OSError) as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)
 
 
 def run(operation, *args):
-    try:
+    with exit_on_mode_error(console):
         operation(*args)
-    except ModeError as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)
 
 
 @app.command("status", help="Show the selected mode and its effective environment sources")

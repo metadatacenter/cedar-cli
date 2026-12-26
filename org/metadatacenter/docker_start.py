@@ -3,14 +3,14 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
-from rich.markup import escape
 
 from org.metadatacenter.model.DockerComponentTarget import (
     DockerFrontendTarget,
     DockerMicroserviceTarget,
 )
 from org.metadatacenter.util.BuildTrain import DockerTrain
-from org.metadatacenter.util.ModeManager import ModeError, ModeManager
+from org.metadatacenter.util.CliResult import exit_on_failure, exit_on_mode_error
+from org.metadatacenter.util.ModeManager import ModeManager
 from org.metadatacenter.worker.DockerWorker import DockerWorker
 
 app = typer.Typer(no_args_is_help=True)
@@ -51,19 +51,11 @@ LOCAL = typer.Option(
 )
 
 
-def exit_on_failure(returncode):
-    if returncode:
-        raise typer.Exit(code=returncode)
-
-
 @app.callback()
 def require_docker_mode():
-    try:
+    with exit_on_mode_error(console):
         mode = ModeManager.require_surface("docker")
         ModeManager.require_docker_start_compatible(mode)
-    except ModeError as error:
-        console.print(f"[red]{escape(str(error))}[/red]")
-        raise typer.Exit(code=1)
 
 
 def resolve_train(train, local, prefer_active=False):
@@ -146,11 +138,8 @@ def start_microservice(
 @app.command("frontends", help="Start all seven frontend containers.")
 def start_frontends(detach: bool = DETACH, pull: PullPolicy = PULL,
                     train: str = TRAIN, local: bool = LOCAL):
-    try:
+    with exit_on_mode_error(console):
         ModeManager.require_docker_frontends("start")
-    except ModeError as error:
-        console.print(f"[red]{escape(str(error))}[/red]")
-        raise typer.Exit(code=1)
     exit_on_failure(DockerWorker.start_frontends(
         detach, pull.value, resolve_train(train, local, prefer_active=True)))
 
@@ -162,11 +151,8 @@ def start_frontend(
         pull: PullPolicy = PULL,
         train: str = TRAIN,
         local: bool = LOCAL):
-    try:
+    with exit_on_mode_error(console):
         ModeManager.require_docker_frontends("start")
-    except ModeError as error:
-        console.print(f"[red]{escape(str(error))}[/red]")
-        raise typer.Exit(code=1)
     exit_on_failure(DockerWorker.start_frontend(
         frontend.value,
         detach,

@@ -3,10 +3,9 @@ from __future__ import annotations
 from org.metadatacenter.release_support.layout import development_tool
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.SubprocessDiagnostics import describe_subprocess_failure
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import datetime as dt
 import json
-import os
 import re
 import subprocess
 from org.metadatacenter.release_support.errors import (
@@ -28,6 +27,13 @@ from org.metadatacenter.release_support.state import (
 from org.metadatacenter.release_support.transport import (
     _raise_command_failure,
 )
+
+
+def working_changes(git, root: Path) -> set[str]:
+    """The files a checkout changes or adds against its head, read through `git._run`."""
+    changed = git._run(["git", "-C", str(root), "diff", "--name-only", "HEAD", "--"])
+    untracked = git._run(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"])
+    return set(filter(None, [*changed.splitlines(), *untracked.splitlines()]))
 
 
 class ReleaseWorkspacePreparer:
