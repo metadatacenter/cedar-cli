@@ -1,3 +1,7 @@
+import contextlib
+import http.client
+import io
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +12,7 @@ from org.metadatacenter import release_train
 from org.metadatacenter.release_support.errors import ReleaseError
 from org.metadatacenter.release_support.follow_through import (
     BASELINES,
+    _cli_runner,
     baseline_count_changes,
     follow_through_steps,
     run_follow_through,
@@ -174,6 +179,14 @@ class KeycloakWaitTest(unittest.TestCase):
             self.assertTrue(wait.ready())
         self.assertEqual(2.0, now[0])
 
+    def test_a_realm_that_drops_the_connection_has_not_answered(self):
+        from org.metadatacenter.release_support.follow_through import KeycloakWait
+        for error in (http.client.RemoteDisconnected("closed"), http.client.BadStatusLine("?"),
+                      ConnectionRefusedError()):
+            with self.subTest(error=type(error).__name__), \
+                    patch("urllib.request.urlopen", side_effect=error):
+                self.assertFalse(KeycloakWait()._realm_answers())
+
 
 class BaselineStepTest(unittest.TestCase):
 
@@ -197,6 +210,44 @@ class BaselineStepTest(unittest.TestCase):
         recorder = Recorder(dirty_after=False)
         self.assertEqual(0, follow(recorder, start="baselines")[0])
         self.assertNotIn("commit", recorder.git_calls)
+
+    def test_a_refresh_an_earlier_attempt_could_not_push_is_pushed_on_the_retry(self):
+        class Stranded(Recorder):
+            pushed = False
+
+            def git(self, directory, *arguments):
+                super().git(directory, *arguments)
+                if arguments[0] == "push" and not self.pushed:
+                    self.pushed = True
+                    raise ReleaseError("git push --quiet failed: connection reset")
+                return "c" * 40 if arguments[0] == "rev-list" else (
+                    f" M {BASELINES}" if arguments[0] == "status" and self.dirty() else "")
+
+            def dirty(self):
+                return self.git_calls.count("status") == 2
+
+        recorder = Stranded(dirty_before=False, dirty_after=True)
+        recorder.status = iter([False] * 4)
+        code, said = follow(recorder)
+        self.assertEqual(1, code)
+        self.assertIn("connection reset", said[-2])
+        self.assertIn("cedarcli release follow-through --from baselines", said[-1])
+
+        code, said = follow(recorder, start="baselines")
+        self.assertEqual(0, code)
+        self.assertEqual(["status", "status", "commit", "push", "status", "status", "rev-list", "push"],
+                         recorder.git_calls)
+        self.assertTrue(any("earlier attempt" in line for line in said))
+
+    def test_a_captured_command_shows_its_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cli = Path(directory) / "cedar-cli" / "cli.sh"
+            cli.parent.mkdir()
+            cli.write_text("echo listed; echo refused >&2; exit 3\n")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                self.assertEqual((3, "listed\n"), _cli_runner(directory)(["publish"], capture=True))
+        self.assertEqual(("listed\n", "refused\n"), (stdout.getvalue(), stderr.getvalue()))
 
     def test_only_moved_counts_are_reported(self):
         self.assertEqual([], baseline_count_changes(REFRESHED))

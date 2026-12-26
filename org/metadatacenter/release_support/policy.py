@@ -146,6 +146,15 @@ def maven_dependency_version(artifact: str, version: str) -> re.Pattern:
     )
 
 
+def exact_marker(marker: str) -> re.Pattern:
+    """A version, or an assignment of one, that is not part of a longer version or name.
+
+    `2.9.4-SNAPSHOT` is found neither in `12.9.4-SNAPSHOT` nor in `2.9.4-SNAPSHOT.1`. A full stop
+    that ends a sentence is no part of the version before it.
+    """
+    return re.compile(rb"(?<![\w.-])" + re.escape(marker.encode()) + rb"(?![\w-]|\.\w)")
+
+
 # The Node release, the JDK major and their checksums are declared once, in toolchain.json.
 REQUIRED_NODE_VERSION = f"v{TOOLCHAIN.node_version}"
 
@@ -405,18 +414,6 @@ def _validate_stable_version(value: str, label: str) -> str:
 
 def _stable_version_key(value: str) -> tuple[int, int, int]:
     return tuple(int(part) for part in value.split("."))
-
-
-MINIFIED_TOKEN_SPLIT = re.compile(rb"([A-Za-z_$][A-Za-z0-9_$]*)")
-
-
-MINIFIED_NAME_RE = re.compile(rb"^[A-Za-z_$][A-Za-z0-9_$]{0,2}$")
-
-
-# Words a minifier never hands to a local, so a difference in one is a code change however short.
-RESERVED_SHORT_WORDS = frozenset({
-    b"do", b"if", b"in", b"for", b"let", b"new", b"try", b"var", b"of", b"NaN",
-})
 
 
 ABANDONABLE_RELEASE_PHASES = frozenset({

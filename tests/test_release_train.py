@@ -1,4 +1,4 @@
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import base64
 import copy
 import hashlib
@@ -14,17 +14,19 @@ import inspect
 import re
 import shutil
 import unittest
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, patch
 from org.metadatacenter.util.BuildSafety import EmbeddedMongoProcess
 
 import typer
 from typer.testing import CliRunner
 
 from org.metadatacenter import release_train
-from org.metadatacenter.release_support import integration, lifecycle, preflight, validation
-from org.metadatacenter.release_support import archives, publication
+from org.metadatacenter.release_support import development, integration, lifecycle, preflight
+from org.metadatacenter.release_support import archives, publication, validation
+from org.metadatacenter.release_support import state as state_module
 from org.metadatacenter.release_support.publication import _extract_source_archive
 from org.metadatacenter.release_support.scheduling import build_edges
 from org.metadatacenter.release_support.planning import _verify_public_records
@@ -32,6 +34,7 @@ from org.metadatacenter.release_support.policy import (
     NEXUS_NPM_REGISTRY,
     NEXUS_NPM_RETAINED_REGISTRY,
     PUBLIC_COMPONENTS,
+    exact_marker,
 )
 from org.metadatacenter.release_train import (
     DEV_CEE_NAME,
@@ -1648,6 +1651,29 @@ class ReleaseStateAndCliTest(unittest.TestCase):
             manifest, _ = state.read_current_manifest()
             self.assertEqual({"cedar-design-tokens": "40531448159"},
                              manifest["acceptances"]["redDevelopment"])
+
+    def test_a_refused_resume_records_no_acceptance(self):
+        gated = []
+
+        def refuse(manifest):
+            gated.append(manifest["acceptances"]["redDevelopment"])
+            raise typer.Exit(1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = ReleaseState(root=Path(directory))
+            state.start(manifest_fixture())
+            with patch.object(release_train, "ReleaseState", return_value=state), \
+                    patch.object(release_train, "_activate_toolchain"), \
+                    patch.object(release_train, "_release_resume_gate_or_exit", refuse):
+                result = self.runner.invoke(release_train.app, [
+                    "resume", "--accept-red-development", "cedar-design-tokens=40531448159"])
+            manifest, _ = state.read_current_manifest()
+
+        self.assertEqual(1, result.exit_code, result.output)
+        self.assertEqual([{"cedar-design-tokens": "40531448159"}], gated)
+        self.assertNotIn("redDevelopment", manifest.get("acceptances") or {})
+
+    def test_a_malformed_red_development_acceptance_is_refused(self):
         result = self.runner.invoke(
             release_train.app, ["resume", "--accept-red-development", "no-run-id"])
         self.assertEqual(1, result.exit_code)
@@ -1874,7 +1900,7 @@ class ReleaseStateAndCliTest(unittest.TestCase):
             def finish(_delay):
                 state.update_current_manifest({"phase": "accepted", "failure": None})
 
-            with release_train.console.capture() as capture:
+            with state.exclusive(), release_train.console.capture() as capture:
                 manifest, _path, code = release_train._watch_release(
                     state, sleeper=finish, interval=0, heartbeat=60,
                 )
@@ -1901,7 +1927,7 @@ class ReleaseStateAndCliTest(unittest.TestCase):
                     "phase": "accepted", "failure": None, "retry": None,
                 })
 
-            with release_train.console.capture() as capture:
+            with state.exclusive(), release_train.console.capture() as capture:
                 manifest, _path, code = release_train._watch_release(
                     state, sleeper=finish, interval=0, heartbeat=60,
                 )
@@ -1909,6 +1935,39 @@ class ReleaseStateAndCliTest(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual("accepted", manifest["phase"])
         self.assertIn("retry 1/5 in 30s", capture.get())
+
+    def _watch(self, phase, failure=None):
+        with tempfile.TemporaryDirectory() as directory:
+            state = ReleaseState(root=Path(directory))
+            state.start(manifest_fixture())
+            state.update_current_manifest({"phase": phase, "failure": failure})
+            with release_train.console.capture() as capture:
+                _manifest, _path, code = release_train._watch_release(
+                    state, sleeper=lambda _delay: self.fail("the watch kept waiting"))
+        return code, capture.get()
+
+    def test_a_watch_ends_when_the_controller_stopped_without_a_failure(self):
+        code, output = self._watch("validating-builds")
+
+        self.assertEqual(1, code)
+        self.assertIn("stopped without recording a failure", " ".join(output.split()))
+
+    def test_a_watch_started_after_acceptance_reports_success(self):
+        code, output = self._watch("accepted")
+
+        self.assertEqual(0, code)
+        self.assertNotIn("stopped without recording", output)
+
+    def test_a_failure_that_reads_as_markup_is_shown_as_it_was_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = ReleaseState(root=Path(directory))
+            state.start(manifest_fixture())
+            manifest, path = state.update_current_manifest({
+                "phase": "build-validation-failed", "failure": "npm [/red] exited [1]"})
+            with release_train.console.capture() as capture:
+                release_train._render_release_status(manifest, path)
+
+        self.assertIn("npm [/red] exited [1]", capture.get())
 
     def test_abandon_command_records_the_operator_reason(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
@@ -4106,6 +4165,30 @@ class ReleaseBranchRetirementTest(unittest.TestCase):
                 f"{repository} kept a superseded release branch",
             )
 
+    def test_a_release_branch_somebody_else_made_is_left_alone(self):
+        state, integrator, remotes, _completed = (
+            ReleaseRemoteIntegrationTest.make_integrated_release()
+        )
+        manifest, _ = state.read_current_manifest()
+        self._strand_older_releases(remotes)
+        others = {"release/notes", "release/pre-9.9.1-hotfix", "release/post-9.9.2",
+                  "release/pre-flight-checks"}
+        for remote in remotes.values():
+            for branch in others:
+                subprocess.run([
+                    "git", "--git-dir", str(remote), "update-ref", f"refs/heads/{branch}",
+                    "refs/heads/main",
+                ], check=True)
+
+        retirement = integrator.retire_superseded_release_branches(manifest)
+
+        self.assertEqual([], retirement["failures"])
+        self.assertEqual(4 * len(remotes), retirement["branchCount"])
+        for repository, remote in remotes.items():
+            with self.subTest(repository=repository):
+                self.assertLessEqual(others, self._branches(remote))
+                self.assertNotIn("release/pre-9.9.1", self._branches(remote))
+
     def test_a_remote_that_refuses_a_delete_is_reported_rather_than_raised(self):
         """The release is already accepted by the time this runs, so it cannot fail it."""
         state, integrator, remotes, _completed = (
@@ -4493,7 +4576,8 @@ class ReleaseArtifactPublicationTest(unittest.TestCase):
             publisher._upload = lambda destination, content: uploads.append(
                 (destination, content))
 
-            with release_train.console.capture() as capture:
+            # The files are uploaded on worker threads, which a console capture does not see.
+            with redirect_stdout(io.StringIO()) as output:
                 record = publisher._publish_maven_release(task)
 
         self.assertEqual([0, 1, 2], [item["completedFiles"] for item in progress])
@@ -4503,7 +4587,66 @@ class ReleaseArtifactPublicationTest(unittest.TestCase):
         self.assertEqual(1, record["uploadedFiles"])
         self.assertEqual(1, record["existingFiles"])
         self.assertEqual(1, len(uploads))
-        self.assertIn("2/2 files", capture.get())
+        self.assertIn("2/2 files", output.getvalue())
+
+    def test_a_connection_that_breaks_mid_response_is_retryable(self):
+        http = SimpleNamespace(opener=None)
+        publisher = ReleaseArtifactPublisher(
+            ReleaseState(root=Path(tempfile.gettempdir()) / "upload-state"), http=http,
+            environment=PREFLIGHT_ENVIRONMENT)
+        for error in (RemoteDisconnected("closed"), BadStatusLine("?"), IncompleteRead(b""),
+                      TimeoutError("slow")):
+            http.opener = Mock(side_effect=error)
+            with self.subTest(error=type(error).__name__), \
+                    self.assertRaises(RetryableReleaseError):
+                publisher._upload("https://nexus.example/repository/releases/a.jar", b"content")
+
+    def test_the_ledger_is_written_for_the_first_and_last_file_and_once_a_second_between(self):
+        class Files:
+            progress_reporter = None
+
+            @staticmethod
+            def ensure_nexus_ready(_purpose):
+                return None
+
+            @staticmethod
+            def tasks(_manifest):
+                return [{"id": "maven:release:publish", "kind": "maven-release-upload"}]
+
+            @staticmethod
+            def snapshot_tasks(_manifest):
+                return []
+
+            @staticmethod
+            def verify_record(_manifest, _record, _tasks=None):
+                return None
+
+            def run_task(self, _manifest, task):
+                for completed in range(0, 101):
+                    clock[0] += 0.05
+                    self.progress_reporter({"task": task["id"], "completedFiles": completed,
+                                            "totalFiles": 100})
+                raise ReleaseError("stopped after the last file")
+
+        clock = [1000.0]
+        state, integrator, _remotes, _manifest = self.make_release()
+        written = []
+        update = state.update_current_manifest
+
+        def recording(changes):
+            progress = (changes.get("artifactPublication") or {}).get("inProgressTask")
+            if isinstance(progress, dict) and "completedFiles" in progress:
+                written.append(progress["completedFiles"])
+            return update(changes)
+
+        with patch.object(state, "update_current_manifest", recording), \
+                patch.object(lifecycle, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+                self.assertRaisesRegex(ReleaseError, "stopped after the last file"):
+            publish_active_release(state, Files(), remote_integrator=integrator)
+
+        self.assertEqual((0, 100), (written[0], written[-1]))
+        self.assertGreaterEqual(len(written), 5)
+        self.assertLessEqual(len(written), 8)
 
     def test_in_progress_maven_file_count_is_checkpointed_and_rendered(self):
         class ProgressThenFailure:
@@ -5056,6 +5199,18 @@ class ReleasePreflightTest(unittest.TestCase):
 
         self.assertEqual([False], [finding.fatal for finding in findings])
 
+    def test_node_is_checked_when_java_is_missing(self):
+        commands = FakeCommands({
+            ("java", "-version"): FakeCompletedProcess(returncode=127, stderr="not found"),
+            ("node", "--version"): FakeCompletedProcess(stdout="v22.22.0"),
+        })
+        messages = [finding.message for finding in
+                    self._preflight(commands=commands).check_toolchain()]
+
+        self.assertEqual(2, len(messages))
+        self.assertIn("java is not on PATH", messages[0])
+        self.assertIn("v22.22.0", messages[1])
+
     def test_node_other_than_the_release_pin_is_refused(self):
         commands = FakeCommands({
             ("java", "-version"): FakeCompletedProcess(
@@ -5093,6 +5248,26 @@ class ReleasePreflightTest(unittest.TestCase):
 
         self.assertGreater(large_budget.required_bytes, small_budget.required_bytes)
         self.assertIn("Maven release/next builds", large_budget.summary())
+
+    def test_a_release_past_its_builds_needs_no_room_for_them(self):
+        manifest = manifest_fixture()
+        manifest.update({
+            "sourceRepositories": {"source": "a" * 40},
+            "releaseRepositories": ["source"],
+            "mavenRepositories": ["source"],
+        })
+        required = {}
+        for phase in ("validated", "started", "build-validation-failed", "builds-validated",
+                      "artifact-publication-failed", "accepted"):
+            budget = release_train.ReleaseSpaceEstimator({**manifest, "phase": phase}).estimate()
+            required[phase] = budget.required_bytes
+            self.assertIn("publication caches and logs", budget.summary())
+
+        self.assertEqual(required["validated"], required["started"])
+        self.assertEqual(required["validated"], required["build-validation-failed"])
+        self.assertLess(required["builds-validated"], required["validated"])
+        self.assertEqual(required["builds-validated"], required["artifact-publication-failed"])
+        self.assertEqual(required["builds-validated"], required["accepted"])
 
     def test_disk_failure_reports_the_estimate_breakdown(self):
         budget = release_train.ReleaseSpaceBudget(
@@ -5483,6 +5658,36 @@ class ReleasePreflightTest(unittest.TestCase):
             "does not declare CEDAR_NPM_REGISTRY" in message for message in messages))
         self.assertFalse(any("CEDAR_TEMPLATE_EDITOR_NPM_VERSION" in message for message in messages))
         self.assertFalse(any("does not contain" in message for message in messages))
+
+    def _docker_script_messages(self, script):
+        with tempfile.TemporaryDirectory() as directory:
+            self._checked_out(directory, "cedar-docker-build")
+            manifest = self._release_of("cedar-docker-build")
+            manifest["dockerFrontendDefaults"] = {
+                "nextDevelopment": {"CEDAR_WORKSPACE_NPM_VERSION": "2.9.3-dev.1"}, "release": {}}
+            commands = FakeCommands({
+                ("git", "-C", str(Path(directory) / "cedar-docker-build"), "show"):
+                    FakeCompletedProcess(stdout=script),
+            })
+            return [finding.message for finding in self._preflight(
+                manifest=manifest, root=directory, commands=commands).check_source_contract()]
+
+    def test_a_docker_default_declared_twice_is_refused(self):
+        """The release rewrites one declaration, and the shell would take the other."""
+        messages = self._docker_script_messages(
+            "export IMAGE_VERSION=2.9.3-SNAPSHOT\nexport CEDAR_MAVEN_VERSION=2.9.3-SNAPSHOT\n"
+            "export CEDAR_WORKSPACE_NPM_VERSION=2.8.0\nexport CEDAR_WORKSPACE_NPM_VERSION=2.9.0\n")
+
+        self.assertTrue(any("declares CEDAR_WORKSPACE_NPM_VERSION 2 times" in message
+                            for message in messages), messages)
+
+    def test_a_longer_version_does_not_stand_for_the_source_version(self):
+        messages = self._docker_script_messages(
+            "export IMAGE_VERSION=2.9.3-SNAPSHOT.1\nexport CEDAR_MAVEN_VERSION=2.9.3-SNAPSHOT\n"
+            "export CEDAR_WORKSPACE_NPM_VERSION=2.8.0\n")
+
+        self.assertEqual(1, sum("does not contain" in message and "IMAGE_VERSION" in message
+                                for message in messages), messages)
 
     def test_missing_preserved_distribution_input_fails_source_contract(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -6564,22 +6769,51 @@ class ReleaseStageOrderTest(unittest.TestCase):
     def test_every_phase_a_stage_records_can_be_resumed_from(self):
         """A phase no stage accepts is a release that resume cannot move."""
         recorded = set()
-        for stage in release_train.RELEASE_STAGES:
-            recorded.add(stage.done_phase)
-        recorded.update(release_train.REWIND_TO_FRONTENDS)
-        source = inspect.getsource(release_train)
-        for match in re.finditer(r'"phase": "([a-z-]+)"', source):
-            recorded.add(match.group(1))
-        # The planner stamps "validated" on a manifest that is not yet an active release;
-        # ReleaseState.start replaces it with "started" before any stage sees it.
-        recorded.discard("validated")
-        accepted = set(release_train.REWIND_TO_FRONTENDS)
-        accepted.update(release_train.RELEASE_FINAL_PHASES)
-        for stage in release_train.RELEASE_STAGES:
+        for module in (lifecycle, development, state_module):
+            recorded.update(re.findall(
+                r"""["']phase["']\]?\s*(?::|=(?!=))\s*["']([a-z-]+)["']""", inspect.getsource(module)))
+        # A scan that stopped finding the phases would pass whatever the stages accept.
+        self.assertLessEqual(
+            {stage.done_phase for stage in self._stages()} | {"started", "abandoned"}, recorded)
+        accepted = set(release_train.REWIND_TO_FRONTENDS) | set(release_train.RELEASE_FINAL_PHASES)
+        for stage in self._stages():
             accepted |= stage.entry_phases
         self.assertEqual(
             set(), recorded - accepted,
             "these phases can be recorded but no stage or rewind accepts them")
+
+    @staticmethod
+    def _stages():
+        return lifecycle.release_stages({"developmentVerificationPolicy": 1})
+
+    def test_every_stage_runs_from_each_phase_it_is_listed_for(self):
+        """A stage list that names a phase the stage itself refuses strands the release there."""
+        class Reached(Exception):
+            """The stage got past its phase check and touched its first collaborator."""
+
+        class Collaborator:
+            def __getattr__(self, name):
+                raise Reached(name)
+
+        class Dependencies(dict):
+            def get(self, key, default=None):
+                return self[key]
+
+            def __missing__(self, key):
+                return Collaborator()
+
+        for policy in (None, 1):
+            manifest = {**manifest_fixture(), "developmentVerificationPolicy": policy,
+                        "developmentVerification": {"completedAt": "2026-08-26T00:00:00+00:00"}}
+            for stage in lifecycle.release_stages(manifest):
+                for phase in sorted(stage.entry_phases):
+                    with self.subTest(stage=stage.name, phase=phase, policy=policy), \
+                            tempfile.TemporaryDirectory() as directory:
+                        state = ReleaseState(root=Path(directory))
+                        state.start(manifest)
+                        state.update_current_manifest({"phase": phase})
+                        with self.assertRaises(Reached):
+                            stage(state, Dependencies())
 
 
 class ReleaseResumptionTest(unittest.TestCase):
@@ -7085,9 +7319,39 @@ class DockerDefaultStampingTest(unittest.TestCase):
         self.assertIn("export IMAGE_VERSION=2.9.3\n", content)
         self.assertNotIn("gold", content)
 
+    def test_a_default_is_written_as_given(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._script(directory, "export CEDAR_NPM_REGISTRY=https://old.example\n")
+            ReleaseVersionPreparer._stamp_docker_build(
+                root, "2.9.3-SNAPSHOT", "2.9.3", {"CEDAR_NPM_REGISTRY": r"https://new.example/\1\g<0>"})
+            content = (root / "bin" / "cedar-images-base.sh").read_text(encoding="utf-8")
 
-if __name__ == "__main__":
-    unittest.main()
+        self.assertIn("export CEDAR_NPM_REGISTRY=https://new.example/\\1\\g<0>\n", content)
+
+
+class ExactVersionTest(unittest.TestCase):
+    """Stamping one version must not rewrite part of another."""
+
+    def test_only_the_whole_version_is_found(self):
+        marker = exact_marker("2.9.4-SNAPSHOT")
+        for text in ("<version>2.9.4-SNAPSHOT</version>", "cedar-java:2.9.4-SNAPSHOT\n",
+                     "VERSION=2.9.4-SNAPSHOT", '"2.9.4-SNAPSHOT",', "Builds 2.9.4-SNAPSHOT."):
+            with self.subTest(text=text):
+                self.assertTrue(marker.search(text.encode()))
+        for text in ("12.9.4-SNAPSHOT", "1.2.9.4-SNAPSHOT", "2.9.4-SNAPSHOT.1", "2.9.4-SNAPSHOT-dev",
+                     "2.9.4-SNAPSHOTS", "2x9.4-SNAPSHOT", "library-2.9.4-SNAPSHOT"):
+            with self.subTest(text=text):
+                self.assertFalse(marker.search(text.encode()))
+
+    def test_a_longer_version_in_the_same_pom_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "pom.xml").write_text(
+                "<version>2.9.4-SNAPSHOT</version><other>12.9.4-SNAPSHOT</other>", encoding="utf-8")
+            self.assertEqual({"pom.xml"}, ReleaseVersionPreparer._stamp_maven(
+                root, "2.9.4-SNAPSHOT", "2.9.4"))
+            self.assertEqual("<version>2.9.4</version><other>12.9.4-SNAPSHOT</other>",
+                             (root / "pom.xml").read_text(encoding="utf-8"))
 
 
 class ReleaseReadinessTest(unittest.TestCase):
@@ -7188,3 +7452,7 @@ class PackagingPreflightTest(unittest.TestCase):
                 directory, surfaces=[{"id": "absent", "repository": "nowhere", "directory": "."}])
 
             self.assertEqual([], findings)
+
+
+if __name__ == "__main__":
+    unittest.main()

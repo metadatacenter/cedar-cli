@@ -78,6 +78,13 @@ def _environment_with_nexus_credentials(environment=None) -> dict:
         raise ReleaseError(str(error)) from error
 
 
+def required(value, what: str):
+    """The value a registry or the train state has to hold, refused by name when it is absent."""
+    if value is None:
+        raise ReleaseError(f"{what} is missing")
+    return value
+
+
 class HttpClient:
     """Small authenticated reader used for state and npm registry artifacts."""
 

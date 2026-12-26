@@ -27,6 +27,7 @@ import xml.etree.ElementTree as ET
 import typer
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 from org.metadatacenter.github_ci import (
@@ -186,8 +187,6 @@ from org.metadatacenter.release_support.policy import (
     MAVEN_GENERATED_VERSION_FILES,
     MAVEN_RELEASE_REPOSITORY,
     MAVEN_SNAPSHOT_REPOSITORY,
-    MINIFIED_NAME_RE,
-    MINIFIED_TOKEN_SPLIT,
     MINIMUM_SPACE_HEADROOM_BYTES,
     NEXT_DEVELOPMENT_VERSION_FILES,
     NEXT_VERSION_RE,
@@ -210,7 +209,6 @@ from org.metadatacenter.release_support.policy import (
     REQUIRED_JAVA_MAJOR,
     REQUIRED_NODE_VERSION,
     REQUIRED_TOOLS,
-    RESERVED_SHORT_WORDS,
     RETRYABLE_TRANSPORT_TEXT,
     SHA256_RE,
     SPACE_HEADROOM_PERCENT,
@@ -372,7 +370,7 @@ def _build_or_exit(
             component_versions=component_versions,
         )
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(1) from error
 
 
@@ -403,7 +401,7 @@ def _release_gate_or_exit(
             accepted_main_only=accepted_main_only,
         ).run()
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(1) from error
     _render_preflight_findings(findings)
 
@@ -417,7 +415,7 @@ def _release_resume_gate_or_exit(manifest: dict) -> None:
             accepted_main_only=accepted_main_only,
         ).run_resume()
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(1) from error
     _render_preflight_findings(findings)
 
@@ -469,7 +467,7 @@ def readiness(
         findings = readiness_findings(
             cedar_home, release_version, next_version, packaging=not skip_packaging)
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(1) from error
     if not findings:
         console.print("[green]Release readiness: every workspace precondition settled[/green]")
@@ -568,7 +566,7 @@ def start(
             with release_heartbeat(state):
                 active = _drive_release(state, verbose=verbose)
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         if state.current_path.exists():
             console.print("Release state and the failed attempt were retained; use cedarcli release resume.")
         raise typer.Exit(1) from error
@@ -625,14 +623,16 @@ def resume(
                 acceptances = dict(active.get("acceptances") or {})
                 acceptances["redDevelopment"] = dict(sorted(
                     {**(acceptances.get("redDevelopment") or {}), **accepted_red_development}.items()))
-                active, path = state.update_current_manifest({"acceptances": acceptances})
+                active = {**active, "acceptances": acceptances}
             _release_resume_gate_or_exit(active)
+            if accepted_red_development:
+                active, path = state.update_current_manifest({"acceptances": acceptances})
             console.print("Compact progress is shown below; full task output is retained in attempt logs.")
             console.print("A second terminal may run: cedarcli release status --watch")
             with release_heartbeat(state):
                 manifest = _drive_release(state, verbose=verbose)
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(1) from error
     _render_plan(manifest)
     console.print(f"Phase:               {manifest['phase']}")
@@ -680,7 +680,7 @@ def follow_through(
             Path(cedar_home), manifest["releaseVersion"], steps, start=start,
             say=lambda message: console.print(message, markup=False))
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(1) from error
     if code:
         raise typer.Exit(code)
@@ -699,7 +699,7 @@ def abandon(
         with state.exclusive():
             manifest, path = abandon_active_release(release_version, reason, state)
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(1) from error
     console.print(f"Abandoned release:   {manifest['releaseVersion']}")
     console.print(f"Previous phase:      {manifest['abandonment']['previousPhase']}")
@@ -716,7 +716,7 @@ def status(
         state = ReleaseState()
         manifest, path = state.read_current_manifest()
     except ReleaseError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         raise typer.Exit(1) from error
     _render_plan(manifest)
     if watch:

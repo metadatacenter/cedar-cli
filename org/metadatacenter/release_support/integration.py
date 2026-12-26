@@ -3,7 +3,6 @@ from __future__ import annotations
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from pathlib import Path, PurePosixPath
 import datetime as dt
-import os
 import re
 import tempfile
 from org.metadatacenter.release_support.parallel import checked_map
@@ -93,14 +92,13 @@ class ReleaseRemoteIntegrator:
         cedar_home = self.environment.get("CEDAR_HOME")
         if not cedar_home:
             raise ReleaseError("CEDAR_HOME is not set")
-        findings: dict[str, list[str]] = {}
+        repositories = _integration_repositories(manifest)
+        captured = len(repositories)
         # Every repository is examined before the refusal, because the remedy depends on how many
         # moved. One drifted repository can often be explained; eighteen means the train is spent
         # and a new one has to be built, and reporting only the first hides that difference.
-        drifted: list[tuple[str, str]] = []
-        captured = 0
-        for repository in _integration_repositories(manifest):
-            captured += 1
+        def compare(repository: str) -> tuple[str | None, list[str]]:
+            """The train source this develop has left, or the paths main alone changed."""
             source = manifest.get("sourceRepositories", {}).get(repository)
             if not source:
                 raise ReleaseError(f"{repository} has no recorded train source")
@@ -114,8 +112,7 @@ class ReleaseRemoteIntegrator:
             if develop is None or main is None:
                 raise ReleaseError(f"{repository} remote must contain main and develop")
             if develop != source:
-                drifted.append((repository, source))
-                continue
+                return source, []
             self.git._run([
                 "git", "-C", str(root), "fetch", "--quiet", "--no-tags", remote,
                 "+refs/heads/main:refs/remotes/cedar-release/survey-main",
@@ -134,12 +131,14 @@ class ReleaseRemoteIntegrator:
                 "git", "-C", str(root), "diff", "--name-only", base,
                 "refs/remotes/cedar-release/survey-develop",
             ]).splitlines())
-            replaced = sorted(
+            return None, sorted(
                 path for path in changed_on_main - changed_on_develop
                 if path and PurePosixPath(path).name not in self.SURVEY_VERSION_FILES
             )
-            if replaced:
-                findings[repository] = replaced
+
+        answers = list(zip(repositories, checked_map(compare, repositories, workers=8)))
+        drifted = [(repository, source) for repository, (source, _paths) in answers if source]
+        findings = {repository: paths for repository, (_source, paths) in answers if paths}
         if len(drifted) == 1:
             repository, source = drifted[0]
             raise ReleaseError(
@@ -595,6 +594,9 @@ class ReleaseRemoteIntegrator:
             raise ReleaseError(
                 f"remote develop no longer contains the integrated commit for {repository}")
 
+    # The branches `ReleaseRefCreator` names: release/pre-2.9.4 and release/post-2.9.5-SNAPSHOT.
+    RELEASE_BRANCH_RE = r"release/(?:pre-\d+\.\d+\.\d+|post-\d+\.\d+\.\d+-SNAPSHOT)"
+
     def retire_superseded_release_branches(self, manifest: dict) -> dict:
         """Delete the release branches earlier releases left behind.
 
@@ -630,13 +632,15 @@ class ReleaseRemoteIntegrator:
                 remote = self.remote_resolver(repository)
                 listing = self.git._run([
                     "git", "-C", str(root), "ls-remote", "--heads", remote,
-                    "refs/heads/release/*",
+                    "refs/heads/release/pre-*", "refs/heads/release/post-*",
                 ])
                 present = sorted({
                     line.split("\t", 1)[-1][len("refs/heads/"):]
                     for line in listing.splitlines() if line.strip()
                 })
-                superseded = [branch for branch in present if branch not in keep]
+                # Only the pair a release writes. Any other release/ branch is somebody's work.
+                superseded = [branch for branch in present if branch not in keep
+                              and re.fullmatch(self.RELEASE_BRANCH_RE, branch)]
                 if not superseded:
                     return None, None
                 self.git._run([

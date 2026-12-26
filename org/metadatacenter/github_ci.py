@@ -254,7 +254,7 @@ def fetch_run_jobs(
         if attempt is not None
         else f"repos/{owner_repo}/actions/runs/{run_id}/jobs"
     )
-    last_error: GithubCIProbeError | None = None
+    last_error = GithubCIProbeError(f"{base}: no page size was asked for")
     for page_size in page_sizes:
         collected: list[dict] = []
         page = 1
@@ -281,7 +281,6 @@ def fetch_run_jobs(
             last_error = error
             if not _transient_error(str(error)):
                 raise
-    assert last_error is not None
     raise last_error
 
 

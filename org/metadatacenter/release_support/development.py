@@ -376,10 +376,17 @@ class DevelopmentVerifier:
                 repo_pending, repo_failures, code_failed = [], [], False
                 # Why GitHub cannot answer for this commit, when local CI could answer instead.
                 unanswerable = None
-                cancelled = unanswered_workflows(develop_runs(probe.runs, revision))
-                if cancelled and repo not in AGGREGATORS:
+                # An aggregator is judged by its dispatched run alone, so a cancelled one leaves
+                # `latest` empty and its other workflows are not asked about.
+                cancelled = [] if repo in AGGREGATORS else unanswered_workflows(
+                    develop_runs(probe.runs, revision))
+                if cancelled:
                     unanswerable = f'GitHub cancelled every run of {", ".join(cancelled)}'
-                if not latest:
+                    # A workflow nobody answered for holds the commit back, whatever its siblings
+                    # concluded, until local CI answers or somebody reruns it.
+                    repo_pending.extend(f'{repo} {name}: every run was cancelled; rerun it'
+                                        for name in cancelled)
+                elif not latest:
                     repo_pending.append(f'{repo}: waiting for exact-commit CI')
                 for name, run in latest.items():
                     if run.get('status') != 'completed':

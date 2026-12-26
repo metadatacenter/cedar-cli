@@ -25,7 +25,7 @@ from org.metadatacenter.util.BuildSafety import (
     wait_for_no_embedded_mongo_processes,
 )
 from pathlib import Path, PurePosixPath
-from concurrent.futures import ThreadPoolExecutor
+from rich.markup import escape
 import dataclasses
 import fnmatch
 import json
@@ -33,7 +33,7 @@ import re
 import shutil
 import subprocess
 import time
-import urllib.request
+import urllib.parse
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
 )
@@ -52,6 +52,7 @@ from org.metadatacenter.release_support.packages import (
     compare_component_packages,
     load_model_runtime,
 )
+from org.metadatacenter.release_support.parallel import checked_map
 from org.metadatacenter.release_support.policy import (
     DEV_CEE_NAME,
     PUBLIC_CEE_NAME,
@@ -84,6 +85,7 @@ from org.metadatacenter.release_support.policy import (
     SPACE_HEADROOM_PERCENT,
     _development_only_repositories,
     _integration_repositories,
+    exact_marker,
     maven_dependency_version,
 )
 from org.metadatacenter.release_support.state import (
@@ -136,6 +138,16 @@ class ReleaseSpaceEstimator:
     def __init__(self, manifest: dict):
         self.manifest = manifest
 
+    # The stages that still have checkouts to make and builds to run.
+    BUILDING_STAGES = frozenset({"frontends", "versions", "builds"})
+
+    def _builds_are_done(self) -> bool:
+        """Whether a recorded release is past its builds, whose output is then already on disk."""
+        try:
+            return _next_release_stage(self.manifest) not in self.BUILDING_STAGES
+        except ReleaseError:
+            return False  # A plan that has not started has everything ahead of it.
+
     def estimate(self) -> ReleaseSpaceBudget:
         source_repositories = len(self.manifest.get("sourceRepositories", {}))
         release_repositories = len(self.manifest.get("releaseRepositories", []))
@@ -153,6 +165,8 @@ class ReleaseSpaceEstimator:
             ),
             "publication caches and logs": PUBLICATION_CACHE_AND_LOG_BYTES,
         }
+        if self._builds_are_done():
+            components = {"publication caches and logs": PUBLICATION_CACHE_AND_LOG_BYTES}
         subtotal = sum(components.values())
         headroom = max(
             MINIMUM_SPACE_HEADROOM_BYTES,
@@ -239,6 +253,7 @@ class ReleasePreflight:
         self.ci_sleeper = ci_sleeper
         self.ci_delays = ci_delays
         self._source_path_cache: dict[str, list[str]] = {}
+        self._model_runtimes: dict[str, bytes] = {}
         self.check_timings: dict[str, float] = {}
 
     @property
@@ -297,8 +312,7 @@ class ReleasePreflight:
         # Each probe is read-only (or a dry-run push). Preserve repository order
         # in the findings while bounding concurrent connections to GitHub.
         repositories = self.repositories if repositories is None else repositories
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            return [finding for result in pool.map(probe, repositories) for finding in result]
+        return [finding for result in checked_map(probe, repositories) for finding in result]
 
     def run_resume(self) -> list[PreflightFinding]:
         """Recheck only conditions still relevant to the recorded next stage."""
@@ -382,16 +396,16 @@ class ReleasePreflight:
                 "toolchain", "fail", "java is not on PATH",
                 java_remediation(),
             ))
-            return findings
-        match = re.search(r'version "(\d+)', stderr)
-        major = int(match.group(1)) if match else None
-        if major != REQUIRED_JAVA_MAJOR:
-            findings.append(PreflightFinding(
-                "toolchain", "fail",
-                f"Java {major or 'of unknown version'} is active, and CEDAR builds require "
-                f"Java {REQUIRED_JAVA_MAJOR}",
-                java_remediation(),
-            ))
+        else:
+            match = re.search(r'version "(\d+)', stderr)
+            major = int(match.group(1)) if match else None
+            if major != REQUIRED_JAVA_MAJOR:
+                findings.append(PreflightFinding(
+                    "toolchain", "fail",
+                    f"Java {major or 'of unknown version'} is active, and CEDAR builds require "
+                    f"Java {REQUIRED_JAVA_MAJOR}",
+                    java_remediation(),
+                ))
         code, node, stderr = self._capture(["node", "--version"])
         if code != 0 or node != REQUIRED_NODE_VERSION:
             findings.append(PreflightFinding(
@@ -453,21 +467,19 @@ class ReleasePreflight:
         )]
 
     def check_working_trees(self) -> list[PreflightFinding]:
-        findings = []
-        for repository in self.repositories:
+        def probe(repository):
+            findings = []
             root = self._root(repository)
             if not root.is_dir():
-                findings.append(PreflightFinding(
+                return [PreflightFinding(
                     "working-tree", "fail", f"{repository} is not checked out at {root}",
                     f"cedarcli git clone {repository}",
-                ))
-                continue
+                )]
             code, branch, _ = self._capture(
                 ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"])
             if code != 0:
-                findings.append(PreflightFinding(
-                    "working-tree", "fail", f"{repository} is not a readable git repository"))
-                continue
+                return [PreflightFinding(
+                    "working-tree", "fail", f"{repository} is not a readable git repository")]
             if branch != "develop":
                 findings.append(PreflightFinding(
                     "working-tree", "fail", f"{repository} is on {branch} rather than develop",
@@ -502,7 +514,8 @@ class ReleasePreflight:
                     f"{repository} has {ahead} unpushed commit(s) on develop",
                     f"git -C {root} push",
                 ))
-        return findings
+            return findings
+        return self._repository_findings(probe)
 
     def check_git_identity(self) -> list[PreflightFinding]:
         if (
@@ -510,21 +523,22 @@ class ReleasePreflight:
             and self.environment.get("CEDAR_RELEASE_GIT_EMAIL")
         ):
             return []
-        findings = []
-        for repository in self.repositories:
+
+        def probe(repository):
             root = self._root(repository)
             if not root.is_dir():
-                continue
+                return []
             _, name, _ = self._capture(["git", "-C", str(root), "config", "user.name"])
             _, email, _ = self._capture(["git", "-C", str(root), "config", "user.email"])
-            if not name or not email:
-                findings.append(PreflightFinding(
-                    "git-identity", "fail",
-                    f"{repository} has no Git author name and email for release commits",
-                    "configure git user.name/user.email, or CEDAR_RELEASE_GIT_NAME and "
-                    "CEDAR_RELEASE_GIT_EMAIL",
-                ))
-        return findings
+            if name and email:
+                return []
+            return [PreflightFinding(
+                "git-identity", "fail",
+                f"{repository} has no Git author name and email for release commits",
+                "configure git user.name/user.email, or CEDAR_RELEASE_GIT_NAME and "
+                "CEDAR_RELEASE_GIT_EMAIL",
+            )]
+        return self._repository_findings(probe)
 
     def check_nexus_authorization(self) -> list[PreflightFinding]:
         username = self.environment.get("BMIR_NEXUS_USERNAME")
@@ -772,7 +786,7 @@ class ReleasePreflight:
             result = None
         if result is not None:
             payload, _ = result
-            items = payload.get("items", [])
+            items = payload.get("items")
             if isinstance(items, list) and items:
                 findings.append(PreflightFinding(
                     "version", "fail",
@@ -800,7 +814,8 @@ class ReleasePreflight:
                 except ReleaseError as error:
                     findings.append(PreflightFinding("version", "fail", str(error)))
                     continue
-                if record is not None and isinstance(record[0].get("versions", {}).get(version), dict):
+                if record is not None and isinstance(
+                        (record[0].get("versions") or {}).get(version), dict):
                     findings.append(PreflightFinding(
                         "version", "fail", f"npm registry {registry} already contains {name}@{version}",
                         "choose an unused release version",
@@ -838,10 +853,10 @@ class ReleasePreflight:
             return [PreflightFinding(check, "fail", str(error))]
         # Prefer the package CEE's own CI published to an earlier train's build of the commit.
         built = sorted(
-            (version for version, record in development.get("versions", {}).items()
+            (version for version, record in (development.get("versions") or {}).items()
              if isinstance(record, dict) and record.get("gitHead") == revision),
             key=lambda version: (re.search(r"\.t\d+$", version) is None,
-                                 development.get("time", {}).get(version, "")))
+                                 (development.get("time") or {}).get(version) or ""))
         if not built:
             return [PreflightFinding(
                 check, "fail",
@@ -864,7 +879,7 @@ class ReleasePreflight:
                     "@org.metadatacenter/cedar-design-tokens"),
                 # CI publishes under a commit-derived version a bundle built under the committed one.
                 development_bundle_version=package.get("version"),
-                model_runtime_loader=lambda version: load_model_runtime(self.http, version),
+                model_runtime_loader=self._model_runtime,
             )
         except (ReleaseError, KeyError, TypeError) as error:
             if stale:
@@ -915,10 +930,10 @@ class ReleasePreflight:
                 findings.append(PreflightFinding(check, "fail", str(error)))
                 continue
             built = sorted(
-                (version for version, record in development.get("versions", {}).items()
+                (version for version, record in (development.get("versions") or {}).items()
                  if isinstance(record, dict) and record.get("gitHead") == revision),
                 key=lambda version: (re.search(r"\.t\d+$", version) is None,
-                                     development.get("time", {}).get(version, "")))
+                                     (development.get("time") or {}).get(version) or ""))
             if not built:
                 findings.append(PreflightFinding(
                     check, "warn",
@@ -937,7 +952,7 @@ class ReleasePreflight:
                 _verify_integrity(public_identity, public_tarball, public[0]["dist"]["integrity"])
                 compare_component_packages(
                     component, dev_tarball, dev_version, public_tarball, public_version,
-                    model_runtime_loader=lambda version: load_model_runtime(self.http, version),
+                    model_runtime_loader=self._model_runtime,
                 )
             except (ReleaseError, KeyError, TypeError) as error:
                 if stale:
@@ -964,6 +979,12 @@ class ReleasePreflight:
                     "behind the train's source"))
         return findings
 
+    def _model_runtime(self, version: str) -> bytes:
+        """One model package, downloaded once however many components were built against it."""
+        if version not in self._model_runtimes:
+            self._model_runtimes[version] = load_model_runtime(self.http, version)
+        return self._model_runtimes[version]
+
     def _scoped_package_metadata(self, name: str) -> dict:
         url = NEXUS_NPM_REGISTRY.rstrip("/") + "/" + urllib.parse.quote(name, safe="")
         result = self.http.read_json(url, missing_ok=True)
@@ -985,7 +1006,7 @@ class ReleasePreflight:
                 continue
             version = spec.rsplit("@", 1)[-1] if spec.startswith("npm:") else spec
             try:
-                record = self._scoped_package_metadata(name).get("versions", {}).get(version)
+                record = (self._scoped_package_metadata(name).get("versions") or {}).get(version)
             except ReleaseError:
                 record = None
             if not isinstance(record, dict) or record.get("gitHead") != revisions[repository]:
@@ -1006,28 +1027,28 @@ class ReleasePreflight:
                 "ci", "fail", "gh is not on PATH, so the source commit's CI state cannot be read",
                 "install the GitHub CLI and authenticate it with gh auth login",
             )]
-        findings = []
-        for repository in self.repositories:
+        from org.metadatacenter.local_ci.gates import (
+            cedar_home_from, github_failed_to_start, local_answer)
+
+        def ask(repository):
+            findings = []
             source = self.manifest.get("sourceRepositories", {}).get(repository)
             if not source:
-                continue
+                return []
             has_workflow = any(
                 path.startswith(".github/workflows/")
                 for path in self._source_paths(repository)
             )
             if not has_workflow:
-                findings.append(PreflightFinding(
+                return [PreflightFinding(
                     "ci", "warn",
                     f"{repository} has no CI workflow contract; release validation builds it",
-                ))
-                continue
-            from org.metadatacenter.local_ci.gates import (
-                cedar_home_from, github_failed_to_start, local_answer)
+                )]
             answer = local_answer(cedar_home_from(self.environment), repository, source,
                                   environment=self.environment, runner=self.command_runner)
             if answer.green:
                 console.print(f"  ci: {repository} {source[:8]}: {answer.detail}", markup=False)
-                continue
+                return []
             try:
                 probe = probe_exact_commit(
                     repository,
@@ -1036,25 +1057,22 @@ class ReleasePreflight:
                     environment=self.environment,
                     sleeper=self.ci_sleeper,
                     delays=self.ci_delays,
-                    reporter=lambda message: console.print(f"  [yellow]ci: {message}[/yellow]"),
+                    reporter=lambda message: console.print(
+                        f"  [yellow]ci: {escape(message)}[/yellow]"),
                 )
             except GithubCIProbeError as error:
-                findings.append(PreflightFinding(
-                    "ci", "fail", str(error),
-                ))
-                continue
+                return [PreflightFinding("ci", "fail", str(error))]
             ran = develop_runs(probe.runs, source)
             runs = finished_runs(ran)
             if not runs:
-                findings.append(PreflightFinding(
+                return [PreflightFinding(
                     "ci", "fail",
                     f"{repository}: every CI run for the train source {source[:8]} was cancelled"
                     if ran else
                     f"{repository} has no CI run for the train source {source[:8]} "
                     "after bounded indexing grace",
                     "rerun the cancelled run" if ran else "",
-                ))
-                continue
+                )]
             for name in unanswered_workflows(ran):
                 findings.append(PreflightFinding(
                     "ci", "fail",
@@ -1102,7 +1120,8 @@ class ReleasePreflight:
                     f"fix develop and build a new train, or accept this run with "
                     f"--accept-red-develop {repository}={run_id}",
                 ))
-        return findings
+            return findings
+        return self._repository_findings(ask)
 
     @staticmethod
     def _remote_train_smoke_findings(manifest: dict, http, expected: dict) -> tuple[bool, list[str]]:
@@ -1301,7 +1320,7 @@ class ReleasePreflight:
                 prefix = "" if directory == "." else f"{directory}/"
                 package = self._source_json(repository, f"{prefix}package.json")
                 lock = self._source_json(repository, f"{prefix}package-lock.json")
-                root = lock.get("packages", {}).get("") if isinstance(lock, dict) else None
+                root = (lock.get("packages") or {}).get("") if isinstance(lock, dict) else None
                 if (
                     not isinstance(package, dict) or package.get("version") != source_version
                     or not isinstance(lock, dict) or lock.get("version") != source_version
@@ -1343,7 +1362,7 @@ class ReleasePreflight:
                 continue
             content = self._source_content(repository, relative)
             for marker in markers:
-                if content is None or marker not in content:
+                if content is None or not exact_marker(marker).search(content.encode()):
                     findings.append(PreflightFinding(
                         "source", "fail",
                         f"train source {repository}:{relative} does not contain {marker!r}",
@@ -1352,14 +1371,17 @@ class ReleasePreflight:
                 defaults = self.manifest.get("dockerFrontendDefaults") or {}
                 variables = set(defaults.get("nextDevelopment", {})) | set(defaults.get("release", {}))
                 for variable in sorted(variables):
-                    declared = content is not None and re.search(
-                        rf"^export {re.escape(variable)}=", content, re.MULTILINE)
-                    if not declared:
+                    declared = 0 if content is None else len(re.findall(
+                        rf"^export {re.escape(variable)}=", content, re.MULTILINE))
+                    if declared != 1:
                         findings.append(PreflightFinding(
                             "source", "fail",
-                            f"train source {repository}:{relative} does not declare {variable}, "
-                            "which the release stamps into its Docker defaults",
-                            "declare the variable in the images base script, or drop it from "
+                            f"train source {repository}:{relative} "
+                            + (f"declares {variable} {declared} times, and the release stamps one "
+                               "declaration" if declared else
+                               f"does not declare {variable}, which the release stamps into its "
+                               "Docker defaults"),
+                            "declare the variable once in the images base script, or drop it from "
                             "frontend-train.json, and build a new train",
                         ))
         for repository in self.development_only_repositories:
@@ -1381,7 +1403,8 @@ class ReleasePreflight:
                 if not relative.endswith(".env"):
                     continue
                 content = self._source_content("cedar-docker-deploy", relative)
-                matches += int(content is not None and f"CEDAR_DOCKER_VERSION={source_version}" in content)
+                matches += int(content is not None and bool(exact_marker(
+                    f"CEDAR_DOCKER_VERSION={source_version}").search(content.encode())))
             if not matches:
                 findings.append(PreflightFinding(
                     "source", "fail",
@@ -1393,7 +1416,7 @@ class ReleasePreflight:
             directory = surface.get("directory", ".")
             relative = "package.json" if directory == "." else f"{directory}/package.json"
             package = self._source_json(repository, relative)
-            configured = package.get("publishConfig", {}).get("registry") \
+            configured = (package.get("publishConfig") or {}).get("registry") \
                 if isinstance(package, dict) else None
             if registry and configured != registry:
                 findings.append(PreflightFinding(

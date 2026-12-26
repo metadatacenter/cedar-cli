@@ -3,13 +3,16 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 import base64
 import copy
+import fcntl
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import tarfile
 import urllib.parse
+from org.metadatacenter.util.InvocationContext import process_environment
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
 )
@@ -25,6 +28,7 @@ from org.metadatacenter.release_support.policy import (
     PUBLIC_CEE_NAME,
     REQUIRED_CEE_FILES,
     NEXUS_NPM_REGISTRY,
+    NEXUS_NPM_RETAINED_REGISTRY,
     PUBLIC_NPM_REGISTRY,
 )
 
@@ -74,8 +78,12 @@ def load_model_runtime(http, version: str) -> bytes:
         raise ReleaseError("CEE integration has an invalid model version")
     development = "-dev." in version
     name = ("@org.metadatacenter/" if development else "") + "cedar-model-typescript-library"
-    registry = NEXUS_NPM_REGISTRY if development else PUBLIC_NPM_REGISTRY
-    result = http.read_json(registry.rstrip("/") + "/" + urllib.parse.quote(name, safe="") + "/" + version)
+    # The train registry deletes a development package within days. The retained one keeps it.
+    registries = [NEXUS_NPM_REGISTRY, NEXUS_NPM_RETAINED_REGISTRY] if development else [PUBLIC_NPM_REGISTRY]
+    path = "/" + urllib.parse.quote(name, safe="") + "/" + version
+    result = next((answer for answer in (
+        http.read_json(registry.rstrip("/") + path, missing_ok=True) for registry in registries)
+        if answer is not None), None)
     if result is None:
         raise ReleaseError(f"Missing integration model {name}@{version}")
     record = result[0]
@@ -222,7 +230,7 @@ def _normalize_package_metadata(
         lock = _read_package_json(identity, files, "package-lock.json")
         if lock.get("name") != expected_name or lock.get("version") != expected_version:
             raise ReleaseError(f"{identity} package-lock.json has unexpected root identity")
-        root = lock.get("packages", {}).get("")
+        root = (lock.get("packages") or {}).get("")
         if not isinstance(root, dict):
             raise ReleaseError(f"{identity} package-lock.json has no root package")
         if root.get("name") != expected_name or root.get("version") != expected_version:
@@ -432,6 +440,47 @@ def _normalize_bundle_provenance(
     return normalized_dev, normalized_public, applied
 
 
+VERIFICATION_TOOLS = Path(__file__).resolve().parents[3] / "scripts" / "javascript"
+
+
+def _verification_tools_ready(directory: Path) -> bool:
+    dependencies = json.loads((directory / "package.json").read_text())["dependencies"]
+    try:
+        return all(
+            json.loads((directory / "node_modules" / name / "package.json").read_text())
+            .get("version") == version for name, version in dependencies.items())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _install_verification_tools(directory: Path) -> None:
+    """Install the pinned parser that proves two bundles equivalent, unless it is installed.
+
+    `npm ci` starts by deleting node_modules, so a second command that installs at the same time
+    would take the parser from under the first. The lock is on the directory itself.
+    """
+    if _verification_tools_ready(directory):
+        return
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if _verification_tools_ready(directory):
+            return
+        try:
+            setup = subprocess.run(
+                ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+                cwd=directory, capture_output=True, text=True, env=process_environment(),
+            )
+        except OSError as error:
+            raise ReleaseError(f"Could not run npm for the JavaScript release verification tools: {error}") from error
+        if setup.returncode:
+            detail = (setup.stderr or setup.stdout or "").strip().splitlines()
+            raise ReleaseError("Could not install pinned JavaScript release verification tools"
+                               + (f": {detail[-1]}" if detail else ""))
+    finally:
+        os.close(descriptor)
+
+
 def _canonicalize_minified_renames(
     dev_identity: str,
     dev_bundle: bytes,
@@ -450,27 +499,12 @@ def _canonicalize_minified_renames(
         f"{label} promotion changes executable JavaScript in {bundle_name} outside declared "
         "release provenance"
     )
-    directory = Path(__file__).resolve().parents[3] / "scripts" / "javascript"
-    dependencies = json.loads((directory / "package.json").read_text())["dependencies"]
-    ready = True
-    for name, version in dependencies.items():
-        try:
-            installed = json.loads((directory / "node_modules" / name / "package.json").read_text())
-            ready = ready and installed.get("version") == version
-        except (OSError, ValueError):
-            ready = False
-    if not ready:
-        setup = subprocess.run(
-            ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-            cwd=directory, capture_output=True, text=True,
-        )
-        if setup.returncode:
-            raise ReleaseError("Could not install pinned JavaScript release verification tools")
+    _install_verification_tools(VERIFICATION_TOOLS)
     try:
         result = subprocess.run(
-            ["node", str(directory / "compare-scoped-bundles.cjs")],
+            ["node", str(VERIFICATION_TOOLS / "compare-scoped-bundles.cjs")],
             input=json.dumps({"development": dev_bundle.decode(), "public": public_bundle.decode()}),
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=60, env=process_environment(),
         )
         proof = json.loads(result.stdout) if result.returncode == 0 else {}
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
@@ -586,8 +620,7 @@ def compare_cee_packages(
                 public_identity, public_files["CHANGELOG.md"], public_version,
             )
 
-        if bundle_changed:
-            assert public_model_version is not None
+        if public_model_version is not None and bundle_changed:
             # Each bundle carries the same provenance strings, so each is proved the same way.
             for bundle_name, manifest_name in changed_pairs:
                 dev_bundle, public_bundle, applied_by_bundle[bundle_name] = _normalize_bundle_provenance(

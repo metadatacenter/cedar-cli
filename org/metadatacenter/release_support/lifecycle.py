@@ -364,6 +364,10 @@ def publish_active_release_snapshots(
     return completed_manifest
 
 
+# The least time between two ledger writes that only move the count of published files.
+PROGRESS_SECONDS = 1
+
+
 def publish_active_release(
     state: ReleaseState | None = None,
     publisher: ReleaseArtifactPublisher | None = None,
@@ -413,10 +417,20 @@ def publish_active_release(
         previous_reporter = getattr(publisher, "progress_reporter", None)
         publisher._publication_base_progress_reporter = previous_reporter
 
+    progress_written = float("-inf")
+
     def record_progress(progress: dict) -> None:
         if previous_reporter is not None:
             previous_reporter(progress)
         evidence["inProgressTask"] = copy.deepcopy(progress)
+        # A write syncs the whole ledger to disk. A release uploads hundreds of files, so it writes
+        # for the first, for the last and once a second between them.
+        nonlocal progress_written
+        now = time.monotonic()
+        between = 0 < progress.get("completedFiles", 0) < progress.get("totalFiles", 0)
+        if between and now - progress_written < PROGRESS_SECONDS:
+            return
+        progress_written = now
         state.update_current_manifest({
             "phase": "publishing-artifacts",
             "artifactPublication": evidence,
@@ -477,7 +491,11 @@ def prepare_active_release(
     manifest, _ = state.read_current_manifest()
     if manifest.get("phase") == "frontends-prepared":
         return manifest
-    if manifest.get("phase") not in {"started", "frontend-preparation-failed"}:
+    # A release interrupted in this stage holds the phase the stage records first. Each run of it
+    # prepares a new attempt, so nothing the interrupted one left is reused.
+    if manifest.get("phase") not in {
+        "started", "preparing-frontends", "frontend-preparation-failed",
+    }:
         raise ReleaseError(f"cannot prepare frontends while release is {manifest.get('phase')}")
     preparer = preparer or ReleaseWorkspacePreparer(state)
     attempt = preparer.next_attempt(manifest["releaseVersion"])

@@ -6,13 +6,17 @@ from pathlib import Path, PurePosixPath
 import base64
 import datetime as dt
 import gzip
+import http.client
 import io
 import json
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from org.metadatacenter.npm_package import NpmPackageError, inspect_tarball, pack_and_inspect
 from org.metadatacenter.release_support.archives import UnsafeArchive, extract_within
@@ -44,6 +48,7 @@ from org.metadatacenter.release_support.transport import (
     NexusCircuitBreaker,
     _environment_with_nexus_credentials,
     _raise_command_failure,
+    required,
 )
 from org.metadatacenter.release_support.validation import (
     ReleaseBuildValidator,
@@ -325,7 +330,7 @@ class ReleaseArtifactPublisher:
             if error.code in {502, 503, 504}:
                 raise NexusRetryableError(f"Nexus PUT {destination}: HTTP {error.code}", operation='upload') from error
             raise ReleaseError(f"Nexus PUT {destination}: HTTP {error.code}; publication stopped") from error
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
+        except (OSError, http.client.HTTPException) as error:
             raise NexusRetryableError(f"Nexus PUT {destination}: {error}", operation='upload') from error
 
     def _publish_maven_release(self, task: dict) -> dict:
@@ -334,28 +339,34 @@ class ReleaseArtifactPublisher:
         files = {}
         uploaded = 0
         existing = 0
+        counting = threading.Lock()
         self._report_maven_progress(task, 0, len(candidates), uploaded, existing, None, None)
-        for completed, source in enumerate(candidates, start=1):
+
+        def publish(source: Path) -> None:
+            nonlocal uploaded, existing
             relative = source.relative_to(local_repository).as_posix()
             content = source.read_bytes()
             destination = task["repository"].rstrip("/") + "/" + relative
             remote = self.http.read(destination, missing_ok=True)
             if remote is None:
                 self._upload(destination, content)
-                uploaded += 1
-                action = "uploaded"
             elif remote != content:
                 raise ReleaseError(f"immutable Maven release path contains different bytes: {destination}")
-            else:
-                existing += 1
-                action = "already present"
-            files[relative] = _sha256(content)
-            self._report_maven_progress(
-                task, completed, len(candidates), uploaded, existing, relative, action,
-            )
+            digest = _sha256(content)
+            # The report can rewrite the release ledger, which has one writer at a time.
+            with counting:
+                uploaded += remote is None
+                existing += remote is not None
+                files[relative] = digest
+                self._report_maven_progress(
+                    task, len(files), len(candidates), uploaded, existing, relative,
+                    "uploaded" if remote is None else "already present",
+                )
+
+        checked_map(publish, candidates)
         return {
             **task,
-            "files": files,
+            "files": dict(sorted(files.items())),
             "uploadedFiles": uploaded,
             "existingFiles": existing,
             "publishedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -408,11 +419,9 @@ class ReleaseArtifactPublisher:
             query = {"repository": repository, key: version}
             if continuation:
                 query["continuationToken"] = continuation
-            result = self.http.read_json(
+            payload, _ = required(self.http.read_json(
                 f"{base}/service/rest/v1/search?{urllib.parse.urlencode(query)}"
-            )
-            assert result is not None
-            payload, _ = result
+            ), f"Nexus search of {repository}")
             items = payload.get("items", [])
             if not isinstance(items, list):
                 raise ReleaseError("Nexus search returned an invalid artifact inventory")
@@ -523,9 +532,11 @@ class ReleaseArtifactPublisher:
         actual = {}
         try:
             with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
-                for relative, digest in expected.items():
-                    name = f"package/{relative}"
-                    members = [member for member in archive.getmembers() if member.name == name]
+                by_name: dict[str, list] = {}
+                for member in archive.getmembers():
+                    by_name.setdefault(member.name, []).append(member)
+                for relative in expected:
+                    members = by_name.get(f"package/{relative}", [])
                     if len(members) != 1 or not members[0].isfile():
                         raise ReleaseError(f"{identity} is missing runtime asset {relative}")
                     stream = archive.extractfile(members[0])
@@ -543,7 +554,7 @@ class ReleaseArtifactPublisher:
         if result is None:
             return None
         metadata, _ = result
-        record = metadata.get("versions", {}).get(version)
+        record = (metadata.get("versions") or {}).get(version)
         return record if isinstance(record, dict) else None
 
     @staticmethod
@@ -564,13 +575,12 @@ class ReleaseArtifactPublisher:
                 self.sleeper(10)
         if record is None:
             raise ReleaseError(f"npm registry is missing {evidence['name']}@{task['version']}")
-        distribution = record.get("dist", {})
+        distribution = record.get("dist") or {}
         tarball_url = distribution.get("tarball")
         integrity = distribution.get("integrity")
         if integrity != evidence["integrity"] or not isinstance(tarball_url, str):
             raise ReleaseError(f"npm registry metadata differs for {evidence['name']}@{task['version']}")
-        tarball = self.http.read(tarball_url)
-        assert tarball is not None
+        tarball = required(self.http.read(tarball_url), tarball_url)
         _verify_integrity(f"{evidence['name']}@{task['version']}", tarball, integrity)
         if _sha256(tarball) != evidence["tarballSha256"]:
             raise ReleaseError(f"npm registry tarball differs for {evidence['name']}@{task['version']}")
@@ -667,7 +677,7 @@ class ReleaseArtifactPublisher:
             raise ReleaseError(f"cannot read staged npm package {package_path}: {error}") from error
         if package.get("version") != task["version"]:
             raise ReleaseError(f"{package_path} does not identify release {task['version']}")
-        registry = package.get("publishConfig", {}).get("registry")
+        registry = (package.get("publishConfig") or {}).get("registry")
         if registry != task["registry"]:
             raise ReleaseError(f"{package_path} does not publish to the planned registry")
         package["gitHead"] = task["expectedCommit"]

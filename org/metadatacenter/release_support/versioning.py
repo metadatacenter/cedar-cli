@@ -1,7 +1,8 @@
 """CEDAR release versioning."""
 from __future__ import annotations
 from org.metadatacenter.release_support.layout import development_tool
-from pathlib import Path, PurePosixPath
+from org.metadatacenter.release_support.parallel import checked_map
+from pathlib import Path
 import datetime as dt
 import json
 import re
@@ -20,6 +21,7 @@ from org.metadatacenter.release_support.policy import (
     NEXT_VERSION_RE,
     NPM_VERSION_SURFACES,
     _development_only_candidates,
+    exact_marker,
     maven_dependency_version,
 )
 from org.metadatacenter.release_support.state import (
@@ -59,7 +61,7 @@ class ReleaseVersionPreparer:
             raise ReleaseError(
                 f"{lock_path} version is {lock.get('version')!r}, expected train source {old}"
             )
-        lock_root = lock.get("packages", {}).get("")
+        lock_root = (lock.get("packages") or {}).get("")
         if not isinstance(lock_root, dict) or lock_root.get("version") != old:
             raise ReleaseError(f"{lock_path} root package does not have train source version {old}")
         package["version"] = new
@@ -71,18 +73,19 @@ class ReleaseVersionPreparer:
         return {f"{prefix}package.json", f"{prefix}package-lock.json"}
 
     @staticmethod
-    def _replace_exact(path: Path, old: bytes, new: bytes) -> bool:
+    def _replace_exact(path: Path, old: str, new: str) -> bool:
         content = path.read_bytes()
-        if old not in content:
+        stamped, count = exact_marker(old).subn(lambda _match: new.encode(), content)
+        if not count:
             return False
-        path.write_bytes(content.replace(old, new))
+        path.write_bytes(stamped)
         return True
 
     @classmethod
     def _stamp_maven(cls, root: Path, old: str, new: str) -> set[str]:
         changed = set()
         for path in sorted(root.rglob("pom.xml")):
-            if cls._replace_exact(path, old.encode(), new.encode()):
+            if cls._replace_exact(path, old, new):
                 changed.add(path.relative_to(root).as_posix())
         if not changed:
             raise ReleaseError(f"{root.name} has no Maven version {old} to stamp")
@@ -138,8 +141,8 @@ class ReleaseVersionPreparer:
         path = root / relative
         changed = cls._replace_exact(
             path,
-            f"export CEDAR_VERSION={old}".encode(),
-            f"export CEDAR_VERSION={new}".encode(),
+            f"export CEDAR_VERSION={old}",
+            f"export CEDAR_VERSION={new}",
         )
         if not changed:
             raise ReleaseError(f"{path} does not declare train source version {old}")
@@ -153,16 +156,16 @@ class ReleaseVersionPreparer:
         for path in sorted(root.rglob("Dockerfile")):
             if cls._replace_exact(
                 path,
-                f"ENV CEDAR_VERSION={old}".encode(),
-                f"ENV CEDAR_VERSION={new}".encode(),
+                f"ENV CEDAR_VERSION={old}",
+                f"ENV CEDAR_VERSION={new}",
             ):
                 changed.add(path.relative_to(root).as_posix())
         base = root / "bin" / "cedar-images-base.sh"
         for variable in ("IMAGE_VERSION", "CEDAR_MAVEN_VERSION"):
             if not cls._replace_exact(
                 base,
-                f"export {variable}={old}".encode(),
-                f"export {variable}={new}".encode(),
+                f"export {variable}={old}",
+                f"export {variable}={new}",
             ):
                 raise ReleaseError(
                     f"{base} does not declare {variable} at train source version {old}")
@@ -192,7 +195,8 @@ class ReleaseVersionPreparer:
         replacement = f"export {variable}={value}"
         if matches[0] == replacement:
             return False
-        base.write_text(pattern.sub(replacement, content), encoding="utf-8")
+        # A function, because a replacement string would have its backslashes interpreted.
+        base.write_text(pattern.sub(lambda _match: replacement, content), encoding="utf-8")
         return True
 
     @classmethod
@@ -201,8 +205,8 @@ class ReleaseVersionPreparer:
         for path in sorted(root.rglob(".env")):
             if cls._replace_exact(
                 path,
-                f"CEDAR_DOCKER_VERSION={old}".encode(),
-                f"CEDAR_DOCKER_VERSION={new}".encode(),
+                f"CEDAR_DOCKER_VERSION={old}",
+                f"CEDAR_DOCKER_VERSION={new}",
             ):
                 changed.add(path.relative_to(root).as_posix())
         if not changed:
@@ -344,11 +348,11 @@ class ReleaseVersionPreparer:
         if old == next_version:
             raise ReleaseError("next development version must differ from the train source version")
 
-        for repository, revision in repositories.items():
-            self._ensure_clone(repository, revision, next_workspace / repository)
-        for repository in release_repositories:
-            revision = repositories.get(repository)
-            self._ensure_clone(repository, revision, release_workspace / repository)
+        clones = [(repository, revision, next_workspace / repository)
+                  for repository, revision in repositories.items()]
+        clones += [(repository, repositories.get(repository), release_workspace / repository)
+                   for repository in release_repositories]
+        checked_map(lambda clone: self._ensure_clone(*clone), clones)
 
         cee_allowed_by_repo: dict[str, set[str]] = {}
         for consumer in [*manifest["cee"]["consumers"], *manifest.get('componentWiring', [])]:

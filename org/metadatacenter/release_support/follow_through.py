@@ -9,11 +9,12 @@ before it would leave the smoke covering an older head.
 """
 from __future__ import annotations
 
+import http.client
 import re
 import socket
 import subprocess
+import sys
 import time
-import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,12 +76,16 @@ def run_follow_through(cedar_home: Path, release_version: str, steps, *, start: 
     selected = steps[names.index(start):] if start else steps
     for step in selected:
         say(f"Follow-through: {step.name}, {step.summary}")
-        if step.name == "baselines":
-            code = _refresh_baselines(cedar_home, release_version, run, git, say)
-        elif step.name == "keycloak":
-            code = refresh_keycloak(run, keycloak, say)
-        else:
-            code = run(list(step.arguments))
+        try:
+            if step.name == "baselines":
+                code = _refresh_baselines(cedar_home, release_version, run, git, say)
+            elif step.name == "keycloak":
+                code = refresh_keycloak(run, keycloak, say)
+            else:
+                code = run(list(step.arguments))
+        except ReleaseError as error:
+            say(str(error))
+            code = 1
         if code and step.advisory:
             say(f"Follow-through: {step.name} reported findings; the steps after it continue")
         elif code:
@@ -112,6 +117,11 @@ def _refresh_baselines(cedar_home: Path, release_version: str, run, git, say) ->
             + "; ".join(moved))
         return 1
     if not git(development, "status", "--porcelain=v1", "--", BASELINES):
+        # An earlier attempt can have committed the refresh and failed to push it.
+        if git(development, "rev-list", "origin/develop..develop", "--", BASELINES):
+            say("The lock baselines were refreshed by an earlier attempt; pushing its commit")
+            git(development, "push", "--quiet", "origin", "develop")
+            return 0
         say("No lock baseline changed")
         return 0
     message = (f"Refresh the npm lock baselines after CEDAR {release_version}\n\n"
@@ -159,7 +169,7 @@ class KeycloakWait:
         try:
             with urllib.request.urlopen(self.realm, timeout=5) as response:
                 return response.status == 200
-        except (urllib.error.URLError, OSError):
+        except (OSError, http.client.HTTPException):
             return False
 
     def stopped(self) -> bool:
@@ -212,6 +222,7 @@ def _cli_runner(cedar_home: Path):
                                    text=True, capture_output=capture)
         if capture:
             print(completed.stdout, end="")
+            print(completed.stderr, end="", file=sys.stderr)
             return completed.returncode, completed.stdout
         return completed.returncode
     return run
