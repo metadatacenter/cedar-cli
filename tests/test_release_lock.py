@@ -62,6 +62,45 @@ with ReleaseState(root=Path(sys.argv[1])).exclusive():
                     process.kill()
                 process.communicate(timeout=5)
 
+    def test_two_status_commands_do_not_take_each_other_for_a_release(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as root:
+            state = ReleaseState(root=Path(root))
+            self.assertFalse(state.controller_running())
+            with state.exclusive():
+                self.assertTrue(state.controller_running())
+            with (Path(root) / 'release.lock').open('r') as reader:
+                fcntl.flock(reader, fcntl.LOCK_SH)
+                self.assertFalse(state.controller_running())
+
+    def test_a_status_command_does_not_refuse_the_release_that_starts_beside_it(self):
+        import fcntl
+        import threading
+        with tempfile.TemporaryDirectory() as root:
+            state = ReleaseState(root=Path(root))
+            with state.exclusive():
+                pass
+            reader = (Path(root) / 'release.lock').open('r')
+            fcntl.flock(reader, fcntl.LOCK_SH)
+            timer = threading.Timer(0.1, reader.close)
+            timer.start()
+            try:
+                with state.exclusive():
+                    pass
+            finally:
+                timer.join()
+
+    def test_state_that_is_not_an_object_is_refused_by_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = ReleaseState(root=Path(root))
+            path = state.start({'releaseVersion': '1.0.0'})
+            path.write_text('[]')
+            with self.assertRaisesRegex(ReleaseError, 'invalid release manifest'):
+                state.read_current_manifest()
+            state.current_path.write_text('"x"')
+            with self.assertRaisesRegex(ReleaseError, 'invalid release state'):
+                state.read_current()
+
     def test_exception_releases_ownership(self):
         with tempfile.TemporaryDirectory() as root:
             state = ReleaseState(root=Path(root))

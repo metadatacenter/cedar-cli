@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from org.metadatacenter.release_support.parallel import checked_map
 from org.metadatacenter.release_support.publication import ReleaseArtifactPublisher
-from org.metadatacenter.release_support.errors import ReleaseError
+from org.metadatacenter.release_support.errors import ReleaseError, RetryableReleaseError
 from org.metadatacenter.release_support.state import ReleaseState
 from org.metadatacenter.release_support.lifecycle import integrate_active_release
 
@@ -105,6 +105,29 @@ class ReleaseParallelTest(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError, 'changed artifact'):
             checked_map(check, [0, 1], workers=2)
         self.assertTrue(finished.is_set())
+
+    def test_a_guard_is_raised_ahead_of_a_transport_fault_that_came_first(self):
+        """Raising the fault would have the driver retry a release the guard has refused."""
+        barrier = threading.Barrier(2, timeout=5)
+
+        def check(value):
+            barrier.wait()
+            raise RetryableReleaseError('connection reset') if value == 0 else ReleaseError('main moved')
+
+        with self.assertRaisesRegex(ReleaseError, 'main moved') as raised:
+            checked_map(check, [0, 1], workers=2)
+        self.assertNotIsInstance(raised.exception, RetryableReleaseError)
+
+    def test_a_failure_stops_the_checks_that_have_not_started(self):
+        started = []
+
+        def check(value):
+            started.append(value)
+            raise RetryableReleaseError(f'fault {value}')
+
+        with self.assertRaisesRegex(RetryableReleaseError, 'fault 0'):
+            checked_map(check, range(50), workers=1)
+        self.assertLess(len(started), 50)
 
     def test_parallel_maven_verification_checks_every_byte_and_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as directory:

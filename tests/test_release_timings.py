@@ -1,8 +1,14 @@
 import copy
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from rich.console import Console
-from org.metadatacenter.release_timings import timed_stage, timed_wait, timing_summary, render_timings
+from org.metadatacenter.release_support.errors import ReleaseError
+from org.metadatacenter.release_timings import (
+    prior_timing_manifest, recorded_timings, render_timings, timed_stage, timed_wait, timing_summary)
 
 class State:
     def __init__(self): self.manifest = {'releaseVersion':'1.0.0','releaseRepositories':['repo']}
@@ -44,6 +50,27 @@ class TimingsTest(unittest.TestCase):
             render_timings(state.manifest, console, state.manifest)
         self.assertIn('[incomplete]', capture.get())
         self.assertNotIn('execution delta', capture.get())
+
+    def test_a_release_retried_after_it_was_abandoned_is_compared_by_its_latest_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = SimpleNamespace(root=root, timing_record_path=lambda version: root / f'timings/{version}.json')
+            for name, value in {
+                    'timings/1.0.0.json': {'releaseVersion': '1.0.0', 'startedAt': '2026-01-01', 'stageTimings': ['a']},
+                    'releases/1.0.0-attempt-002.json': {
+                        'releaseVersion': '1.0.0', 'startedAt': '2026-01-02', 'stageTimings': ['b']},
+                    'releases/1.0.01.json': {'releaseVersion': '1.0.01', 'startedAt': '2026-01-09'},
+                    'timings/0.9.0.json': {'releaseVersion': '0.9.0', 'startedAt': None, 'stageTimings': ['c']},
+                    'timings/0.8.0.json': {'releaseVersion': '0.8.0', 'startedAt': '2025-01-01', 'stageTimings': ['d']},
+                    'timings/broken.json': [],
+            }.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(json.dumps(value))
+            self.assertEqual(['b'], recorded_timings(state, '1.0.0')['stageTimings'])
+            self.assertEqual(['c'], recorded_timings(state, '0.9.0')['stageTimings'])
+            with self.assertRaisesRegex(ReleaseError, 'holds release 3.0.0'):
+                recorded_timings(state, '3.0.0')
+            self.assertEqual('0.8.0', prior_timing_manifest(state, {'releaseVersion': '1.0.0'})['releaseVersion'])
 
     def test_legacy_ledger_does_not_invent_zero_timings(self):
         console = Console()

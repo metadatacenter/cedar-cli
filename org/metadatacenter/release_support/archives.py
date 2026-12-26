@@ -1,6 +1,8 @@
 """Extracting a tar archive so that nothing in it can land outside its destination."""
 from __future__ import annotations
 
+import copy
+import os
 import posixpath
 import tarfile
 from pathlib import Path
@@ -20,9 +22,10 @@ def extract_within(content: tarfile.TarFile, destination: Path | str) -> None:
     if HAS_DATA_FILTER:
         content.extractall(destination, filter="data")
         return
-    # A member or link target that leaves the destination, and anything that is not a regular
-    # file, directory or link.
-    for member in content.getmembers():
+    # The names are checked as they are written, and each member again as it is extracted. A link
+    # that stays inside by its name can still lead outside through a link extracted before it.
+    members = content.getmembers()
+    for member in members:
         if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
             raise UnsafeArchive(f"holds a special file: {member.name}")
         targets = [member.name]
@@ -34,4 +37,24 @@ def extract_within(content: tarfile.TarFile, destination: Path | str) -> None:
             resolved = posixpath.normpath(target)
             if posixpath.isabs(target) or resolved == ".." or resolved.startswith("../"):
                 raise UnsafeArchive(f"leaves its destination: {member.name}")
-    content.extractall(destination)
+    root = os.path.realpath(destination)
+    for member in members:
+        parent = os.path.join(root, posixpath.dirname(member.name))
+        paths = [os.path.join(root, member.name)]
+        if member.issym():
+            paths = [parent, os.path.join(parent, member.linkname)]
+        elif member.islnk():
+            paths.append(os.path.join(root, member.linkname))
+        for path in paths:
+            resolved = os.path.realpath(path)
+            if resolved != root and not resolved.startswith(root + os.sep):
+                raise UnsafeArchive(f"leaves its destination: {member.name}")
+        content.extract(_ordinary(member), root)
+
+
+def _ordinary(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """The member under the modes the data filter gives it, owned by whoever extracts it."""
+    member = copy.copy(member)
+    member.mode = 0o755 if member.isdir() else (member.mode & 0o755) | 0o600
+    member.uid, member.gid, member.uname, member.gname = os.getuid(), os.getgid(), "", ""
+    return member

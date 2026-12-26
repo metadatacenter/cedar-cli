@@ -2,10 +2,12 @@
 from __future__ import annotations
 from org.metadatacenter.util.BuildTrain import BuildTrain
 from org.metadatacenter.util.NexusCredentials import CredentialError, environment_with_nexus_credentials
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import base64
+import http.client
 import json
 import re
+import urllib.error
 import urllib.request
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
@@ -20,6 +22,17 @@ from org.metadatacenter.release_support.policy import (
 )
 
 
+# How git, Maven and npm write an HTTP answer. The number has to follow the phrase directly: a
+# message also holds URLs, byte counts and timeouts, any of which can hold the same digits.
+_HTTP_ANSWER = (r"(?:\bhttp(?:/\d(?:\.\d)?)?|\bhttp (?:error|status|response)(?: code)?|\bstatus code"
+                r"|\bstatus|\bresponse code|\breturn code is|\breturned error|\bnpm (?:err!|error)(?: code)?)"
+                r"[:=]?\s*e?")
+
+
+def _answered(text: str, codes: str) -> bool:
+    return re.search(rf"{_HTTP_ANSWER}(?:{codes})\b|\be(?:{codes})\b", text) is not None
+
+
 def _command_failure_is_retryable(command: list[str], detail: str) -> bool:
     """Classify only transport failures from commands whose release work is resumable.
 
@@ -32,15 +45,13 @@ def _command_failure_is_retryable(command: list[str], detail: str) -> bool:
         return False
     tool = Path(command[0]).name
     text = detail.lower()
-    if 'nexus.bmir.stanford.edu' in text and re.search(
-        r'(?:http|status code:?)[^0-9]*(?:429|500)\b|\be(?:429|500)\b', text
-    ):
+    if 'nexus.bmir.stanford.edu' in text and _answered(text, "429|500"):
         return False
     if any(token in text for token in RETRYABLE_TRANSPORT_TEXT):
         return tool in {"git", "mvn", "mvnw", "npm"} or tool.endswith("mvnw")
-    if re.search(r"(?:http|status code:?)[^0-9]*(502|503|504)\b", text):
+    if _answered(text, "502|503|504"):
         return tool in {"git", "mvn", "mvnw", "npm"} or tool.endswith("mvnw")
-    if tool == "git" and re.search(r"(?:http|status code:?)[^0-9]*5\d\d\b", text):
+    if tool == "git" and _answered(text, r"5\d\d"):
         return True
     if tool == "git" and any(token in text for token in RETRYABLE_GIT_SERVER_TEXT):
         return True
@@ -93,7 +104,8 @@ class HttpClient:
             if missing_ok and error.code == 404:
                 return None
             raise ReleaseError(f"cannot read {url}: HTTP {error.code}") from error
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
+        # A connection cut in the middle of a response is an HTTPException, which is not an OSError.
+        except (OSError, http.client.HTTPException) as error:
             exception = NexusRetryableError if url.startswith('https://nexus.bmir.stanford.edu/') else RetryableReleaseError
             raise exception(f"cannot read {url}: {error}") from error
 
@@ -117,7 +129,8 @@ class TrainState:
 
     def read_json(self, relative_path: str) -> tuple[dict, bytes]:
         result = self.http.read_json(f"{self.base_url}/{relative_path}")
-        assert result is not None
+        if result is None:
+            raise ReleaseError(f"train state holds no {relative_path}")
         return result
 
 

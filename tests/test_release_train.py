@@ -6442,6 +6442,45 @@ class TransientRetryTest(unittest.TestCase):
         self.assertFalse(release_train._command_failure_is_retryable(
             ["git", "push"], "protected branch update failed"))
 
+    def test_a_status_is_read_from_an_http_answer_and_from_no_other_number(self):
+        nexus = 'https://nexus.bmir.stanford.edu/repository/releases/x.pom'
+        retryable = (
+            ('git', "fatal: unable to access 'https://github.com/metadatacenter/x/': "
+                    'The requested URL returned error: 502'),
+            ('git', 'error: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500'),
+            ('mvn', f'Could not transfer artifact from/to nexus ({nexus}): status code: 503, '
+                    'reason phrase: Service Unavailable (503)'),
+            ('mvn', f'Failed to deploy artifacts: Return code is: 502, ReasonPhrase: Bad Gateway. {nexus}'),
+            ('mvn', f'Server returned HTTP response code: 504 for URL: {nexus}'),
+            ('npm', f'npm error 502 Bad Gateway - PUT {nexus}'),
+            ('npm', 'npm error code E503'),
+            # A number beside a URL is not an answer from it.
+            ('mvn', f'Could not transfer {nexus}: connection timed out after 500 ms'),
+        )
+        for tool, detail in retryable:
+            with self.subTest(detail=detail):
+                self.assertTrue(release_train._command_failure_is_retryable([tool, 'x'], detail))
+        for tool, detail in (
+                ('git', 'https://github.com/metadatacenter/x protected branch; 512 bytes received'),
+                ('git', 'https://github.com/metadatacenter/x/pull/503 is not mergeable'),
+                ('mvn', f'Return code is: 500, ReasonPhrase: Internal Server Error. {nexus}'),
+                ('mvn', f'status code: 429, reason phrase: Too Many Requests; connection reset {nexus}'),
+                ('npm', f'npm error code E500 {nexus}')):
+            with self.subTest(detail=detail):
+                self.assertFalse(release_train._command_failure_is_retryable([tool, 'x'], detail))
+
+    def test_a_response_cut_short_is_a_transport_fault(self):
+        import http.client
+        from org.metadatacenter.release_support.errors import NexusRetryableError
+        for fault in (http.client.IncompleteRead(b'half'), http.client.BadStatusLine('')):
+            for url, expected in (('https://nexus.bmir.stanford.edu/x', NexusRetryableError),
+                                  ('https://registry.npmjs.org/x', RetryableReleaseError)):
+                def refuse(_request, timeout, fault=fault):
+                    raise fault
+                with self.subTest(fault=fault, url=url), self.assertRaises(RetryableReleaseError) as raised:
+                    release_train.HttpClient(opener=refuse, environment={}).read(url)
+                self.assertIs(expected, type(raised.exception))
+
     def test_a_github_ref_rules_fault_during_a_push_is_transient(self):
         detail = ("remote: fatal error in commit_refs_rules\n"
                   "error: failed to push some refs to 'https://github.com/metadatacenter/x'")
