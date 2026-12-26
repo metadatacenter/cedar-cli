@@ -1,5 +1,4 @@
 """Native application restart targets, with the original flat syntax retained."""
-import os
 from typing import List
 
 import typer

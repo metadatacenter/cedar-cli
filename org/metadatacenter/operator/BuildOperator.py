@@ -1,5 +1,4 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment
-import os
 
 from rich.console import Console
 

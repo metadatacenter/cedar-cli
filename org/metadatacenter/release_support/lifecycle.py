@@ -1,6 +1,6 @@
 """CEDAR release lifecycle."""
 from __future__ import annotations
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import copy
 import dataclasses
 import datetime as dt

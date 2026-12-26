@@ -1,6 +1,5 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment
 import csv
-import os
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing

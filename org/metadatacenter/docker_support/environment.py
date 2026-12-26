@@ -2,7 +2,6 @@
 from __future__ import annotations
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.model.DockerDeploymentMode import DockerDeploymentMode
-import os
 from org.metadatacenter.docker_support import policy as _policy_component
 
 

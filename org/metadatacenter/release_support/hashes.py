@@ -1,6 +1,6 @@
 """CEDAR release hashes."""
 from __future__ import annotations
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import hashlib
 import json
 from org.metadatacenter.release_support.errors import (

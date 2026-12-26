@@ -1,7 +1,6 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment
 import binascii
 import hashlib
-import os
 import re
 import shlex
 from pathlib import Path

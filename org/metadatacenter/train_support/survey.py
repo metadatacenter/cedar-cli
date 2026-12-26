@@ -17,7 +17,6 @@ from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 import json
-import os
 import subprocess
 from org.metadatacenter.train_support import git as _git_component
 from org.metadatacenter.train_support import output as _output_component

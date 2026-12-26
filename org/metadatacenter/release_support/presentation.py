@@ -14,7 +14,6 @@ from org.metadatacenter.release_support.errors import (
     ReleaseError,
 )
 from org.metadatacenter.release_support.lifecycle import (
-    RELEASE_STAGES,
     release_stages,
     RELEASE_TERMINAL_PHASE,
     _next_release_stage,

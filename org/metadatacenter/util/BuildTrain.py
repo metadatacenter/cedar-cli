@@ -3,7 +3,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import datetime as dt
 import json
-import os
 from pathlib import Path
 import re
 import urllib.error

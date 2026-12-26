@@ -7,7 +7,6 @@ from org.metadatacenter.util.DockerImages import DockerImages
 from org.metadatacenter.worker.Worker import Worker
 from pathlib import Path
 import json
-import os
 import re
 import time
 from org.metadatacenter.docker_support import engine as _engine_component
