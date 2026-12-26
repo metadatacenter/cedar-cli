@@ -182,3 +182,117 @@ def test_decision_order_preserved_and_disabled_sharing_does_no_network(tmp_path)
     data['decisions'].append(second);t.save(path,data)
     s.synchronize(home,client=archive)
     assert [d['slug'] for d in t.read(path)['decisions']]==['z-last-alphabetically','a-first-alphabetically']
+
+
+def test_revisions_arrive_after_the_ones_they_follow(tmp_path):
+    """Another machine may list the repository while a chain of edits is still being uploaded."""
+    a,b=tmp_path/'a',tmp_path/'b'; archive=Archive()
+    folder=setup(a,'First','1')
+    for choice in ('2','3','4','5','6'):answer(a,choice)
+    s.enable(b)
+    put,seen=archive.put,[]
+    def upload(path,data):
+        put(path,data)
+        seen.append(s.decode(data,path)['clock'])
+        assert s.synchronize(b,client=archive)['error'] is None
+    archive.put=upload
+    assert s.synchronize(a,client=archive)['error'] is None
+    assert seen==[1,1,2,3,4,5,6]
+    assert t.read(s.root(b)/'answers.json')==t.read(folder/'answers.json')
+
+
+def retained(home, key='answer/decision/layout'):
+    """The one revision of a key, as its path among the retained events."""
+    [asset]=[asset for asset,event in s.events(s.root(home)).items() if event['key']==key]
+    return s.root(home)/'sharing/events'/asset
+
+
+def test_a_damaged_revision_neither_blocks_an_answer_nor_stays_damaged(tmp_path):
+    home=tmp_path/'a'; setup(home,'First','1'); archive=Archive()
+    s.synchronize(home,client=archive)
+    path=retained(home); original=path.read_bytes()
+    for damage in (lambda:path.write_bytes(b'damaged'),path.unlink):
+        damage()
+        for choice in ('2','1'):answer(home,choice)
+        result=s.synchronize(home,client=archive)
+        assert (result['error'],result['conflicts'],result['downloaded'])==(None,[],1)
+        assert path.read_bytes()==original
+
+
+def test_a_damaged_revision_that_is_still_queued_is_restored_from_its_other_copy(tmp_path):
+    home=tmp_path/'a'; setup(home,'First','1'); archive=Archive()
+    event=retained(home); original=event.read_bytes()
+    queued=s.root(home)/'sharing/outbox'/event.relative_to(s.root(home)/'sharing/events')
+    archive.offline=True
+    for damaged in (event,queued):
+        damaged.write_bytes(b'damaged')
+        assert s.synchronize(home,client=archive)['error']
+        assert event.read_bytes()==queued.read_bytes()==original
+    archive.offline=False
+    assert s.synchronize(home,client=archive)['error'] is None
+    assert len(archive.data)==2
+
+
+def test_answers_applied_by_an_earlier_version_are_still_followed(tmp_path):
+    """It recorded no clocks beside the revisions the local documents came from."""
+    home=tmp_path/'a'; setup(home,'First','1'); archive=Archive()
+    s.synchronize(home,client=archive)
+    path=s.root(home)/'sharing/applied.json'
+    applied=t.read(path); del applied['clocks']; t.save(path,applied)
+    answer(home,'2')
+    clocks=[e['clock'] for e in s.events(s.root(home)).values() if e['key']=='answer/decision/layout']
+    assert sorted(clocks)==[1,2] and s.synchronize(home,client=archive)['conflicts']==[]
+
+
+def test_recording_an_answer_clears_its_conflict_at_once(tmp_path):
+    a,b=tmp_path/'a',tmp_path/'b'; archive=Archive()
+    setup(a,'First','1'); s.synchronize(a,client=archive)
+    s.enable(b); s.synchronize(b,client=archive)
+    answer(a,'2'); answer(b,'3')
+    s.synchronize(a,client=archive); s.synchronize(b,client=archive)
+    conflicts=s.root(b)/'sharing/conflicts.json'
+    assert [c['key'] for c in t.read(conflicts)]==['answer/decision/layout']
+    answer(b,'2')
+    assert t.read(conflicts)==[]
+    # An edit of something else leaves a conflict that nobody has settled.
+    s.synchronize(b,client=archive); s.synchronize(a,client=archive)
+    answer(a,'4'); answer(b,'5')
+    s.synchronize(a,client=archive); s.synchronize(b,client=archive)
+    with s.editing(b/'.cedar/reports'):pass
+    assert [c['key'] for c in t.read(conflicts)]==['answer/decision/layout']
+
+
+def finding(home, status, item='coordinated/same/F1', issue='designer-0001'):
+    """Answer a finding by its own identifier, as the board does. The answer is stored under the issue it is linked to."""
+    with s.editing(Path(home)/'.cedar/reports',item):
+        path=s.root(home)/'answers.json'; data=t.read(path,{'issues':{},'links':{}})
+        issue=data['links'].get(item,{}).get('issue',issue)
+        data['issues'][issue]={'title':'Finding','status':status}
+        data['links'][item]={'issue':issue,'title':'Finding','app':'designer'}
+        t.save(path,data)
+
+
+def test_confirming_a_shown_finding_settles_the_issue_that_holds_its_answer(tmp_path):
+    a,b=tmp_path/'a',tmp_path/'b'; archive=Archive()
+    setup(a,'First'); finding(a,'approved'); s.synchronize(a,client=archive)
+    s.enable(b); s.synchronize(b,client=archive)
+    shared='machine/'+t.machine(a)['id']+'/designer-0001'
+    finding(a,'needs-fix'); finding(b,'deferred','coordinated/other/F2',shared)
+    s.synchronize(a,client=archive); s.synchronize(b,client=archive); [conflict]=s.synchronize(a,client=archive)['conflicts']
+    assert conflict['key']=='answer/'+shared
+    revisions=len(s.events(s.root(a)))
+    finding(a,t.read(s.root(a)/'answers.json')['issues']['designer-0001']['status'])
+    assert s.synchronize(a,client=archive)['conflicts']==[]
+    assert s.synchronize(b,client=archive)['conflicts']==[]
+    # One revision of the answer settles it, and nothing is recorded under the finding's own identifier.
+    assert len(s.events(s.root(a)))==revisions+1
+    assert not any(e['key'].startswith('answer/') and e['key'].endswith('/F1') for e in s.events(s.root(a)).values())
+
+
+def test_an_unreadable_document_is_named_in_the_error(tmp_path):
+    import pytest
+    home=tmp_path/'a'; folder=setup(home,'First','1')
+    (folder/'answers.json').write_text('{unfinished')
+    with pytest.raises(ValueError,match='answers.json cannot be read'):
+        with s.editing(home/'.cedar/reports','decision/layout'):raise AssertionError('edited an unreadable store')
+    assert (folder/'answers.json').read_text()=='{unfinished'
