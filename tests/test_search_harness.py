@@ -1,3 +1,5 @@
+import contextlib
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
@@ -37,10 +39,30 @@ class SearchHarnessTest(unittest.TestCase):
                 search_harness.run_search(**kwargs)
         run.assert_not_called()
 
+    def test_only_a_run_that_touches_the_stack_takes_the_stack_lock(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(search_harness.Util, "cedar_home", home), \
+                patch.object(search_harness, "invocation_environment", return_value={}):
+            for kwargs, locked in (({}, False), ({"plan": True}, False), ({"check": True}, False),
+                                   ({"validate": True}, False), ({"live": True}, True),
+                                   ({"live": True, "maintenance": True}, True)):
+                events = []
+
+                @contextlib.contextmanager
+                def lock(root):
+                    events.append(("locked", root))
+                    yield
+                    events.append("released")
+
+                with self.subTest(kwargs=kwargs), patch.object(search_harness, "local_stack", lock), \
+                        patch.object(search_harness.subprocess, "run",
+                                     side_effect=lambda *_, **__: events.append("ran") or Mock(returncode=0)):
+                    self.assertEqual(0, search_harness.run_search(**kwargs))
+                self.assertEqual([("locked", Path(home).resolve()), "ran", "released"] if locked else ["ran"], events)
+
     @patch.object(search_harness.subprocess, "run", return_value=Mock(returncode=0))
     @patch.object(search_harness, "invocation_environment", return_value={})
     def test_maintenance_requires_an_explicit_flag(self, environment, run):
-        with patch.object(search_harness.Util, "cedar_home", "/tmp/cedar"):
+        with tempfile.TemporaryDirectory() as home, patch.object(search_harness.Util, "cedar_home", home):
             search_harness.run_search(live=True)
             self.assertNotIn("--maintenance", run.call_args.args[0])
             search_harness.run_search(live=True, maintenance=True)
@@ -49,7 +71,7 @@ class SearchHarnessTest(unittest.TestCase):
     @patch.object(search_harness.subprocess, "run", return_value=Mock(returncode=7))
     @patch.object(search_harness, "invocation_environment", return_value={"CEDAR_CLI_CALLER_DIR": "/tmp/caller"})
     def test_live_requires_explicit_mode_and_keeps_failure_exit_and_report_location(self, environment, run):
-        with patch.object(search_harness.Util, "cedar_home", "/tmp/cedar"):
+        with tempfile.TemporaryDirectory() as home, patch.object(search_harness.Util, "cedar_home", home):
             self.assertEqual(search_harness.run_search(live=True, tier="all", report="evidence.json", workers=1), 7)
         args = run.call_args.args[0]
         self.assertIn("--live", args)

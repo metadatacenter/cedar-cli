@@ -1,6 +1,9 @@
 """The CI environment drift check, as a command and as a train advisory."""
+import io
 import unittest
 from unittest.mock import patch
+
+from rich.console import Console
 
 from org.metadatacenter import ci_env
 from org.metadatacenter.train_support import preflight
@@ -33,6 +36,20 @@ class CiEnvCommandTest(unittest.TestCase):
         runner = lambda *_args, **_kwargs: FakeResult(0, "  OK      cedar-artifact-server\n")
         with patch.object(ci_env, "_script", return_value=_present()):
             self.assertEqual(0, ci_env.check_ci_env(cedar_home="/cedar", runner=runner))
+
+    def test_the_two_streams_are_reported_line_by_line(self):
+        runner = lambda *_args, **_kwargs: FakeResult(1, "  DRIFTED cedar-project", "warning: no jar\n")
+        with patch.object(ci_env, "_script", return_value=_present()):
+            self.assertEqual((1, "  DRIFTED cedar-project\nwarning: no jar"),
+                             ci_env.ci_env_report(cedar_home="/cedar", runner=runner))
+
+    def test_an_error_that_holds_brackets_is_printed_as_it_is(self):
+        def runner(*_args, **_kwargs):
+            raise OSError("cannot open [/red] python [Errno 2]")
+        printed = Console(file=io.StringIO(), width=200)
+        with patch.object(ci_env, "_script", return_value=_present()), patch.object(ci_env, "console", printed):
+            self.assertEqual(1, ci_env.check_ci_env(cedar_home="/cedar", runner=runner))
+        self.assertIn("cannot open [/red] python [Errno 2]", printed.file.getvalue())
 
     def test_a_missing_script_is_reported_rather_than_read_as_agreement(self):
         with patch.object(ci_env, "_script", return_value=_absent()):

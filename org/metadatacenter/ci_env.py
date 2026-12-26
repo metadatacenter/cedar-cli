@@ -17,6 +17,7 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.Util import Util
 from pathlib import Path
 from rich.console import Console
+from rich.markup import escape
 import subprocess
 import sys
 
@@ -46,7 +47,7 @@ def ci_env_report(apply: bool = False, cedar_home=None, runner=subprocess.run):
         result = runner(command, text=True, capture_output=True, env=invocation_environment())
     except OSError as error:
         raise ValueError(f"cannot run the CI environment check: {error}") from error
-    output = (result.stdout or "") + (result.stderr or "")
+    output = "\n".join(part.rstrip("\n") for part in (result.stdout, result.stderr) if part)
     return result.returncode, output
 
 
@@ -55,7 +56,7 @@ def check_ci_env(apply: bool = False, cedar_home=None, runner=subprocess.run) ->
     try:
         code, output = ci_env_report(apply=apply, cedar_home=cedar_home, runner=runner)
     except ValueError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(f"[red]{escape(str(error))}[/red]")
         return 1
     for line in output.splitlines():
         console.print(f"  {line}", markup=False)
