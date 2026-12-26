@@ -122,6 +122,46 @@ class GitReportTest(unittest.TestCase):
         self.assertNotIn("develop", local)
         self.assertIn("refs/tags/release-1.2.3", remote)
 
+    def test_list_branch_lists_local_and_remote_branches(self):
+        self.repos = self.repos[:1]
+        self.create(self.repos[0])
+        self.git(self.repos[0], "update-ref", "refs/remotes/origin/release", "HEAD")
+        output = self.run_command(lambda worker: worker.list_branch()).results[0].out
+        local, remote = output.split("Remote")
+        self.assertIn("develop", local)
+        self.assertNotIn("release", local)
+        self.assertIn("origin/release", remote)
+
+    def test_clone_brings_every_repository_and_reports_the_one_that_fails(self):
+        published = self.root / "published"
+        published.mkdir()
+        for repo in self.repos[:2]:
+            self.create(repo)
+            (self.root / repo.name).rename(published / repo.name)
+        self.repos = self.repos[:3]
+        with patch("org.metadatacenter.worker.GitWorker.ReposFactory.git_base", f"{published}/"):
+            result = self.run_command(lambda worker: worker.clone_all())
+        self.assertEqual([0, 0, 128], [row.returncode for row in result.results])
+        self.assertEqual(1, result.returncode)
+        self.assertEqual("base\n", (self.root / self.repos[1].name / "file").read_text())
+        self.assertIn(self.repos[2].name, result.results[2].err)
+
+    def test_clone_docker_clones_only_what_the_docker_stack_needs(self):
+        with patch.object(GitWorker, "execute_shell_on_all_repos_with_table") as visit:
+            GitWorker().clone_docker()
+        cloned = visit.call_args.kwargs["repo_list"]
+        self.assertTrue(cloned)
+        self.assertTrue(all(repo.for_docker for repo in cloned))
+
+    def test_the_clone_and_list_commands_exit_with_what_the_worker_found(self):
+        for arguments, method in ((["clone", "all"], "clone_all"), (["clone", "docker"], "clone_docker"),
+                                  (["list", "branch"], "list_branch"), (["list", "tag"], "list_tag")):
+            with self.subTest(command=arguments), \
+                    patch.object(GitWorker, method, return_value=subprocess.CompletedProcess([], 5)) as called:
+                result = CliRunner().invoke(git_commands.app, arguments)
+                called.assert_called_once_with()
+                self.assertEqual(5, result.exit_code)
+
     def test_repositories_visited_at_once_are_reported_in_their_own_order(self):
         for index, repo in enumerate(self.repos):
             self.create(repo)
