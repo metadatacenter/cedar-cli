@@ -1,5 +1,7 @@
 """A passing reactor result is reused only for exactly the inputs it passed with."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import contextvars
 import hashlib
 import io
 import os
@@ -7,6 +9,7 @@ import subprocess
 import tarfile
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,9 +49,9 @@ class FingerprintTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(package))
 
-    def key(self, source="s" * 64, commands=("npm ci", "npm test"), checks=()):
-        return reactor_results.fingerprint(application(), self.root, {"sourceSha256": source},
-                                           list(commands), None, list(checks), "/h")[0]
+    def key(self, source="s" * 64, commands=("npm ci", "npm test"), checks=(), home="/h", repo=None):
+        return reactor_results.fingerprint(repo or application(), self.root, {"sourceSha256": source},
+                                           list(commands), None, list(checks), home)[0]
 
     def test_the_same_inputs_give_the_same_key(self):
         self.assertEqual(self.key(), self.key())
@@ -66,6 +69,28 @@ class FingerprintTest(unittest.TestCase):
         baseline = self.key()
         with patch.object(reactor_results, "tooling", return_value={**TOOLING, "node": "v24.20.0"}):
             self.assertNotEqual(baseline, self.key())
+
+    def test_the_bytes_of_the_image_its_browser_checks_run_in_change_it(self):
+        home = Path(self.root).parent
+        script = home / 'cedar-workspace/browser/run-visual.sh'
+        script.parent.mkdir(parents=True)
+        script.write_text('docker run mcr.microsoft.com/playwright:v1.66.0-noble')
+        with patch.object(reactor_results.subprocess, 'check_output', return_value='sha256:' + 'a' * 64) as docker:
+            baseline = self.key(home=home)
+            self.assertIn('mcr.microsoft.com/playwright:v1.66.0-noble', docker.call_args.args[0])
+            docker.return_value = 'sha256:' + 'b' * 64
+            self.assertNotEqual(baseline, self.key(home=home))
+
+    def test_a_stopped_docker_daemon_costs_only_the_repositories_that_need_it(self):
+        home = Path(self.root).parent
+        script = home / 'cedar-workspace/browser/run-visual.sh'
+        script.parent.mkdir(parents=True)
+        script.write_text('docker run mcr.microsoft.com/playwright:v1.66.0-noble')
+        stopped = subprocess.CalledProcessError(1, ['docker'])
+        with patch.object(reactor_results.subprocess, 'check_output', side_effect=stopped):
+            with self.assertRaises(reactor_results.ResultError):
+                self.key(home=home)
+            self.key(home=home, repo=producer())
 
     def test_java_defaults_source_changes_invalidate_reuse(self):
         check = {'kind': 'java-defaults-source', 'repository': 'cedar-artifact-library',
@@ -247,11 +272,31 @@ class ToolingTest(unittest.TestCase):
         (self.development / "ops/audit.py").write_text("edited")
         self.assertEqual(baseline, self.tooling())
 
-    def test_browser_image_bytes_are_inputs_even_when_its_tag_did_not_change(self):
-        with patch.object(reactor_results, 'browser_images', return_value={'tag': 'first'}):
-            before = self.tooling()
-        with patch.object(reactor_results, 'browser_images', return_value={'tag': 'replacement'}):
-            self.assertNotEqual(before, self.tooling())
+    def test_a_new_input_and_a_changed_mode_in_cedar_development_change_it(self):
+        baseline = self.tooling()["development"]
+        script = self.development / "bin/profile.sh"
+        script.chmod(0o755)
+        executable = self.tooling()["development"]
+        self.assertNotEqual(baseline, executable)
+        (self.development / "bin/added.sh").write_text("new")
+        added = self.tooling()["development"]
+        self.assertNotEqual(executable, added)
+        (self.development / "bin/added.sh").unlink()
+        (self.development / "bin/added.sh").symlink_to("profile.sh")
+        self.assertNotEqual(added, self.tooling()["development"])
+
+    def test_the_tasks_of_a_build_compute_it_once_between_them(self):
+        started = threading.Barrier(4)
+        with patch.object(reactor_results, "_tooling", wraps=reactor_results._tooling) as computed, \
+                reactor.session(self.home, source_only=True):
+            def ask():
+                started.wait(timeout=30)
+                return reactor_results.tooling(self.home)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                answers = [future.result() for future in
+                           [pool.submit(contextvars.copy_context().run, ask) for _ in range(4)]]
+        self.assertEqual(1, computed.call_count)
+        self.assertTrue(all(answer is answers[0] for answer in answers))
 
 
 class RecordTest(unittest.TestCase):

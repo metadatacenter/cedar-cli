@@ -1,6 +1,5 @@
 """Require current-source CEDAR packages in every local frontend build plan."""
 import json
-import os
 from pathlib import Path
 
 from org.metadatacenter import reactor
@@ -16,11 +15,7 @@ def internal_dependencies(task):
     if not (root / 'package.json').is_file():
         raise reactor.ReactorError(f'Local SNAPSHOT build requires source manifest {root / "package.json"}')
     names = set()
-    for directory, children, files in os.walk(root):
-        children[:] = sorted(n for n in children if n not in reactor.SKIPPED_DIRECTORIES)
-        if 'package.json' not in files:
-            continue
-        manifest = Path(directory) / 'package.json'
+    for manifest in reactor.manifests(root):
         try:
             package = json.loads(manifest.read_text())
             for section in reactor.DEPENDENCY_SECTIONS:

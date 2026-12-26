@@ -85,6 +85,16 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(installed['resolvedManifests'], result['resolvedManifests'])
         self.assertEqual(installed['dependencies'], result['dependencies'])
 
+    def test_a_link_s_target_and_the_name_after_it_are_told_apart(self):
+        # Without a terminator, a link to `xb` before `c` read as a link to `x` before `bc`.
+        root = self.home / 'links'
+        for directory, (target, following) in {'first': ('xb', 'c'), 'second': ('x', 'bc')}.items():
+            (root / directory).mkdir(parents=True)
+            (root / directory / 'a').symlink_to(target)
+            (root / directory / following).write_text('same')
+        self.assertNotEqual(evidence.paths_digest(root / 'first', [b'a', b'c']),
+                            evidence.paths_digest(root / 'second', [b'a', b'bc']))
+
     def test_ignored_local_configuration_changes_identity(self):
         (self.repo / '.gitignore').write_text('.env.local\n')
         config = self.repo / '.env.local'

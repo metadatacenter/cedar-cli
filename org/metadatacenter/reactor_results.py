@@ -31,7 +31,8 @@ import time
 from pathlib import Path
 
 from org.metadatacenter import reactor
-from org.metadatacenter.reactor_evidence import source_identity
+from org.metadatacenter.reactor_evidence import paths_digest, source_identity
+from org.metadatacenter.util import atomic_file
 from org.metadatacenter.util.InvocationContext import invocation_environment
 
 SCHEMA = 2
@@ -62,10 +63,14 @@ def _version(command):
     return subprocess.check_output(command, env=invocation_environment(), text=True).strip()
 
 
-def browser_images(home):
-    """Bind container-based checks to the installed image bytes, not just a mutable tag."""
-    scripts = [*Path(home).glob('cedar-*/browser/*.sh'),
-               *Path(home).glob('cedar-*/visual/*.sh')]
+def browser_images(repo, home):
+    """Bind a repository's container-based checks to the installed image bytes, not a mutable tag.
+
+    Only the images its own scripts run count. A stopped Docker daemon then costs the repositories
+    that need it their reuse, and leaves everyone else's alone.
+    """
+    checkout = Path(home) / Path(repo.get_fqn()).parts[0]
+    scripts = [*checkout.glob('browser/*.sh'), *checkout.glob('visual/*.sh')]
     tags = sorted({tag for script in scripts for tag in
                    re.findall(r'mcr\.microsoft\.com/playwright:[A-Za-z0-9_.-]+', script.read_text())})
     if not tags:
@@ -81,42 +86,37 @@ def browser_images(home):
 def tooling(cedar_home) -> dict:
     """What the reactor itself brings to every task, computed once per build."""
     build = reactor._build(cedar_home)
-    cached = getattr(build, "tooling", None)
-    if cached is not None:
-        return cached
+    if build is None:
+        return _tooling(cedar_home)
+    # Every task of a build asks at about the same moment. The first computes it for the rest.
+    with build.tooling_lock:
+        if build.tooling is None:
+            build.tooling = _tooling(cedar_home)
+        return build.tooling
+
+
+def _tooling(cedar_home) -> dict:
     from org.metadatacenter.build import FRONTEND_DEVELOPMENT_INPUTS
     home = Path(cedar_home)
     development = home / "cedar-development"
     listed = subprocess.check_output(
-        ["git", "-C", str(development), "ls-files", "-z", "--", *FRONTEND_DEVELOPMENT_INPUTS])
-    digest = hashlib.sha256()
-    for raw in sorted(set(listed.split(b"\0")) - {b""}):
-        path = development / os.fsdecode(raw)
-        digest.update(raw + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b"deleted")
-    value = {
+        ["git", "-C", str(development), "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+         "--", *FRONTEND_DEVELOPMENT_INPUTS])
+    return {
         "cli": source_identity(home / "cedar-cli", include=frontend_cli_input)["sourceSha256"],
-        "development": digest.hexdigest(),
+        "development": paths_digest(development, sorted(set(listed.split(b"\0")) - {b""})),
         "node": _version(["node", "--version"]),
         "npm": _version(["npm", "--version"]),
         "platform": platform.platform(),
         "machine": platform.machine(),
-        "browserImages": browser_images(home),
     }
-    if build is not None:
-        build.tooling = value
-    return value
 
 
 def resolved_packages(build_root) -> dict:
     """The local package each manifest in the copy points at, by manifest, section and name."""
     root = Path(build_root)
     found = {}
-    for directory, children, files in os.walk(root):
-        children[:] = sorted(name for name in children if name not in reactor.SKIPPED_DIRECTORIES)
-        if "package.json" not in files:
-            continue
-        manifest = Path(directory) / "package.json"
+    for manifest in reactor.manifests(root):
         try:
             package = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -186,7 +186,7 @@ def environment_inputs():
     # a pass that a default run would later reuse.
     excluded = {'CEDAR_HOME', 'CEDAR_CLI_CALLER_DIR', 'CEDAR_BUILD_WORKSPACE_ROOT', 'CEDAR_BUILD_STATE_ROOT',
                 'CEDAR_BUILD_DIAGNOSTIC_LOG', 'CEDAR_BUILD_TMPDIR', 'CEDAR_TEST_WORKERS', 'CEDAR_WORKER_POOL',
-                'CEDAR_TASK_CACHE_CONFIG', 'CEDAR_STAGE_CACHE', 'CEDAR_STAGE_CACHE_MODULE',
+                'CEDAR_TASK_CACHE_CONFIG', 'CEDAR_STAGE_CACHE_MODULE',
                 'NG_BUILD_MAX_WORKERS', 'VITEST_MAX_WORKERS', 'npm_config_cache', 'npm_config_logs_dir'}
     return {key: hashlib.sha256(value.encode()).hexdigest()
             for key, value in invocation_environment().items()
@@ -210,6 +210,7 @@ def fingerprint(repo, build_root, identity, commands, ready_after, checks, cedar
             "resolved": resolved_packages(build_root),
             "integration": list(checks),
             "tooling": tooling(cedar_home),
+            "browserImages": browser_images(repo, cedar_home),
             "environment": environment_inputs(),
             "trace": invocation_environment().get("CEDAR_TEST_TRACE", "retry"),
             "javaConformance": java_conformance_inputs(build_root),
@@ -257,12 +258,4 @@ def save(cedar_home, key, inputs, package, evidence=None):
     record = {"schemaVersion": SCHEMA, "fingerprint": key, "repository": inputs["repository"],
               "package": package, "passedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "inputs": inputs, "evidence": evidence}
-    descriptor, temporary = tempfile.mkstemp(prefix="result-", suffix=".json", dir=directory)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(record, stream, sort_keys=True, indent=2)
-            stream.write("\n")
-        os.replace(temporary, directory / f"{key}.json")
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    atomic_file.write_json(directory / f"{key}.json", record, sort_keys=True, indent=2)

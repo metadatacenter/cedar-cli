@@ -1,3 +1,4 @@
+import errno
 import json
 import io
 from pathlib import Path
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +51,100 @@ class TaskCacheTest(unittest.TestCase):
         (self.root / 'dist/app.js').write_text('current bundle')
         self.config['tasks']['browser']['source']['tests'] = 'changed test'
         self.assertIsNone(task_cache.reuse(self.config, 'browser', {'CED_WEBKIT': '1'}))
+
+    def test_outputs_keep_every_mode_they_were_recorded_with(self):
+        # A umask of 0002 writes 0o664, and some tools write 0o444. The tar filter alters both.
+        modes = {'group.js': 0o664, 'read-only.js': 0o444, 'tool': 0o775, 'private.js': 0o600}
+        for name, mode in modes.items():
+            (self.root / 'dist' / name).write_text(name)
+            (self.root / 'dist' / name).chmod(mode)
+        task_cache.save(self.config, 'build')
+        shutil.rmtree(self.root / 'dist')
+        self.assertIsNotNone(task_cache.reuse(self.config, 'build'))
+        for name, mode in modes.items():
+            self.assertEqual(mode, (self.root / 'dist' / name).stat().st_mode & 0o777, name)
+
+    @unittest.skipUnless(hasattr(tarfile, 'data_filter'), 'restores links only through the tar filter')
+    def test_links_among_the_outputs_are_restored_as_links(self):
+        (self.root / 'dist/app.js').chmod(0o664)
+        os.link(self.root / 'dist/app.js', self.root / 'dist/same-file.js')
+        (self.root / 'dist/link.js').symlink_to('app.js')
+        task_cache.save(self.config, 'build')
+        shutil.rmtree(self.root / 'dist')
+        self.assertIsNotNone(task_cache.reuse(self.config, 'build'))
+        self.assertEqual(0o664, (self.root / 'dist/same-file.js').stat().st_mode & 0o777)
+        self.assertEqual('app.js', os.readlink(self.root / 'dist/link.js'))
+
+    def test_an_output_that_is_a_link_to_a_directory_is_replaced_and_its_target_kept(self):
+        task_cache.save(self.config, 'build')
+        (self.root / 'dist').rename(self.root / 'elsewhere')
+        (self.root / 'elsewhere/app.js').write_text('not an output')
+        (self.root / 'dist').symlink_to('elsewhere')
+        self.assertIsNotNone(task_cache.reuse(self.config, 'build'))
+        self.assertFalse((self.root / 'dist').is_symlink())
+        self.assertEqual('current bundle', (self.root / 'dist/app.js').read_text())
+        self.assertEqual('not an output', (self.root / 'elsewhere/app.js').read_text())
+
+    def test_outputs_are_restored_together_or_not_at_all(self):
+        self.config['tasks']['build']['outputs'] = ['dist', 'types', 'manifest.json']
+        (self.root / 'types').mkdir()
+        (self.root / 'types/app.d.ts').write_text('declared')
+        (self.root / 'manifest.json').write_text('{}')
+        task_cache.save(self.config, 'build')
+        (self.root / 'dist/app.js').write_text('working bundle')
+        (self.root / 'types/app.d.ts').write_text('working types')
+        (self.root / 'manifest.json').unlink()
+        move = shutil.move
+
+        def fail_on_manifest(source, target):
+            if Path(target) == self.root / 'manifest.json':
+                raise OSError('disk full')
+            return move(source, target)
+        with patch.object(task_cache.shutil, 'move', side_effect=fail_on_manifest):
+            self.assertIsNone(task_cache.reuse(self.config, 'build'))
+        self.assertEqual('working bundle', (self.root / 'dist/app.js').read_text())
+        self.assertEqual('working types', (self.root / 'types/app.d.ts').read_text())
+        self.assertFalse((self.root / 'manifest.json').exists())
+        self.assertIsNotNone(task_cache.reuse(self.config, 'build'))
+        self.assertEqual('declared', (self.root / 'types/app.d.ts').read_text())
+
+    def across_file_systems(self, fail=lambda source, target: False):
+        """Refuse a rename out of the pending directory, as the kernel does between file systems."""
+        rename = os.rename
+
+        def crossing(source, target):
+            if fail(Path(source), Path(target)):
+                raise OSError(errno.EIO, 'failed')
+            if (self.root / '.pending' in Path(source).parents) != (self.root / '.pending' in Path(target).parents):
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+            return rename(source, target)
+        return patch.object(task_cache.os, 'rename', side_effect=crossing)
+
+    def test_a_result_is_published_to_a_store_on_another_file_system(self):
+        self.config['writeDirectory'] = str(self.root / '.pending')
+        store = {k: v for k, v in self.config.items() if k != 'writeDirectory'}
+        first = task_cache.save(self.config, 'build', log='first')
+        with self.across_file_systems():
+            task_cache.publish(self.config)
+            self.assertIsNotNone(task_cache.reuse(store, 'build'))
+            task_cache.save(self.config, 'build', log='second')
+            task_cache.publish(self.config)
+        entry = self.home / 'cache' / first['key']
+        self.assertEqual('second', (entry / 'output.log').read_text())
+        self.assertEqual([entry], list((self.home / 'cache').iterdir()))
+
+    def test_a_failed_publication_keeps_the_entry_it_would_have_replaced(self):
+        self.config['writeDirectory'] = str(self.root / '.pending')
+        store = {k: v for k, v in self.config.items() if k != 'writeDirectory'}
+        saved = task_cache.save(store, 'build', log='kept')
+        task_cache.save(self.config, 'build', log='lost')
+        entry = self.home / 'cache' / saved['key']
+        with self.across_file_systems(lambda source, target: source.name.startswith('incoming-')):
+            with self.assertRaises(OSError):
+                task_cache.publish(self.config)
+        self.assertEqual('kept', (entry / 'output.log').read_text())
+        self.assertEqual([entry], list((self.home / 'cache').iterdir()))
+        self.assertIsNotNone(task_cache.reuse(store, 'build'))
 
     def test_restore_without_tarfile_filters_preserves_contents_and_executable_mode(self):
         output = self.root / 'dist/app.js'
@@ -149,6 +245,36 @@ assert.ok(existsSync('unstable'));
                                      reactor_tasks.CONFIG: str(path)}, capture_output=True, text=True, timeout=30)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
+    @unittest.skipUnless(shutil.which('node'), 'requires node')
+    def test_a_gate_without_a_usable_cache_runs_every_stage(self):
+        module = Path(reactor_tasks.__file__).resolve().parents[2] / 'scripts/javascript/reactor-stage-cache.mjs'
+        code = """
+import assert from 'node:assert/strict';
+const { stageCache } = await import(process.env.CACHE_MODULE);
+const cache = stageCache();
+const stage = { name: 'browser', script: 'browser-test' };
+cache.observe(stage, '3477 passed');
+cache.save(stage);
+assert.equal(cache.reuse(stage), false);
+"""
+        path = self.home / 'config.json'
+        for content in (None, '', '{', 'null', '{}', '{"python": 3}'):
+            with self.subTest(content=content):
+                path.unlink(missing_ok=True)
+                if content is not None:
+                    path.write_text(content)
+                result = subprocess.run(['node', '--input-type=module', '-e', code], cwd=self.root,
+                                        env={**os.environ, 'CACHE_MODULE': module.as_uri(),
+                                             reactor_tasks.CONFIG: str(path)},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertIn('cache unavailable', result.stderr)
+        result = subprocess.run(['node', '--input-type=module', '-e', code], cwd=self.root,
+                                env={**{k: v for k, v in os.environ.items() if k != reactor_tasks.CONFIG},
+                                     'CACHE_MODULE': module.as_uri()},
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual((0, ''), (result.returncode, result.stderr))
+
     def test_missing_outputs_cannot_be_recorded_or_used_as_inputs(self):
         (self.root / 'dist/app.js').unlink()
         (self.root / 'dist').rmdir()
@@ -218,13 +344,79 @@ console.log('gate can finish after the optional cache failed');
                 task_cache.safe_path(self.root, path)
 
 
+@unittest.skipUnless(shutil.which('node'), 'requires node')
+class GateResumeTest(unittest.TestCase):
+    """The embeddable editor's own gate, resumed from the stages an earlier run passed."""
+
+    def test_a_failure_repeats_only_the_checks_that_have_not_passed(self):
+        gate = Path(__file__).resolve().parents[2] / 'cedar-embeddable-editor/scripts/test-gate.mjs'
+        if not gate.is_file():
+            self.skipTest('requires CEE sibling checkout')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            npm = root / 'npm'
+            npm.write_text('#!' + shutil.which('node') + '\n' + """
+const fs = require('node:fs');
+fs.appendFileSync(process.env.STAGE_LOG, process.argv[3] + '\\n');
+if (process.env.CEDAR_TASK_CACHE_CONFIG) process.exit(99); // No child may certify its parent.
+process.exit(process.argv[3] === process.env.FAIL_STAGE ? 7 : 0);
+""")
+            npm.chmod(0o755)
+            copy = root / 'copy'
+            tasks = reactor_tasks.definitions(SimpleNamespace(name='cedar-embeddable-editor'))
+            for spec in tasks.values():
+                spec['source'] = {'src': 'a'}
+                for path in [*spec['reads'], *spec['outputs']]:
+                    target = copy / path
+                    if Path(path).suffix:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(path)
+                    else:
+                        target.mkdir(parents=True, exist_ok=True)
+            (copy / 'package-lock.json').write_text('{}')
+            config = {'root': str(copy), 'directory': str(root / 'cache'), 'base': {}, 'locks': ['package-lock.json'],
+                      'uncacheable': str(root / 'unstable'), 'tasks': tasks,
+                      'python': sys.executable, 'engine': task_cache.__file__}
+            path = root / 'config.json'
+            module = Path(reactor_tasks.__file__).resolve().parents[2] / 'scripts/javascript/reactor-stage-cache.mjs'
+            environment = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                           'CEDAR_TEST_WORKERS': '1', 'STAGE_LOG': str(root / 'events'),
+                           reactor_tasks.CONFIG: str(path), reactor_tasks.GATE_MODULE: module.as_uri()}
+            environment.pop('CEDAR_WORKER_POOL', None)
+
+            def run(fail=''):
+                path.write_text(json.dumps(config))
+                (root / 'events').write_text('')
+                result = subprocess.run(['node', str(gate), 'prebuilt'], env={**environment, 'FAIL_STAGE': fail},
+                                        cwd=copy, capture_output=True, text=True, timeout=60)
+                return result, (root / 'events').read_text().splitlines()
+
+            first, scripts = run('test:visual:prebuilt')
+            self.assertNotEqual(0, first.returncode, first.stdout + first.stderr)
+            self.assertIn('test:unit:ci', scripts, first.stdout + first.stderr)
+            again, scripts = run('test:visual:prebuilt')
+            self.assertNotEqual(0, again.returncode)
+            self.assertEqual(['test:visual:prebuilt'], scripts)
+            passed, scripts = run()
+            self.assertEqual(0, passed.returncode, passed.stdout + passed.stderr)
+            self.assertEqual(['test:visual:prebuilt', 'package:npm:prebuilt'], scripts)
+            self.assertEqual([], run()[1])
+            # A truncated record is never a pass, and nor is one kept for other source.
+            for record in (root / 'cache').glob('*/result.json'):
+                record.write_text('{')
+            self.assertIn('test:unit:ci', run()[1])
+            self.assertEqual([], run()[1])
+            tasks['unit']['source'] = {'src': 'b'}
+            self.assertEqual(['test:unit:ci'], run()[1])
+
+
 class InputBoundariesTest(unittest.TestCase):
-    def test_no_reuse_clears_inherited_task_cache(self):
-        from types import SimpleNamespace
-        environment = {reactor_tasks.CONFIG: 'inherited'}
+    def test_no_reuse_clears_an_inherited_cache(self):
+        environment = {reactor_tasks.CONFIG: 'inherited', reactor_tasks.GATE_MODULE: 'inherited'}
         reactor_tasks.configure(environment, SimpleNamespace(name='cedar-workspace'),
                                 None, '/unused', '/unused', '/unused')
         self.assertEqual({}, environment)
+
     def test_unit_edit_keeps_browser_inputs_but_source_and_shared_fixtures_remain(self):
         include = reactor_tasks.includes
         self.assertFalse(include('src/app/menu.spec.ts', 'browser', 'cedar-workspace'))

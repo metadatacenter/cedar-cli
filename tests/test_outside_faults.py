@@ -44,6 +44,12 @@ class OutsideFaultTest(unittest.TestCase):
             "Could not transfer artifact from/to bmir-nexus (https://nexus.bmir.stanford.edu/repository/"
             "cedar-snapshots): status code: 503"))
 
+    def test_npm_s_code_for_a_spent_nexus_budget_is_not_an_outside_fault(self):
+        refused = ("npm error code E429\nnpm error 429 Too Many Requests - GET "
+                   "https://{}/repository/npm-cedar/cedar-design-tokens")
+        self.assertIsNone(outside_fault(refused.format("nexus.bmir.stanford.edu")))
+        self.assertIsNotNone(outside_fault(refused.format("registry.npmjs.org")))
+
 
 if __name__ == "__main__":
     unittest.main()

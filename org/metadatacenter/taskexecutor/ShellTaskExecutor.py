@@ -10,7 +10,7 @@ from rich.panel import Panel
 from rich.progress import Progress
 from rich.style import Style
 
-from org.metadatacenter import npm_install, reactor, reactor_evidence, reactor_results, reactor_stages, reactor_tasks, task_cache
+from org.metadatacenter import npm_install, reactor, reactor_evidence, reactor_results, reactor_tasks, task_cache
 from org.metadatacenter.build_diagnostics import failure_diagnostics, COMMAND_LOG
 from org.metadatacenter.npm_policy import STRICT_INSTALL_ENVIRONMENT
 from org.metadatacenter.build_scheduler import (
@@ -151,7 +151,6 @@ class ShellTaskExecutor(TaskExecutor):
                                                         environment, commands_to_execute)
                         if checks != prepared_checks:
                             raise reactor.ReactorError('Verification inputs changed while preparing the frontend build')
-                        reactor_stages.configure(environment, repo, result, cedar_home)
                         task_config = reactor_tasks.configure(environment, repo, result, cedar_home, cwd, isolated_cwd)
                         code = self._execute_packaged_commands(
                             task, repo, commands_to_execute, isolated_cwd, job_progress,

@@ -3,6 +3,7 @@
 Only declared tasks participate. Inputs are content addressed; outputs are restored into an
 isolated build, never into the working checkout. Missing/corrupt entries simply run again.
 """
+import errno
 import hashlib
 from datetime import datetime
 import json
@@ -80,7 +81,13 @@ def identity(config, name, environment=None):
 
 def extract_outputs(bundle, stage):
     if callable(getattr(tarfile, 'data_filter', None)):
+        members = bundle.getmembers()
         bundle.extractall(stage, filter='data')
+        # The filter rewrites permissions: 0o664 comes out as 0o644, and 0o444 as writable. The
+        # restored tree is compared with the recorded one, modes included, so put them back.
+        for member in members:
+            if member.isfile() or member.islnk():
+                safe_path(stage, member.name).chmod(member.mode & 0o777)
         return
     # Python 3.10.11 (the macOS CI baseline) predates extraction filters. Restore only
     # regular files and directories there; links/special files safely cause a cache miss.
@@ -99,6 +106,35 @@ def extract_outputs(bundle, stage):
             with bundle.extractfile(member) as source, target.open('xb') as output:
                 shutil.copyfileobj(source, output)
             target.chmod(member.mode & 0o777)
+
+
+def remove(path):
+    # A link to a directory is a link. rmtree refuses it, and the directory is not ours to delete.
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def restore(root, stage, outputs, displaced):
+    """Put every staged output in place, or leave the workspace as it was."""
+    placed = []
+    try:
+        for index, relative in enumerate(outputs):
+            target, restored = safe_path(root, relative), safe_path(stage, relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            previous = None
+            if target.is_symlink() or target.exists():
+                previous = displaced / str(index)
+                shutil.move(str(target), str(previous))
+            placed.append((target, previous))
+            shutil.move(str(restored), str(target))
+    except BaseException:
+        for target, previous in reversed(placed):
+            remove(target)
+            if previous is not None:
+                shutil.move(str(previous), str(target))
+        raise
 
 
 def reuse(config, name, environment=None):
@@ -127,20 +163,14 @@ def reuse(config, name, environment=None):
             scratch = Path(config.get('writeDirectory', config['directory']))
             scratch.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix='restore-', dir=scratch) as temporary:
-                stage = Path(temporary)
+                stage, displaced = Path(temporary) / 'stage', Path(temporary) / 'displaced'
+                stage.mkdir()
+                displaced.mkdir()
                 with tarfile.open(archive) as bundle:
                     extract_outputs(bundle, stage)
                 if {p: tree(safe_path(stage, p)) for p in outputs} != record.get('outputs'):
                     return None
-                for relative in outputs:
-                    target = safe_path(root, relative)
-                    restored = safe_path(stage, relative)
-                    if target.is_dir():
-                        shutil.rmtree(target)
-                    elif target.exists() or target.is_symlink():
-                        target.unlink()
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(restored), target)
+                restore(root, stage, outputs, displaced)
         return record
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError):
         return None
@@ -180,19 +210,37 @@ def save(config, name, environment=None, log=''):
 
 
 def promote(stage, directory):
-    # Readers racing the brief gap get a miss, never a partially written entry.
-    retired = directory.with_name('retired-' + uuid.uuid4().hex)
+    """Swap a completed entry in, and keep the entry it replaces when the swap fails.
+
+    A build's own results may be on another file system than the store, which a rename cannot
+    cross. The stage is therefore brought beside the entry first, where every rename that follows
+    is a rename within one directory. Readers racing the brief gap get a miss, never a partially
+    written entry.
+    """
+    token = uuid.uuid4().hex
+    incoming = directory.with_name('incoming-' + token)
+    retired = directory.with_name('retired-' + token)
     try:
+        try:
+            os.rename(stage, incoming)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            shutil.copytree(stage, incoming, symlinks=True)
         try:
             os.rename(directory, retired)
         except FileNotFoundError:
             pass
         try:
-            os.rename(stage, directory)
+            os.rename(incoming, directory)
         except OSError:
+            # Another build may have stored the same entry in the gap, and it serves as well.
             if not directory.is_dir():
+                if retired.is_dir():
+                    os.rename(retired, directory)
                 raise
     finally:
+        shutil.rmtree(incoming, ignore_errors=True)
         shutil.rmtree(retired, ignore_errors=True)
 
 

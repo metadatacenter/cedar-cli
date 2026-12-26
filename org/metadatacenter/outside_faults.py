@@ -40,7 +40,8 @@ SIGNATURES: tuple[tuple[str, re.Pattern], ...] = (
                 re.IGNORECASE)),
 )
 
-_NEXUS_BUDGET_ANSWER = re.compile(r"\b(?:429|500)\b")
+# npm prints the status as an error code, E429, in which no word boundary precedes the digits.
+_NEXUS_BUDGET_ANSWER = re.compile(r"(?:\b|E)(?:429|500)\b")
 
 
 def _nexus_budget_answer(text: str, start: int, end: int) -> bool:
