@@ -7,7 +7,6 @@ code, and a gate reruns it or waits for it rather than reporting a red commit.
 """
 from __future__ import annotations
 
-import json
 import subprocess
 from pathlib import Path
 
@@ -52,7 +51,8 @@ def published_answer(cedar_home, repository: str, revision: str, *, environment=
         return LocalVerdict("none", str(error))
     if registry.entry(repository) is None:
         return LocalVerdict("none", f"local CI does not cover {repository}")
-    return status_verdict(repository, revision, registry.status_context, runner, environment)
+    return status_verdict(repository, revision, registry.status_context, runner, environment,
+                          registry_digest=registry.digest(repository))
 
 
 def run_here(cedar_home, repository: str, revision: str, *, environment=None, reporter=None):
@@ -65,6 +65,7 @@ def run_here(cedar_home, repository: str, revision: str, *, environment=None, re
     from org.metadatacenter.local_ci.coverage import repository_coverage
     from org.metadatacenter.local_ci.registry import load_registry
     from org.metadatacenter.local_ci.run import RepositoryOutcome, resolve_revision, run as run_local_ci
+    from org.metadatacenter.util.InvocationContext import invocation_environment
     if not cedar_home:
         return None
     cedar_home = Path(cedar_home)
@@ -81,7 +82,7 @@ def run_here(cedar_home, repository: str, revision: str, *, environment=None, re
         return None
     if not repository_coverage(cedar_home, repository, revision, registry, branch=branch).covered:
         return None
-    env = dict(environment or {})
+    env = dict(invocation_environment() if environment is None else environment)
     existing = local_evidence.verdict(cedar_home, repository, revision, registry=registry,
                                       environment=env, read_status=False)
     if existing.green:
@@ -89,7 +90,7 @@ def run_here(cedar_home, repository: str, revision: str, *, environment=None, re
         status = local_evidence.publish_record(cedar_home, repository, revision, registry, environment=env)
         return RepositoryOutcome(repository, revision, "passed",
                                  f"reused exact local CI record ({existing.detail})", str(record_path),
-                                 status=status if isinstance(status, dict) else None)
+                                 status=status or {})
     [outcome] = run_local_ci(cedar_home, [repository], revisions={repository: revision},
                              reporter=reporter or (lambda line: None), source_environment=env)
     return outcome

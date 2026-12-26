@@ -7,12 +7,12 @@ which of their steps it skips or substitutes.
 """
 from __future__ import annotations
 
-import fnmatch
 import itertools
 import json
 import re
 import subprocess
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import PurePosixPath
 
 from org.metadatacenter.local_ci.errors import LocalCIError
@@ -83,33 +83,55 @@ def changed_files(repository, revision: str) -> list[str] | None:
     parents = git(repository, "rev-list", "--parents", "-n", "1", revision).split()[1:]
     if not parents:
         return None
-    output = git(repository, "diff", "--name-only", "--no-renames", parents[0], revision)
-    return [line for line in output.splitlines() if line]
+    # Without -z Git quotes and escapes a name outside ASCII, and no filter would match it.
+    output = git(repository, "diff", "--name-only", "--no-renames", "-z", parents[0], revision)
+    return [name for name in output.split("\0") if name]
 
 
-def _glob(pattern: str, value: str) -> bool:
-    """GitHub's filter globs: `*` stops at `/`, `**` does not."""
-    expression = ""
+@lru_cache(maxsize=None)
+def _glob_expression(pattern: str) -> re.Pattern:
+    """A filter pattern as a regular expression, by the rules of GitHub's filter pattern cheat sheet.
+
+    `*` stops at `/` and `**` does not. A `**/` that starts a path segment also matches no directory
+    at all, so `**/pom.xml` matches the root's own. `?` and `+` repeat the character or the bracket
+    before them, a bracket lists characters or ranges, and a backslash makes the next one literal.
+    """
+    parts: list[str] = []
     index = 0
     while index < len(pattern):
         character = pattern[index]
-        if pattern.startswith("**", index):
-            expression += ".*"
+        if pattern.startswith("**/", index) and (index == 0 or pattern[index - 1] == "/"):
+            parts.append("(?:.*/)?")
+            index += 3
+        elif pattern.startswith("**", index):
+            parts.append(".*")
             index += 2
-            continue
-        if character == "*":
-            expression += "[^/]*"
-        elif character == "?":
-            expression += "[^/]"
-        elif character in "+":
-            expression += re.escape(character)
+        elif character == "*":
+            parts.append("[^/]*")
+            index += 1
+        elif character in "?+" and parts:
+            parts[-1] = f"(?:{parts[-1]}){character}"
+            index += 1
+        elif character == "[" and "]" in pattern[index + 2:]:
+            end = pattern.index("]", index + 2)
+            listed = pattern[index + 1:end]
+            negated = listed[0] in "!^" and len(listed) > 1
+            listed = (listed[1:] if negated else listed).replace("\\", "\\\\").replace("[", "\\[")
+            parts.append(f"[{'^' if negated else ''}{listed}]")
+            index = end + 1
         else:
-            expression += re.escape(character) if character not in "[]!" else character
-        index += 1
+            if character == "\\" and index + 1 < len(pattern):
+                index += 1
+            parts.append(re.escape(pattern[index]))
+            index += 1
     try:
-        return re.fullmatch(expression, value) is not None
-    except re.error:
-        return fnmatch.fnmatchcase(value, pattern)
+        return re.compile("".join(parts), re.DOTALL)
+    except re.error as error:
+        raise LocalCIError(f"local CI cannot read the filter pattern {pattern!r}: {error}") from error
+
+
+def _glob(pattern: str, value: str) -> bool:
+    return _glob_expression(pattern).fullmatch(value) is not None
 
 
 def _filter(patterns: list[str], value: str) -> bool:

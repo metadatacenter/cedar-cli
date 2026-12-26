@@ -11,7 +11,7 @@ from org.metadatacenter.local_ci import evidence
 from org.metadatacenter.local_ci.coverage import repository_coverage
 from org.metadatacenter.local_ci.errors import LocalCIError
 from org.metadatacenter.local_ci.expressions import (
-    UnsupportedExpression, condition, evaluate, interpolate)
+    UnsupportedExpression, condition, evaluate, interpolate, referenced_contexts)
 from org.metadatacenter.local_ci.registry import Registry
 from org.metadatacenter.local_ci.run import run
 from org.metadatacenter.local_ci.workflows import load_document, matrix_legs, triggered_by_push
@@ -41,6 +41,14 @@ CONTEXT = {
     ("startsWith(github.ref, 'refs/heads/')", True),
     ("!(1 < 2)", False),
     ("env.MISSING", None),
+    ("false && fromJSON('')", False),
+    ("'set' || fromJSON('')", "set"),
+    ("fromJSON('[1]') == fromJSON('[1]')", False),
+    ("github.event == github.event", True),
+    ("'1_000' == 1000", False),
+    ("' 0x10 ' == 16", True),
+    ("format('{{{0}}}', 'x')", "{x}"),
+    ("'||' == '||'", True),
 ])
 def test_expressions_evaluate_as_github_does(expression, expected):
     assert evaluate(expression, CONTEXT) == expected
@@ -51,6 +59,26 @@ def test_an_unknown_context_or_function_is_refused_rather_than_guessed():
         evaluate("vars.SOMETHING", CONTEXT)
     with pytest.raises(UnsupportedExpression):
         evaluate("hashFiles('x')", CONTEXT)
+
+
+@pytest.mark.parametrize("expression", [
+    "startsWith('a')", "contains('a', 'b', 'c')", "format()", "fromJSON()", "always(1)",
+    "false && hashFiles('x')", "matrix.*.os", "matrix[*]", "format('{', 'a')", "'open",
+])
+def test_an_expression_github_would_refuse_is_refused_rather_than_crashing(expression):
+    with pytest.raises(UnsupportedExpression):
+        evaluate(expression, CONTEXT, status=lambda name: True)
+
+
+@pytest.mark.parametrize("expression, expected", [
+    ("secrets.TOKEN", {"secrets.TOKEN"}),
+    ("secrets['TOKEN']", {"secrets.TOKEN"}),
+    ("toJSON(secrets)", {"secrets"}),
+    ("secrets[matrix.name]", {"secrets.*", "matrix.name"}),
+    ("github.event.pull_request.base.sha || 'secrets.TOKEN'", {"github.event"}),
+])
+def test_what_an_expression_reads_is_told_however_it_is_written(expression, expected):
+    assert referenced_contexts(expression) == expected
 
 
 def test_conditions_require_success_unless_they_name_a_status():
@@ -74,6 +102,14 @@ def test_two_expressions_that_fill_a_value_are_substituted_one_by_one():
     assert interpolate(command, whole) == "npm test "
 
 
+def test_a_closing_delimiter_inside_a_string_belongs_to_the_string():
+    assert interpolate("""${{ fromJSON('{"a":{"b":1}}').a.b }}""", CONTEXT) == 1
+    assert interpolate("n=${{ fromJSON('{\"a\":{\"b\":1}}').a.b }} ${{ format('{0}}}', 'x') }}", CONTEXT) \
+        == "n=1 x}"
+    with pytest.raises(UnsupportedExpression, match="not closed"):
+        interpolate("${{ matrix.os }", CONTEXT)
+
+
 # Workflows ------------------------------------------------------------------------------------
 
 
@@ -93,6 +129,40 @@ def test_yaml_s_on_key_is_read_as_the_trigger():
 ])
 def test_push_triggers_follow_branch_and_path_filters(trigger, changed, expected):
     assert triggered_by_push({"on": trigger}, "develop", changed) is expected
+
+
+@pytest.mark.parametrize("pattern, matched, others", [
+    ("**/pom.xml", ["pom.xml", "a/pom.xml", "a/b/pom.xml"], ["a-pom.xml", "pom.xml/a"]),
+    ("docs/**/*.md", ["docs/README.md", "docs/a/b.md"], ["README.md", "docs/a.txt"]),
+    ("docs/**", ["docs/a.md", "docs/a/b.md"], ["docs", "other/docs/a.md"]),
+    ("**.js", ["a.js", "src/a.js"], ["a.jsx"]),
+    ("*", ["README.md"], ["docs/README.md"]),
+    ("*.jsx?", ["page.js", "page.jsx"], ["page.jsxx"]),
+    ("v[0-9]+.x", ["v1.x", "v12.x"], ["v.x", "va.x"]),
+    ("[!a-z]*", ["README.md"], ["readme.md"]),
+    (r"a\*b", ["a*b"], ["aXb"]),
+    ("[unclosed", ["[unclosed"], ["u"]),
+])
+def test_filter_patterns_match_as_github_documents(pattern, matched, others):
+    def triggers(path):
+        return triggered_by_push({"on": {"push": {"paths": [pattern]}}}, "develop", [path])
+
+    assert [path for path in matched if not triggers(path)] == []
+    assert [path for path in others if triggers(path)] == []
+
+
+def test_a_changed_file_whose_name_is_not_ascii_still_meets_the_filters(tmp_path):
+    from org.metadatacenter.local_ci.workflows import changed_files
+    git(tmp_path, "init", "-q", "-b", "develop")
+    for number, name in enumerate(["first.txt", "docs/Résumé.md"]):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(str(number))
+        git(tmp_path, "add", "-A")
+        git(tmp_path, "-c", "user.email=ci@example.org", "-c", "user.name=CI", "commit", "-q", "-m", name)
+
+    [changed] = changed_files(tmp_path, "HEAD")
+
+    assert changed.startswith("docs/") and changed.endswith(".md") and '"' not in changed
 
 
 def test_matrices_expand_as_github_does():
@@ -367,6 +437,132 @@ def test_an_uncovered_repository_is_not_run_and_says_why(home, tmp_path):
     assert any("needs Linux" in reason for reason in outcome.reasons)
 
 
+# What the drift check catches ------------------------------------------------------------------
+
+
+def _reasons(home, jobs: str, entries: dict, top: str = "") -> list[str]:
+    """Why local CI leaves a workflow with these jobs to GitHub."""
+    repository = home / "cedar-sample"
+    (repository / ".github/workflows/ci.yml").write_text(
+        f"name: CI\non:\n  push:\n    branches: [develop]\n{top}jobs:\n{textwrap.indent(jobs, '  ')}")
+    git(repository, "commit", "-qam", "Change the workflow")
+    registry = Registry({"schemaVersion": 1, "repositories": {"cedar-sample": {"jobs": {
+        f"ci.yml:{job}": entry for job, entry in entries.items()}}}})
+    return repository_coverage(home, "cedar-sample", git(repository, "rev-parse", "HEAD"), registry).reasons()
+
+
+STEP = "test:\n  runs-on: {label}\n  steps:\n    - name: Step\n      {step}\n"
+
+
+@pytest.mark.parametrize("step, reason", [
+    ("run: echo ${{ hashFiles('x') }}", "hashFiles"),
+    ("run: echo ${{ toJSON(matrix.*.os) }}", "object filters"),
+    ("run: echo ${{ secrets['NPM_TOKEN'] }}", "secret NPM_TOKEN"),
+    ("run: echo ${{ github['token'] }}", "github.token"),
+    ("run: echo '${{ toJSON(secrets) }}'", "the whole of the context 'secrets'"),
+    ("run: echo '${{ secrets[matrix.name] }}'", "a computed property of the context 'secrets'"),
+    ("run: echo ${{ strategy.job-index }}", "context 'strategy'"),
+    ("run: echo ${{ success() }}", "status function"),
+    ("run: echo ${{ matrix.os", "not closed"),
+    ("if: startsWith(github.ref)\n      run: 'true'", "does not take 1 argument"),
+    ("uses: actions/setup-node@v7\n      with: {node-version: 22.1.0}", "Node 22.1.0; local CI has Node"),
+    ("shell: pwsh\n      run: 'true'", "shell 'pwsh'"),
+])
+def test_a_step_local_ci_could_not_run_as_github_does_is_reported(home, step, reason):
+    reasons = _reasons(home, STEP.format(label="ubuntu-latest", step=step), {"test": {}})
+    assert any(reason in line for line in reasons), reasons
+
+
+@pytest.mark.parametrize("step", [
+    "uses: actions/cache@v4\n      with:\n        path: x\n        key: ${{ runner.os }}-${{ hashFiles('**/pom.xml') }}",
+    "uses: actions/setup-node@v7\n      with: {node-version: 24.24.0}",
+    "run: echo ${{ secrets['BMIR_NEXUS_USERNAME'] }}",
+])
+def test_a_step_local_ci_runs_as_github_does_is_covered(home, step):
+    assert _reasons(home, STEP.format(label="ubuntu-latest", step=step), {"test": {}}) == []
+
+
+@pytest.mark.parametrize("label, condition_text, reported", [
+    ("ubuntu-latest", "runner.os == 'Linux'", True),
+    ("ubuntu-latest", "runner.os == 'macOS'", True),
+    ("ubuntu-latest", "runner.arch == 'X64'", True),
+    ("macos-latest", "runner.os == 'Linux'", False),
+    ("macos-latest", "runner.os == 'macOS'", False),
+])
+def test_a_condition_on_the_system_is_reported_when_the_leg_runs_on_another_here(
+        home, label, condition_text, reported):
+    """Read with this machine's system, a step for Linux was skipped and the job still passed."""
+    step = f"if: {condition_text}\n      run: ./verify"
+    reasons = _reasons(home, STEP.format(label=label, step=step), {"test": {}})
+    assert any("reads runner." in reason for reason in reasons) is reported, reasons
+    assert _reasons(home, STEP.format(label=label, step=step) + "# reviewed\n",
+                    {"test": {"skip": {"Step": "GitHub alone runs it"}}}) == []
+
+
+def test_a_job_on_a_runner_local_ci_does_not_have_is_left_to_github(home):
+    for label in ("windows-latest", "self-hosted", "${{ inputs.label }}", "[self-hosted, gpu]"):
+        reasons = _reasons(home, STEP.format(label=label, step="run: 'true'"), {"test": {}})
+        assert any("local CI has no runner" in reason or "cannot tell where it runs" in reason
+                   for reason in reasons), (label, reasons)
+
+
+@pytest.mark.parametrize("top, job", [
+    ("defaults: {run: {shell: pwsh}}\n", ""),
+    ("", "  defaults: {run: {shell: pwsh}}\n"),
+])
+def test_the_shell_a_step_inherits_is_checked(home, top, job):
+    jobs = "test:\n  runs-on: ubuntu-latest\n" + job + "  steps:\n    - run: 'true'\n"
+    assert any("shell 'pwsh'" in reason for reason in _reasons(home, jobs, {"test": {}}, top))
+
+
+def test_a_job_is_omitted_only_when_it_neither_builds_nor_tests(home):
+    jobs = ("publish:\n  runs-on: ubuntu-latest\n  steps:\n    - run: echo version=1 >> \"$GITHUB_OUTPUT\"\n"
+            "    - run: {command}\n    - run: npm publish ./dist\n")
+    entry = {"publish": {"omit": "publication, not verification"}}
+    assert _reasons(home, jobs.format(command="npm view cedar version"), entry) == []
+    for command in ("npm test", "npm ci", "npx playwright test", "./mvnw verify", "pytest"):
+        assert any("does more than publish" in reason
+                   for reason in _reasons(home, jobs.format(command=command), entry)), command
+
+
+def test_a_filter_pattern_local_ci_cannot_read_leaves_the_repository_to_github(home):
+    repository = home / "cedar-sample"
+    (repository / ".github/workflows/ci.yml").write_text(
+        "on:\n  push:\n    paths: ['[z-a]*']\njobs: {}\n")
+    git(repository, "commit", "-qam", "Filter")
+    coverage = repository_coverage(home, "cedar-sample", git(repository, "rev-parse", "HEAD"),
+                                   Registry(REGISTRY))
+    assert not coverage.covered and any("filter pattern" in reason for reason in coverage.reasons())
+
+
+# The registry ----------------------------------------------------------------------------------
+
+
+def test_a_job_adds_to_what_its_profile_says_of_legs_and_called_jobs():
+    registry = Registry({"schemaVersion": 1, "profiles": {
+        "shared": {"legs": {"uncovered": [{"matrix": {"os": "a"}, "reason": "profile"}]},
+                   "called": {"unit": {"skip": {"Publish": "publication"}, "env": {"A": "1"}}}},
+        "nested": {"env": {"N": "1"}}},
+        "repositories": {"r": {"jobs": {"ci.yml:x": {
+            "profile": "shared", "legs": {"uncovered": [{"matrix": {"os": "b"}, "reason": "job"}]},
+            "called": {"unit": {"profile": "nested", "env": {"B": "2"}}}}}}}})
+
+    config = registry.job("r", "ci.yml:x")
+
+    assert [config.leg_uncovered({"os": name}) for name in "abc"] == ["profile", "job", None]
+    unit = config.for_called("unit")
+    assert unit.skip == {"Publish": "publication"} and unit.env == {"A": "1", "B": "2", "N": "1"}
+
+
+def test_the_fingerprint_follows_a_profile_only_a_called_job_names():
+    def digest(reason):
+        return Registry({"schemaVersion": 1, "profiles": {"nested": {"skip": {"Publish": reason}}},
+                         "repositories": {"r": {"jobs": {"ci.yml:x": {
+                             "called": {"unit": {"profile": "nested"}}}}}}}).digest("r")
+
+    assert digest("publication") != digest("no longer reviewed")
+
+
 # Evidence and status --------------------------------------------------------------------------
 
 
@@ -451,11 +647,39 @@ def test_a_passing_record_without_a_status_is_published(tmp_path):
 
 def test_a_status_github_already_holds_is_not_posted_again(tmp_path):
     environment = _passing_record(tmp_path, PUBLISHING_REGISTRY)
-    gh = FakeGh([{"context": "cedar/local-ci", "state": "success",
-                  "updated_at": "2026-11-10T10:00:00Z"}])
+    held = {"context": "cedar/local-ci", "state": "success", "updated_at": "2026-11-10T10:00:00Z",
+            "description": evidence.status_description({"registrySha256": PUBLISHING_REGISTRY.digest("r")})}
+    gh = FakeGh([held])
     assert evidence.publish_record(
         tmp_path, "r", "d" * 40, PUBLISHING_REGISTRY, gh, environment) is None
     assert all("--method" not in command for command in gh.calls)
+
+    # One posted under an earlier registry entry answers nothing now, so this record replaces it.
+    gh = FakeGh([{**held, "description": evidence.status_description({"registrySha256": "0" * 64})}])
+    assert evidence.publish_record(
+        tmp_path, "r", "d" * 40, PUBLISHING_REGISTRY, gh, environment)["state"] == "success"
+
+
+@pytest.mark.parametrize("state", ["success", "failure"])
+def test_a_status_posted_under_an_earlier_registry_entry_answers_for_nothing(tmp_path, state):
+    environment = {"CEDAR_LOCAL_CI_DIR": str(tmp_path)}
+    gh = FakeGh([{"context": "cedar/local-ci", "state": state, "updated_at": "2026-11-10T10:00:00Z",
+                  "description": "3 job(s) passed locally in 2 min; registry 00000000"}])
+
+    answer = evidence.verdict(tmp_path, "r", "d" * 40, registry=PUBLISHING_REGISTRY, runner=gh,
+                              environment=environment)
+
+    assert answer.state == "none" and "earlier registry entry" in answer.detail
+
+
+def test_two_runs_that_record_one_commit_at_once_leave_a_whole_record(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    environment = {"CEDAR_LOCAL_CI_DIR": str(tmp_path)}
+    records = [{"repository": "r", "revision": "d" * 40, "jobs": [{"leg": str(n)}] * 200} for n in range(24)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda record: evidence.write_record(record, environment), records))
+    assert evidence.read_record("r", "d" * 40, environment) in records
+    assert [path.name for path in (tmp_path / "evidence/r").iterdir()] == [f"{'d' * 40}.json"]
 
 
 @pytest.mark.parametrize("changes", [

@@ -11,7 +11,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Callable
 
 
 class UnsupportedExpression(ValueError):
@@ -27,6 +27,13 @@ _TOKEN = re.compile(r"""
 """, re.VERBOSE)
 
 STATUS_FUNCTIONS = frozenset({"success", "failure", "always", "cancelled"})
+# Each function local CI evaluates, with the fewest and the most arguments it takes. None is no limit.
+FUNCTIONS = {
+    **{name: (0, 0) for name in STATUS_FUNCTIONS},
+    "contains": (2, 2), "startswith": (2, 2), "endswith": (2, 2), "format": (1, None), "join": (1, 2),
+    "tojson": (1, 1), "fromjson": (1, 1),
+}
+_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 @dataclass(frozen=True)
@@ -80,21 +87,21 @@ def _number(value):
         text = value.strip()
         if text == "":
             return 0
-        try:
-            return int(text, 16) if text.lower().startswith("0x") else float(text)
-        except ValueError:
-            return math.nan
+        if re.fullmatch(r"0[xX][0-9a-fA-F]+", text):
+            return int(text, 16)
+        return float(text) if _NUMBER.fullmatch(text) else math.nan
     return math.nan
 
 
 def _equal(left, right) -> bool:
     left, right = _null(left), _null(right)
-    if type(left) is type(right) or (isinstance(left, str) and isinstance(right, str)):
-        if isinstance(left, str):
-            return left.lower() == right.lower()
-        return left == right
     if isinstance(left, (dict, list)) or isinstance(right, (dict, list)):
+        # GitHub holds two objects or arrays equal only when they are the same one.
         return left is right
+    if isinstance(left, str) and isinstance(right, str):
+        return left.lower() == right.lower()
+    if type(left) is type(right):
+        return left == right
     return _number(left) == _number(right)
 
 
@@ -128,105 +135,124 @@ def _format(template: str, *arguments) -> str:
     def replace(match):
         if match.group(0) in ("{{", "}}"):
             return match.group(0)[0]
+        if match.group(1) is None:
+            raise UnsupportedExpression(f"format() has an unpaired {match.group(0)!r}")
         index = int(match.group(1))
         if index >= len(arguments):
             raise UnsupportedExpression(f"format() has no argument {index}")
         return to_string(arguments[index])
-    return re.sub(r"\{\{|\}\}|\{(\d+)\}", replace, template)
+    return re.sub(r"\{\{|\}\}|\{(\d+)\}|[{}]", replace, template)
+
+
+@dataclass(frozen=True)
+class _Literal:
+    value: object
+
+
+@dataclass(frozen=True)
+class _Context:
+    name: str
+
+
+@dataclass(frozen=True)
+class _Member:
+    base: object
+    key: object
+
+
+@dataclass(frozen=True)
+class _Call:
+    name: str
+    arguments: tuple
+
+
+@dataclass(frozen=True)
+class _Not:
+    operand: object
+
+
+@dataclass(frozen=True)
+class _Binary:
+    operator: str
+    left: object
+    right: object
 
 
 class _Parser:
-    def __init__(self, text: str, context: dict, status: Callable[[str], bool] | None,
-                 functions: dict[str, Callable] | None):
+    """Reads an expression into a tree, refusing whatever local CI could not evaluate.
+
+    Reading and evaluating are separate so that the coverage check can judge an expression without
+    the values it reads, and so that `&&` and `||` leave the side GitHub would not evaluate alone.
+    """
+
+    def __init__(self, text: str):
         self.tokens = _tokens(text)
         self.index = 0
-        self.context = context
-        self.status = status
-        self.functions = functions or {}
-        self.used_status = False
 
-    def peek(self, value: str | None = None, kind: str | None = None) -> bool:
-        if self.index >= len(self.tokens):
-            return False
-        token = self.tokens[self.index]
-        return (value is None or token.value == value) and (kind is None or token.kind == kind)
+    def peek(self, value: str) -> bool:
+        # A quoted string can hold any operator's text, so only the kind tells them apart.
+        return (self.index < len(self.tokens) and self.tokens[self.index].kind == "operator"
+                and self.tokens[self.index].value == value)
 
     def take(self, value: str | None = None) -> _Token:
         if self.index >= len(self.tokens):
             raise UnsupportedExpression("the expression ends early")
         token = self.tokens[self.index]
-        if value is not None and token.value != value:
+        if value is not None and not self.peek(value):
             raise UnsupportedExpression(f"expected {value!r}, found {token.value!r}")
         self.index += 1
         return token
 
     def parse(self):
-        value = self.disjunction()
+        node = self.disjunction()
         if self.index != len(self.tokens):
             raise UnsupportedExpression(f"unexpected {self.tokens[self.index].value!r}")
-        return value
+        return node
+
+    def _binary(self, operand, *operators):
+        node = operand()
+        while any(self.peek(operator) for operator in operators):
+            node = _Binary(self.take().value, node, operand())
+        return node
 
     def disjunction(self):
-        value = self.conjunction()
-        while self.peek("||"):
-            self.take()
-            right = self.conjunction()
-            value = value if truthy(value) else right
-        return value
+        return self._binary(self.conjunction, "||")
 
     def conjunction(self):
-        value = self.equality()
-        while self.peek("&&"):
-            self.take()
-            right = self.equality()
-            value = right if truthy(value) else value
-        return value
+        return self._binary(self.equality, "&&")
 
     def equality(self):
-        value = self.comparison()
-        while self.peek("==") or self.peek("!="):
-            operator = self.take().value
-            right = self.comparison()
-            value = _equal(value, right) if operator == "==" else not _equal(value, right)
-        return value
+        return self._binary(self.comparison, "==", "!=")
 
     def comparison(self):
-        value = self.unary()
-        while any(self.peek(operator) for operator in ("<", "<=", ">", ">=")):
-            operator = self.take().value
-            value = _compare(operator, value, self.unary())
-        return value
+        return self._binary(self.unary, "<", "<=", ">", ">=")
 
     def unary(self):
         if self.peek("!"):
             self.take()
-            return not truthy(self.unary())
+            return _Not(self.unary())
         return self.postfix(self.primary())
 
     def primary(self):
         token = self.take()
-        if token.value == "(":
-            value = self.disjunction()
+        if token.kind == "operator" and token.value == "(":
+            node = self.disjunction()
             self.take(")")
-            return value
+            return node
         if token.kind == "number":
             text = token.value
-            return int(text, 16) if text.lower().startswith(("0x", "-0x")) else (
-                float(text) if any(c in text for c in ".eE") else int(text))
+            return _Literal(int(text, 16) if text.lower().startswith(("0x", "-0x")) else (
+                float(text) if any(c in text for c in ".eE") else int(text)))
         if token.kind == "string":
-            return token.value[1:-1].replace("''", "'")
+            return _Literal(token.value[1:-1].replace("''", "'"))
         if token.kind != "name":
             raise UnsupportedExpression(f"unexpected {token.value!r}")
         name = token.value
         if name in ("true", "false"):
-            return name == "true"
+            return _Literal(name == "true")
         if name == "null":
-            return None
-        if self.peek("("):
-            return self.call(name)
-        if name not in self.context:
-            raise UnsupportedExpression(f"the context {name!r} is not available locally")
-        return self.context[name]
+            return _Literal(None)
+        return self.call(name) if self.peek("(") else _Context(name)
 
     def call(self, name: str):
         self.take("(")
@@ -237,42 +263,14 @@ class _Parser:
                 self.take()
                 arguments.append(self.disjunction())
         self.take(")")
-        lowered = name.lower()
-        if lowered in STATUS_FUNCTIONS:
-            if arguments:
-                raise UnsupportedExpression(f"{name}() takes no arguments")
-            self.used_status = True
-            if self.status is None:
-                raise UnsupportedExpression(f"{name}() is only meaningful in a condition")
-            return self.status(lowered)
-        if lowered == "contains":
-            haystack, needle = (_null(argument) for argument in arguments)
-            if isinstance(haystack, list):
-                return any(_equal(item, needle) for item in haystack)
-            return to_string(needle).lower() in to_string(haystack).lower()
-        if lowered == "startswith":
-            return to_string(arguments[0]).lower().startswith(to_string(arguments[1]).lower())
-        if lowered == "endswith":
-            return to_string(arguments[0]).lower().endswith(to_string(arguments[1]).lower())
-        if lowered == "format":
-            return _format(to_string(arguments[0]), *arguments[1:])
-        if lowered == "join":
-            values = _null(arguments[0])
-            separator = to_string(arguments[1]) if len(arguments) > 1 else ","
-            return separator.join(to_string(item) for item in values) if isinstance(values, list) \
-                else to_string(values)
-        if lowered == "tojson":
-            return json.dumps(_null(arguments[0]), indent=2)
-        if lowered == "fromjson":
-            try:
-                return json.loads(to_string(arguments[0]))
-            except json.JSONDecodeError as error:
-                raise UnsupportedExpression(f"fromJSON() could not read its argument: {error}")
-        if lowered in self.functions:
-            return self.functions[lowered](*arguments)
-        raise UnsupportedExpression(f"the function {name}() is not available locally")
+        if name.lower() not in FUNCTIONS:
+            raise UnsupportedExpression(f"the function {name}() is not available locally")
+        fewest, most = FUNCTIONS[name.lower()]
+        if len(arguments) < fewest or (most is not None and len(arguments) > most):
+            raise UnsupportedExpression(f"{name}() does not take {len(arguments)} argument(s)")
+        return _Call(name.lower(), tuple(arguments))
 
-    def postfix(self, value):
+    def postfix(self, node):
         while True:
             if self.peek("."):
                 self.take()
@@ -281,99 +279,203 @@ class _Parser:
                 key = self.take()
                 if key.kind not in ("name", "number"):
                     raise UnsupportedExpression(f"unexpected {key.value!r} after '.'")
-                value = self.member(value, key.value)
+                node = _Member(node, _Literal(key.value))
             elif self.peek("["):
                 self.take()
+                if self.peek("*"):
+                    raise UnsupportedExpression("object filters ([*]) are not available locally")
                 key = self.disjunction()
                 self.take("]")
-                value = self.member(value, key)
+                node = _Member(node, key)
             else:
-                return value
+                return node
 
-    @staticmethod
-    def member(value, key):
-        value = _null(value)
-        if isinstance(value, dict):
-            if isinstance(key, str):
-                for name, item in value.items():
-                    if isinstance(name, str) and name.lower() == key.lower():
-                        return item
-            elif key in value:
-                return value[key]
-            return _Missing()
-        if isinstance(value, list):
-            index = _number(key)
-            if isinstance(index, (int, float)) and not math.isnan(index) and float(index).is_integer():
-                index = int(index)
-                return value[index] if 0 <= index < len(value) else _Missing()
+
+def _member(value, key):
+    value = _null(value)
+    if isinstance(value, dict):
+        if isinstance(key, str):
+            for name, item in value.items():
+                if isinstance(name, str) and name.lower() == key.lower():
+                    return item
+        elif key in value:
+            return value[key]
         return _Missing()
+    if isinstance(value, list):
+        index = _number(key)
+        if isinstance(index, (int, float)) and not math.isnan(index) and float(index).is_integer():
+            index = int(index)
+            return value[index] if 0 <= index < len(value) else _Missing()
+    return _Missing()
 
 
-def evaluate(text: str, context: dict, *, status: Callable[[str], bool] | None = None,
-             functions: dict[str, Callable] | None = None):
+class _Evaluator:
+    def __init__(self, context: dict, status: Callable[[str], bool] | None):
+        self.context = context
+        self.status = status
+
+    def value(self, node):
+        if isinstance(node, _Literal):
+            return node.value
+        if isinstance(node, _Context):
+            if node.name not in self.context:
+                raise UnsupportedExpression(f"the context {node.name!r} is not available locally")
+            return self.context[node.name]
+        if isinstance(node, _Member):
+            return _member(self.value(node.base), _null(self.value(node.key)))
+        if isinstance(node, _Not):
+            return not truthy(self.value(node.operand))
+        if isinstance(node, _Call):
+            return self.call(node)
+        left = self.value(node.left)
+        if node.operator == "&&":
+            return self.value(node.right) if truthy(left) else left
+        if node.operator == "||":
+            return left if truthy(left) else self.value(node.right)
+        right = self.value(node.right)
+        if node.operator == "==":
+            return _equal(left, right)
+        if node.operator == "!=":
+            return not _equal(left, right)
+        return _compare(node.operator, left, right)
+
+    def call(self, node: _Call):
+        if node.name in STATUS_FUNCTIONS:
+            if self.status is None:
+                raise UnsupportedExpression(f"{node.name}() is only meaningful in a condition")
+            return self.status(node.name)
+        arguments = [_null(self.value(argument)) for argument in node.arguments]
+        first = arguments[0]
+        if node.name == "contains":
+            if isinstance(first, list):
+                return any(_equal(item, arguments[1]) for item in first)
+            return to_string(arguments[1]).lower() in to_string(first).lower()
+        if node.name == "startswith":
+            return to_string(first).lower().startswith(to_string(arguments[1]).lower())
+        if node.name == "endswith":
+            return to_string(first).lower().endswith(to_string(arguments[1]).lower())
+        if node.name == "format":
+            return _format(to_string(first), *arguments[1:])
+        if node.name == "join":
+            separator = to_string(arguments[1]) if len(arguments) > 1 else ","
+            return separator.join(to_string(item) for item in first) if isinstance(first, list) \
+                else to_string(first)
+        if node.name == "tojson":
+            return json.dumps(first, indent=2)
+        try:
+            return json.loads(to_string(first))
+        except json.JSONDecodeError as error:
+            raise UnsupportedExpression(f"fromJSON() could not read its argument: {error}") from error
+
+
+def evaluate(text: str, context: dict, *, status: Callable[[str], bool] | None = None):
     """The value of one expression, without its `${{ }}` delimiters."""
-    return _null(_Parser(text, context, status, functions).parse())
+    return _null(_Evaluator(context, status).value(_Parser(text).parse()))
+
+
+def _children(node) -> tuple:
+    if isinstance(node, _Member):
+        return node.base, node.key
+    if isinstance(node, _Call):
+        return node.arguments
+    if isinstance(node, _Not):
+        return (node.operand,)
+    if isinstance(node, _Binary):
+        return node.left, node.right
+    return ()
+
+
+def _nodes(node):
+    """Every node of a parsed expression, the node itself first."""
+    yield node
+    for child in _children(node):
+        yield from _nodes(child)
 
 
 def uses_status_function(text: str) -> bool:
-    parser = _Parser(text, {}, None, None)
-    return any(token.kind == "name" and token.value.lower() in STATUS_FUNCTIONS
-               and index + 1 < len(parser.tokens) and parser.tokens[index + 1].value == "("
-               for index, token in enumerate(parser.tokens))
+    return any(isinstance(node, _Call) and node.name in STATUS_FUNCTIONS
+               for node in _nodes(_Parser(text).parse()))
 
 
-_TEMPLATE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+def _spans(text: str) -> list[tuple[int, int, str]]:
+    """Where each `${{ }}` starts and ends in a text, and the expression between the delimiters.
+
+    A closing `}}` inside a quoted string belongs to the string, as in `fromJSON('{"a":{"b":1}}')`.
+    """
+    spans = []
+    start = text.find("${{")
+    while start != -1:
+        quoted = False
+        position = start + 3
+        while position < len(text) and (quoted or not text.startswith("}}", position)):
+            if text[position] == "'":
+                quoted = not quoted
+            position += 1
+        if position >= len(text):
+            raise UnsupportedExpression(f"the expression at {text[start:start + 40]!r} is not closed")
+        spans.append((start, position + 2, text[start + 3:position]))
+        start = text.find("${{", position + 2)
+    return spans
 
 
-def _whole_expression(text: str) -> str | None:
+def whole_expression(text: str) -> str | None:
     """The expression a value consists of, when it is one `${{ }}` and nothing else.
 
     `${{ a }} ${{ b }}` also starts with `${{` and ends with `}}`, but it is text holding two
     expressions, so each is substituted into the text rather than the span between them evaluated.
     """
-    matches = list(_TEMPLATE.finditer(text))
-    if len(matches) == 1 and matches[0].span() == (0, len(text)):
-        return matches[0].group(1)
+    spans = _spans(text)
+    if len(spans) == 1 and spans[0][:2] == (0, len(text)):
+        return spans[0][2]
     return None
 
 
-def interpolate(value, context: dict, *, functions: dict[str, Callable] | None = None):
+def interpolate(value, context: dict):
     """A workflow value with every `${{ }}` replaced, recursively through lists and mappings."""
     if isinstance(value, str):
-        whole = _whole_expression(value)
+        whole = whole_expression(value)
         if whole is not None:
-            return evaluate(whole, context, functions=functions)
-        return _TEMPLATE.sub(lambda match: to_string(
-            evaluate(match.group(1), context, functions=functions)), value)
+            return evaluate(whole, context)
+        parts = []
+        position = 0
+        for start, end, expression in _spans(value):
+            parts += [value[position:start], to_string(evaluate(expression, context))]
+            position = end
+        return "".join([*parts, value[position:]])
     if isinstance(value, list):
-        return [interpolate(item, context, functions=functions) for item in value]
+        return [interpolate(item, context) for item in value]
     if isinstance(value, dict):
-        return {key: interpolate(item, context, functions=functions) for key, item in value.items()}
+        return {key: interpolate(item, context) for key, item in value.items()}
     return value
 
 
-def condition(text, context: dict, status: Callable[[str], bool], *,
-              functions: dict[str, Callable] | None = None) -> bool:
+def condition_expression(text: str) -> str:
+    """The expression an `if:` holds, with or without the `${{ }}` GitHub lets it leave out."""
+    expression = str(text).strip()
+    if "${{" not in expression:
+        return expression
+    whole = whole_expression(expression)
+    if whole is None:
+        raise UnsupportedExpression(f"a condition mixing text and expressions: {text!r}")
+    return whole.strip()
+
+
+def condition(text, context: dict, status: Callable[[str], bool]) -> bool:
     """Whether an `if:` holds. Without a status function, GitHub requires success() as well."""
     if text is None:
         return status("success")
     if isinstance(text, bool):
         return text and status("success")
-    expression = str(text).strip()
-    whole = _whole_expression(expression)
-    if whole is not None:
-        expression = whole.strip()
-    elif "${{" in expression:
-        raise UnsupportedExpression(f"a condition mixing text and expressions: {text!r}")
+    expression = condition_expression(text)
     if not uses_status_function(expression):
-        return status("success") and truthy(evaluate(expression, context, functions=functions))
-    return truthy(evaluate(expression, context, status=status, functions=functions))
+        return status("success") and truthy(evaluate(expression, context))
+    return truthy(evaluate(expression, context, status=status))
 
 
 def expressions_in(value) -> list[str]:
     """Every `${{ }}` expression a workflow value contains, for the coverage check."""
     if isinstance(value, str):
-        return [match.group(1).strip() for match in _TEMPLATE.finditer(value)]
+        return [expression.strip() for _start, _end, expression in _spans(value)]
     if isinstance(value, list):
         return [expression for item in value for expression in expressions_in(item)]
     if isinstance(value, dict):
@@ -382,18 +484,20 @@ def expressions_in(value) -> list[str]:
 
 
 def referenced_contexts(text: str) -> set[str]:
-    """The top-level contexts and property paths an expression reads, such as secrets.TOKEN."""
-    tokens = _tokens(text)
+    """What an expression reads of each context: `secrets.TOKEN` for one property, however it is
+    written; `secrets.*` for one chosen by another value; `secrets` for the context as a whole."""
     references = set()
-    for index, token in enumerate(tokens):
-        if token.kind != "name" or (index > 0 and tokens[index - 1].value == "."):
-            continue
-        if index + 1 < len(tokens) and tokens[index + 1].value == "(":
-            continue
-        if token.value in ("true", "false", "null"):
-            continue
-        path = token.value
-        if index + 2 < len(tokens) and tokens[index + 1].value == "." and tokens[index + 2].kind == "name":
-            path = f"{token.value}.{tokens[index + 2].value}"
-        references.add(path)
+
+    def visit(node):
+        if isinstance(node, _Member) and isinstance(node.base, _Context):
+            named = isinstance(node.key, _Literal) and isinstance(node.key.value, str)
+            references.add(f"{node.base.name}.{node.key.value if named else '*'}")
+            visit(node.key)
+        elif isinstance(node, _Context):
+            references.add(node.name)
+        else:
+            for child in _children(node):
+                visit(child)
+
+    visit(_Parser(text).parse())
     return references

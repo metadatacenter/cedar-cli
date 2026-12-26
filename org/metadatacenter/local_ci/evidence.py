@@ -24,6 +24,7 @@ from pathlib import Path
 from org.metadatacenter.github_ci import newest_commit_status
 from org.metadatacenter.local_ci.errors import LocalCIError
 from org.metadatacenter.local_ci.registry import github_name
+from org.metadatacenter.util import atomic_file
 
 SCHEMA_VERSION = 1
 
@@ -41,9 +42,7 @@ def evidence_path(repository: str, revision: str, environment=None) -> Path:
 def write_record(record: dict, environment=None) -> Path:
     path = evidence_path(record["repository"], record["revision"], environment)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    atomic_file.write_json(path, record, indent=2, sort_keys=True)
     return path
 
 
@@ -69,13 +68,18 @@ def host() -> str:
     return socket.gethostname().split(".")[0]
 
 
+def _registry_mark(digest: str) -> str:
+    """How a status names the registry entry its run was covered under."""
+    return f"registry {digest[:8]}"
+
+
 def status_description(record: dict) -> str:
     jobs = record.get("jobs", [])
     minutes = max(1, round(sum(job.get("seconds", 0) for job in jobs) / 60))
     verdict = "passed" if record.get("conclusion") == "success" else "failed"
     # The public description names no machine; the record kept on the machine does.
     text = (f"{len(jobs)} job(s) {verdict} locally in {minutes} min; "
-            f"registry {record.get('registrySha256', '')[:8]}")
+            f"{_registry_mark(record.get('registrySha256', ''))}")
     return text[:140]
 
 
@@ -141,12 +145,20 @@ def ledger_verdict(cedar_home, repository: str, revision: str, registry_digest: 
 
 
 def status_verdict(repository: str, revision: str, context: str, runner=subprocess.run,
-                   environment=None) -> LocalVerdict:
-    """The newest `cedar/local-ci` status GitHub holds for the commit, for another machine's runs."""
+                   environment=None, *, registry_digest: str | None = None) -> LocalVerdict:
+    """The newest `cedar/local-ci` status GitHub holds for the commit, for another machine's runs.
+
+    A status outlives the coverage it was posted under. With `registry_digest`, one that names
+    another registry entry answers nothing, as a record made under another entry answers nothing.
+    """
     newest, reason = newest_commit_status(github_name(repository), revision, context, runner=runner,
                                           environment=environment)
     if newest is None:
         return LocalVerdict("none", reason)
+    if registry_digest is not None and _registry_mark(registry_digest) not in (
+            newest.get("description") or ""):
+        return LocalVerdict("none", f"the {context} status on {revision[:8]} was posted under an earlier "
+                                    "registry entry; run local CI again", "status")
     if newest.get("state") == "success":
         return LocalVerdict("green", f"{context}: {newest.get('description', '')}", "status")
     if newest.get("state") in ("failure", "error"):
@@ -171,21 +183,23 @@ def verdict(cedar_home, repository: str, revision: str, *, registry=None, runner
     answer = ledger_verdict(cedar_home, repository, revision, digest, environment)
     if answer.state != "none" or not read_status:
         return answer
-    return status_verdict(repository, revision, context, runner, environment)
+    return status_verdict(repository, revision, context, runner, environment, registry_digest=digest)
 
 
 def publish_record(cedar_home, repository: str, revision: str, registry, runner=subprocess.run,
                    environment=None) -> dict | None:
-    """Post the status of this machine's passing record, unless GitHub already holds a passing one.
+    """Post the status of this machine's passing record, unless GitHub already holds a passing one
+    made under the same registry entry.
 
     A record is evidence on this machine alone, and a run made with `--no-status` posted nothing
     beside it. A gate elsewhere, the train's runner among them, reads only the status. Returns the
     posted status, or None when the record does not pass or its status is already there.
     """
-    answer = ledger_verdict(cedar_home, repository, revision, registry.digest(repository), environment)
-    if not answer.green:
+    digest = registry.digest(repository)
+    if not ledger_verdict(cedar_home, repository, revision, digest, environment).green:
         return None
-    if status_verdict(repository, revision, registry.status_context, runner, environment).green:
+    if status_verdict(repository, revision, registry.status_context, runner, environment,
+                      registry_digest=digest).green:
         return None
     return post_status(read_record(repository, revision, environment), registry.status_context,
                        runner, environment)

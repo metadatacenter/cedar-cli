@@ -66,9 +66,20 @@ class JobConfig:
 
 
 def _merge(base: dict, override: dict) -> dict:
+    """One layer of a job's configuration over another, such as the job's own over a profile's."""
     merged = dict(base)
     for key, value in override.items():
-        if key in ("skip", "substitute", "env", "called", "legs") and isinstance(value, dict):
+        if key == "called" and isinstance(value, dict):
+            called = merged.get(key, {})
+            merged[key] = {**called, **{job: _merge(called.get(job, {}), nested)
+                                        for job, nested in value.items()}}
+        elif key == "legs" and isinstance(value, dict):
+            legs = merged.get(key, {})
+            merged[key] = {**legs, **{name: [*legs.get(name, []), *entries]
+                                      for name, entries in value.items()}}
+        elif key == "profile":
+            merged[key] = list(dict.fromkeys([*_profile_names(merged), *_profile_names(override)]))
+        elif key in ("skip", "substitute", "env") and isinstance(value, dict):
             merged[key] = {**merged.get(key, {}), **value}
         elif key == "requires":
             merged[key] = sorted(set(merged.get(key, [])) | set(value))
@@ -107,8 +118,7 @@ class Registry:
         """
         entry = self.entry(repository) or {}
         profiles = self.document.get("profiles", {})
-        used = sorted({name for job in entry.get("jobs", {}).values()
-                       for name in _profile_names(job)})
+        used = sorted(_profiles_used(entry.get("jobs", {}).values(), profiles))
         payload = {"entry": entry, "profiles": {name: profiles.get(name) for name in used},
                    "schemaVersion": self.document.get("schemaVersion")}
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -170,6 +180,20 @@ def _profile_names(raw: dict) -> list[str]:
     if value is None:
         return []
     return [value] if isinstance(value, str) else list(value)
+
+
+def _profiles_used(jobs, profiles: dict) -> set[str]:
+    """Every profile the jobs name, the jobs of the workflows they call and the profiles included."""
+    used: set[str] = set()
+    pending = list(jobs)
+    while pending:
+        job = pending.pop()
+        pending.extend(job.get("called", {}).values())
+        for name in _profile_names(job):
+            if name not in used:
+                used.add(name)
+                pending.append(profiles.get(name) or {})
+    return used
 
 
 def load_registry(cedar_home) -> Registry:
