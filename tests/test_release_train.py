@@ -186,7 +186,7 @@ def component_tarball(
     integration=None,
     extra_files=None,
 ):
-    """A staged CED or CETP package as the component's own staging step writes it."""
+    """A staged CED or CEVCD package as the component's own staging step writes it."""
     package = {
         "name": component.development_name if development else component.public_name,
         "version": version,

@@ -155,7 +155,7 @@ class DroppedOptionalDependencyRecordTest(unittest.TestCase):
         token = build_scheduler._timings.set(records)
         try:
             for repo, command in (("cee", "npm install"), ("cee", "npm install"),
-                                  ("cee", "npm --prefix visual install"), ("cetp", "npm install")):
+                                  ("cee", "npm --prefix visual install"), ("cevcd", "npm install")):
                 build_scheduler.record_timing(repo, command, time.monotonic(), 0)
             build_scheduler.record_dropped_optional_dependencies(
                 "cee", "npm install", ["@esbuild/darwin-arm64"])

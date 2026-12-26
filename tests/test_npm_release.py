@@ -185,7 +185,7 @@ def _cee_files() -> dict[str, str]:
 
 
 def _component_files(name: str) -> dict[str, str]:
-    """A CED or CETP checkout: one manifest that pins the model, and a browser test package."""
+    """A CED or CEVCD checkout: one manifest that pins the model, and a browser test package."""
     files = {key: value for key, value in _cee_files().items()
              if not key.startswith("visual/") and key != PACKAGES["cee"].load_trace}
     files["README.md"] = f"# {name}\n\nText.\n"

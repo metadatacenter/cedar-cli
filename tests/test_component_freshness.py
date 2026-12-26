@@ -410,8 +410,8 @@ class ComponentWorkerTest(unittest.TestCase):
 
     def test_retired_repository_outside_build_train_is_ignored_as_undeclared_consumer(self):
         tokens = self._repo("cedar-design-tokens", {"name": "@org.metadatacenter/cedar-design-tokens", "version": "0.1.0"})
-        retired = self._repo("cedar-embeddable-term-picker", {
-            "name": "cedar-embeddable-term-picker",
+        retired = self._repo("cedar-retired-component", {
+            "name": "cedar-retired-component",
             "devDependencies": {"@org.metadatacenter/cedar-design-tokens": "0.1.0"},
         })
         self._train_configuration({"components": [{
@@ -422,7 +422,7 @@ class ComponentWorkerTest(unittest.TestCase):
         }]})
         build_train = self.root / "cedar-development" / "ops" / "build" / "build-train.json"
         build_train.write_text(json.dumps({"repositories": ["cedar-design-tokens"]}))
-        components = {"cedar-design-tokens": tokens, "cedar-embeddable-term-picker": retired}
+        components = {"cedar-design-tokens": tokens, "cedar-retired-component": retired}
         self.assertEqual([], ComponentWorker._undeclared_consumers(self.root, components))
 
     def test_an_unreadable_inventory_reports_nothing_rather_than_everything(self):
@@ -438,23 +438,6 @@ class ComponentWorkerTest(unittest.TestCase):
             findings = ComponentWorker.findings()
 
         self.assertEqual([], [f for f in findings if f.state == ComponentState.UNDECLARED])
-
-    def test_retired_repository_outside_build_train_is_ignored_as_undeclared_consumer(self):
-        tokens = self._repo("cedar-design-tokens", {"name": "@org.metadatacenter/cedar-design-tokens", "version": "0.1.0"})
-        retired = self._repo("cedar-embeddable-term-picker", {
-            "name": "cedar-embeddable-term-picker",
-            "devDependencies": {"@org.metadatacenter/cedar-design-tokens": "0.1.0"},
-        })
-        self._train_configuration({"components": [{
-            "id": "tokens",
-            "repository": "cedar-design-tokens",
-            "publishedName": "@org.metadatacenter/cedar-design-tokens",
-            "consumers": [],
-        }]})
-        build_train = self.root / "cedar-development" / "ops" / "build" / "build-train.json"
-        build_train.write_text(json.dumps({"repositories": ["cedar-design-tokens"]}))
-        components = {"cedar-design-tokens": tokens, "cedar-embeddable-term-picker": retired}
-        self.assertEqual([], ComponentWorker._undeclared_consumers(self.root, components))
 
     def test_a_component_is_not_asked_about_the_elements_it_defines_itself(self):
         self._repo("cedar-embeddable-designer",

@@ -552,8 +552,8 @@ def test_a_run_that_ends_leaves_a_concurrent_run_s_containers_running():
         with containers.cleanup_on_interrupt():
             containers.register_active_container("cedar-local-ci-ced-abc", {}, runner=fake_runner)
             with containers.cleanup_on_interrupt():
-                containers.register_active_container("cedar-local-ci-cetp-def", {}, runner=fake_runner)
-                containers.unregister_active_container("cedar-local-ci-cetp-def")
+                containers.register_active_container("cedar-local-ci-cevcd-def", {}, runner=fake_runner)
+                containers.unregister_active_container("cedar-local-ci-cevcd-def")
             assert removed == []
             assert "cedar-local-ci-ced-abc" in containers.active_containers()
         assert removed == []
