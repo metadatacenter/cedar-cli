@@ -8,6 +8,10 @@ FLAGS = ('isLatestVersion', 'isLatestDraftVersion', 'isLatestPublishedVersion')
 SCHEMA_TYPES = ('template', 'element', 'field')
 
 
+class VersioningCheckError(RuntimeError):
+    """A failure whose message holds no connection detail, so it can be shown to the operator."""
+
+
 def analyze(rows):
     nodes = {row['node']['@id']: row['node'] for row in rows}
     links = {row['node']['@id']: row['previous'] for row in rows}
@@ -44,6 +48,7 @@ def analyze(rows):
             findings.append({'id': key, 'issue': 'branched-history'})
         if children[key] and node.get('bibo:status') == 'bibo:draft':
             findings.append({'id': key, 'issue': 'draft-has-successor'})
+    ambiguous = {finding['id'] for finding in findings}
     seen = set()
     for key in nodes:
         if key in seen:
@@ -62,7 +67,8 @@ def analyze(rows):
         drafts = [key for key in group if nodes[key].get('bibo:status') == 'bibo:draft']
         if len(drafts) > 1:
             findings.append({'id': key, 'issue': 'multiple-drafts'})
-        if any(f['id'] in group for f in findings):
+            continue
+        if not ambiguous.isdisjoint(group):
             continue  # Ambiguous history is reported, never guessed during an apply.
         published = [key for key in group if nodes[key].get('bibo:status') == 'bibo:published']
         release = max(published, key=lambda k: versions[k]) if published else None
@@ -78,6 +84,11 @@ def analyze(rows):
 
 def check_versioning(apply=False):
     env = invocation_environment()
+    missing = [name for name in ('CEDAR_NEO4J_HOST', 'CEDAR_NEO4J_USER_NAME', 'CEDAR_NEO4J_USER_PASSWORD')
+               if not env.get(name)]
+    if missing:
+        print(f'Artifact versioning check could not complete: the selected profile sets no {", ".join(missing)}.')
+        return 1
     host = env['CEDAR_NEO4J_HOST']
     port = env.get('CEDAR_NEO4J_REST_PORT', '7474')
     base = f'http://{host}:{port}/db/neo4j/tx'
@@ -91,7 +102,8 @@ def check_versioning(apply=False):
         result = response.json()
         if result.get('errors'):
             # Return database error codes; do not expose connection or query credentials.
-            raise RuntimeError(', '.join(e['code'] for e in result['errors']))
+            raise VersioningCheckError('Neo4j answered ' + ', '.join(
+                str(e.get('code', 'an error without a code')) for e in result['errors']))
         return result
 
     try:
@@ -99,7 +111,7 @@ def check_versioning(apply=False):
             opened = run(base, "MATCH (n:CedarVersionLock {id:'lifecycle'}) SET n.revision=coalesce(n.revision,0)+1 RETURN n.id")
             transaction = opened['commit'].removesuffix('/commit')
             if not opened['results'][0]['data']:
-                raise RuntimeError('Deploy the lifecycle implementation before applying flag repairs')
+                raise VersioningCheckError('Deploy the lifecycle implementation before applying flag repairs')
         result = run(transaction or base + '/commit',
                      'MATCH (a:Artifact) WHERE a.resourceType IN $types '
                      'OPTIONAL MATCH (a)-[:PREVIOUSVERSION]->(p) '
@@ -133,7 +145,10 @@ def check_versioning(apply=False):
                           'pendingDeletions': queues[1], 'parkedDeletions': queues[2], 'repaired': len(repair_ids) if apply else 0,
                           'findings': remaining}, indent=2))
         return 1 if remaining or any(queues) else 0
-    except (requests.RequestException, RuntimeError, KeyError, ValueError) as error:
+    except VersioningCheckError as error:
+        print(f'Artifact versioning check could not complete: {error}.')
+        return 1
+    except (requests.RequestException, LookupError, TypeError, ValueError) as error:
         print(f'Artifact versioning check could not complete ({type(error).__name__}). Check the selected profile and Neo4j availability.')
         return 1
     finally:
