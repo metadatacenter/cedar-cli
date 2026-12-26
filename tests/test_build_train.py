@@ -3,6 +3,7 @@ import io
 import json
 import os
 import datetime as _train_status_dt
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -721,6 +722,22 @@ class OpenWorkRefusalTest(unittest.TestCase):
 
         self.assertEqual(1, len(active))
         self.assertIn('in_progress', active[0])
+
+    @unittest.skipUnless(shutil.which('jq'), 'jq evaluates the filter given to gh')
+    def test_every_run_that_has_not_finished_is_active(self):
+        states = ['queued', 'in_progress', 'waiting', 'pending', 'requested', 'completed']
+        runs = [{'databaseId': number, 'status': state, 'displayTitle': 'Build train'}
+                for number, state in enumerate(states)]
+        real = subprocess.run
+
+        def gh(command, **_options):
+            return real(['jq', '-r', command[command.index('--jq') + 1]],
+                        input=json.dumps(runs), text=True, capture_output=True, check=True)
+
+        with patch('org.metadatacenter.train_support.workflow.subprocess.run', side_effect=gh):
+            active = BuildTrainWorker._active_workflow_runs()
+
+        self.assertEqual(states[:-1], [line.split('\t')[1] for line in active])
 
     def test_local_train_preflight_checks_the_exact_develop_commit(self):
         with tempfile.TemporaryDirectory() as directory:

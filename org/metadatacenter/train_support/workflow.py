@@ -137,7 +137,8 @@ def _active_workflow_runs():
         'gh', 'run', 'list', '--repo', _policy_component.REPOSITORY,
         '--workflow', _policy_component.WORKFLOW, '--limit', '20',
         '--json', 'databaseId,status,displayTitle',
-        '--jq', '.[] | select(.status == "queued" or .status == "in_progress")'
+        # GitHub also reports a run that has not finished as pending, waiting or requested.
+        '--jq', '.[] | select(.status != "completed")'
                 ' | [.databaseId, .status, .displayTitle] | @tsv',
     ]
     try:
