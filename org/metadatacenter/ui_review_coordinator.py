@@ -6,7 +6,7 @@ service is invoked.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import copy
 import hashlib
 import html
@@ -15,13 +15,13 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 
+from org.metadatacenter.util import atomic_file, process_group
 
 ASPECTS = ('alignment', 'grouping', 'hierarchy', 'wrapping', 'visibility', 'interaction')
 # The applications the review catalog captures, by the name a capture records and the name a person reads.
@@ -74,10 +74,7 @@ def read_json(path):
 
 def write_json(path, value):
     """A checkpoint is either its previous complete value or its next complete value."""
-    path = Path(path)
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n')
-    temporary.replace(path)
+    atomic_file.write_json(path, value, indent=2, ensure_ascii=False)
 
 
 def text_schema():
@@ -152,11 +149,12 @@ def split_list(schema, name, reasoning, verdicts, verdict_keys):
                           verdicts: part(['id', *verdict_keys])})
 
     def convert(answer):
-        if not isinstance(answer, dict) or set(answer) != {reasoning, verdicts}:
-            return answer
+        if not isinstance(answer, dict) or set(answer) != {reasoning, verdicts} or not all(
+                isinstance(listed, list) and all(isinstance(row, dict) for row in listed) for listed in answer.values()):
+            return answer  # Not the form asked for. Validation says so, and the reviewer is asked again.
         rows = [dict(row) for row in answer[reasoning]]
         for verdict in answer[verdicts]:
-            matches = [row for row in rows if isinstance(row, dict) and row.get('id') == verdict.get('id')]
+            matches = [row for row in rows if row.get('id') == verdict.get('id')]
             if len(matches) == 1 and not any(key in matches[0] for key in verdict_keys):
                 matches[0].update({key: verdict[key] for key in verdict_keys if key in verdict})
             else:
@@ -181,7 +179,7 @@ def named_calibration_verdict(wire, convert):
         if isinstance(answer, dict) and isinstance(answer.get('verdicts'), list):
             answer = {**answer, 'verdicts': [
                 {'id': row.get('id'), 'issue': CALIBRATION_VERDICTS[row['verdict']]}
-                if isinstance(row, dict) and row.get('verdict') in CALIBRATION_VERDICTS and set(row) == {'id', 'verdict'}
+                if isinstance(row, dict) and set(row) == {'id', 'verdict'} and str(row['verdict']) in CALIBRATION_VERDICTS
                 else row for row in answer['verdicts']]}
         return convert(answer)
     return wire, stored
@@ -342,6 +340,17 @@ def approved_rules(home):
     return text[start:end].strip()
 
 
+def with_related(states, by_id):
+    """These states and every state their linked sequences reach, which is as much evidence as they are."""
+    reached, pending = set(states), list(states)
+    while pending:
+        for related in by_id[pending.pop()].get('relatedStates', []):
+            if related not in reached:
+                reached.add(related)
+                pending.append(related)
+    return reached
+
+
 def make_plan(source, home, batch_size=8, model=None, selected_states=None):
     if not 1 <= batch_size <= 12:
         raise ValueError('Batch size must be between 1 and 12')
@@ -354,12 +363,7 @@ def make_plan(source, home, batch_size=8, model=None, selected_states=None):
         if not wanted or wanted - by_id.keys():
             raise ValueError('Select at least one existing captured state; unknown: ' + ', '.join(sorted(wanted - by_id.keys())))
         # Before/after sequences are primary evidence too, not optional context a batch can omit.
-        pending = list(wanted)
-        while pending:
-            for related in by_id[pending.pop()].get('relatedStates', []):
-                if related not in wanted:
-                    wanted.add(related)
-                    pending.append(related)
+        wanted = with_related(wanted, by_id)
         selected = [s for s in selected if s['id'] in wanted]
     jobs = [{'id': f'batch-{index // batch_size + 1:03}',
              'states': [s['id'] for s in selected[index:index + batch_size]]}
@@ -579,14 +583,7 @@ class ReviewerProcess:
     @staticmethod
     def stop(process):
         if process.poll() is None:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-            except ProcessLookupError:
-                pass
+            process_group.stop_group(process)
 
     def cancel(self):
         with self._lock:
@@ -616,7 +613,7 @@ class ReviewerProcess:
                 self._processes.add(process)
             try:
                 process.communicate(stdin, timeout=self.timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            except BaseException:
                 self.stop(process)
                 raise
             finally:
@@ -764,9 +761,19 @@ class ClaudeRunner(ReviewerProcess):
     def run(self, directory, prompt, images, schema, *, resume=None):
         if len(images) > self.image_limit:
             raise ValueError(f'{len(images)} images exceed the {self.image_limit} one Claude turn accepts')
+        session = resume or str(uuid.uuid4())
+        try:
+            return self.turn(directory, prompt, images, schema, session, resume)
+        except BaseException:
+            # Nothing resumes a session whose first turn failed, so no later release would name it.
+            if resume is None:
+                with suppress(OSError):
+                    self.release(session)
+            raise
+
+    def turn(self, directory, prompt, images, schema, session, resume):
         schema, stored_form = answer_form(schema)
         request = self.record_request(directory, prompt, images, schema, resume)
-        session = resume or str(uuid.uuid4())
         workspace = self.workspace(session)
         workspace.mkdir(parents=True, exist_ok=True)
         command = [self.executable, '--print', '--input-format', 'stream-json',
@@ -808,7 +815,6 @@ class ClaudeRunner(ReviewerProcess):
         response = stored_form(response)
         write_json(directory / 'response.json', response)
         return self.finish(directory, request, response, session)
-
 
     @staticmethod
     def workspace(session):
@@ -935,16 +941,23 @@ def reviewed_job(directory, prompt, images, schema, runner, packet, calibration,
                   'composition has a concern. Answer every case once. No tools. Image order follows cases and their '
                   'images below.\n' + json.dumps(calibration))
 
-    def ask():
-        return runner.run(cal_dir, cal_prompt, cal_images, calibration_schema(calibration), resume=receipt['thread'])
-    if (cal_dir / 'receipt.json').exists():
-        answers, cal_receipt = cached_response(cal_dir)
+    cal_evidence = [{'file': str(p), 'sha256': digest(p.read_bytes())} for p in cal_images]
+
+    def accounted(answers, cal_receipt):
         if cal_receipt['resumeThread'] != receipt['thread']:
             raise ValueError('Calibration belongs to a different reviewer')
+        if cal_receipt['promptSha256'] != digest(cal_prompt.encode()) or cal_receipt['images'] != cal_evidence:
+            raise ValueError('Calibration receipt does not account for the calibration cases and images')
+        return answers
+
+    def ask():
+        return accounted(*runner.run(cal_dir, cal_prompt, cal_images, calibration_schema(calibration), resume=receipt['thread']))
+    if (cal_dir / 'receipt.json').exists():
+        answers = accounted(*cached_response(cal_dir))
     else:
         if cal_dir.exists():
             cal_dir.rename(directory / ('failed-calibration-' + str(time.time_ns())))
-        answers, cal_receipt = ask()
+        answers = ask()
     try:
         validate_calibration(answers, calibration)
     except ValueError:
@@ -954,7 +967,7 @@ def reviewed_job(directory, prompt, images, schema, runner, packet, calibration,
         if invalid.exists() or (directory / 'calibration-score.json').exists():
             raise
         cal_dir.rename(invalid)
-        answers, cal_receipt = ask()
+        answers = ask()
         validate_calibration(answers, calibration)
     score = harness.score(packet, directory)
     # Preserve a failed score. Resuming must not keep rerolling until the reviewer happens to pass.
@@ -1202,8 +1215,7 @@ def coordinate(source, output, home, *, batch_size=8, workers=2, model=None, tim
             ids.update(s['id'] for s in capture['states'] if referenced.intersection(state_images(s)))
             # A finding's follow-up sequence may be assigned to a different primary reviewer.
             # Verification must see those outcomes before leaving a capture gap unresolved.
-            ids.update(related for id_ in list(ids) for related in by_id[id_].get('relatedStates', []))
-            rows, images = state_input(packet, capture, ids)
+            rows, images = state_input(packet, capture, with_related(ids, by_id))
             evidence = evidence_json(rows)
             prompt = (rubric(plan['app']).split('Give each state')[0] + '\nThis is independent verification of candidate findings, which may be wrong. '
                       'Use the supplied before/after sequences, including related states from other review batches. '
