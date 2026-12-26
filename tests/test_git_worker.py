@@ -1,14 +1,18 @@
+import io
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from rich.console import Console
 from typer.testing import CliRunner
 
 from org.metadatacenter import git as git_commands
 from org.metadatacenter.model.Repo import Repo
 from org.metadatacenter.model.RepoType import RepoType
+from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
 from org.metadatacenter.util.Util import Util
 from org.metadatacenter.worker.GitWorker import GitWorker
 
@@ -74,6 +78,79 @@ class GitWorkerSafeCommitTest(unittest.TestCase):
             text=True,
             check=True,
         )
+
+
+class GitReportTest(unittest.TestCase):
+    """What the estate-wide commands say about each repository, read from real ones."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.repos = [Repo(f"repo-{index}", RepoType.MISC, []) for index in range(12)]
+        self.printed = io.StringIO()
+
+    def git(self, repo, *arguments, check=True):
+        return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *arguments],
+                              cwd=self.root / repo.name, check=check, capture_output=True, text=True)
+
+    def create(self, repo):
+        (self.root / repo.name).mkdir()
+        self.git(repo, "init", "--initial-branch=develop")
+        (self.root / repo.name / "file").write_text("base\n")
+        self.git(repo, "add", "file")
+        self.git(repo, "commit", "-m", "Base")
+
+    def run_command(self, command):
+        console = Console(file=self.printed, width=200)
+        with use_context(InvocationContext(environment={**os.environ, "CEDAR_HOME": str(self.root)})), \
+                patch.object(GitWorker, "workspace_repos", return_value=self.repos), \
+                patch("org.metadatacenter.worker.GitWorker.GlobalContext.repos.get_list_top",
+                      return_value=self.repos), \
+                patch("org.metadatacenter.worker.GitWorker.console", console), \
+                patch("org.metadatacenter.util.ResultTable.console", console):
+            return command(GitWorker())
+
+    def test_list_tag_lists_tags(self):
+        self.repos = self.repos[:1]
+        self.create(self.repos[0])
+        self.git(self.repos[0], "tag", "release-1.2.3")
+        self.git(self.repos[0], "remote", "add", "origin", ".")
+        output = self.run_command(lambda worker: worker.list_tag()).results[0].out
+        local, remote = output.split("Remote")
+        self.assertIn("release-1.2.3", local)
+        self.assertNotIn("develop", local)
+        self.assertIn("refs/tags/release-1.2.3", remote)
+
+    def test_repositories_visited_at_once_are_reported_in_their_own_order(self):
+        for index, repo in enumerate(self.repos):
+            self.create(repo)
+            self.git(repo, "checkout", "-b", f"branch-{index}")
+        result = self.run_command(lambda worker: worker.branch())
+        self.assertEqual([(repo.name, f"branch-{index}") for index, repo in enumerate(self.repos)],
+                         [(row.repo.name, row.out) for row in result.results])
+        self.assertEqual({0}, {row.returncode for row in result.results})
+
+    def test_a_stopped_merge_asks_for_its_conflicts_to_be_resolved(self):
+        self.repos = self.repos[:1]
+        repo = self.repos[0]
+        self.create(repo)
+        self.git(repo, "branch", "other")
+        for branch in ("develop", "other", "develop"):
+            self.git(repo, "checkout", branch)
+            (self.root / repo.name / "file").write_text(f"{branch}\n")
+            self.git(repo, "commit", "--allow-empty", "-am", f"Change on {branch}")
+        self.git(repo, "merge", "other", check=False)
+        self.run_command(lambda worker: worker.status())
+        self.assertIn("Resolve conflicts", self.printed.getvalue())
+
+    def test_output_that_reads_like_console_markup_or_is_not_text_is_shown_as_it_is(self):
+        self.repos = self.repos[:1]
+        self.create(self.repos[0])
+        shown = self.run_command(lambda worker: worker.execute_shell_on_all_repos_with_table(
+            command_list=["printf '[/red] caf\\351'"], repo_list=self.repos))
+        self.assertEqual("[/red] caf\ufffd", shown.results[0].out)
+        self.assertIn("[/red] caf\ufffd", self.printed.getvalue())
 
 
 class GitCommandContractTest(unittest.TestCase):

@@ -35,13 +35,18 @@ class VersionReportEntry:
             self.status = "✅"
             return
 
+        # A file that carries no version agrees with nothing, so it is counted as unknown alone.
+        if self.version == '':
+            self.cnt_unknown = 1
+            return
+
         if self.repo.allow_different_version:
             if self.version == reference_version:
                 self.cnt_allowed_diff += 1
             else:
                 self.cnt_nok += 1
         else:
-            if self.version == "" or self.version == reference_version:
+            if self.version == reference_version:
                 self.cnt_ok += 1
             else:
                 self.cnt_nok += 1
@@ -53,9 +58,7 @@ class VersionReportEntry:
             self.cnt_stale = self.cnt_nok
             self.cnt_nok = 0
 
-        if self.version == '':
-            self.cnt_unknown += 1
-        elif self.cnt_stale > 0:
+        if self.cnt_stale > 0:
             self.status = "⏳"
         elif self.cnt_nok > 0:
             self.status = "❌"
