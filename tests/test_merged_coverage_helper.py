@@ -38,7 +38,7 @@ public class Unused {
 MAIN = '''package fixture;
 public class Main {
   public static void main(String[] arguments) {
-    System.out.println(Used.pick(true));
+    System.out.println(Used.pick(arguments.length == 0));
   }
 }
 '''
@@ -80,10 +80,10 @@ class MergedCoverageHelperTest(unittest.TestCase):
         subprocess.run([self.javac, '-d', str(classes), *map(str, sorted(sources.glob('*.java')))], check=True)
         return classes
 
-    def record(self, classes, name):
+    def record(self, classes, name, *arguments):
         execution = self.root / f'{name}.exec'
         subprocess.run([self.java, f'-javaagent:{self.agent}=destfile={execution},includes=fixture.*',
-                        '-cp', str(classes), 'fixture.Main'], check=True, capture_output=True)
+                        '-cp', str(classes), 'fixture.Main', *arguments], check=True, capture_output=True)
         return execution
 
     def test_the_helper_credits_a_module_with_any_test_and_with_its_repository_alone(self):
@@ -102,6 +102,18 @@ class MergedCoverageHelperTest(unittest.TestCase):
         # repository's.
         self.assertEqual((2, 6, 1, 2, 2, 1), figures[tested])
         self.assertEqual((2, 6, 1, 2, 0, 0), figures[untested])
+
+    def test_two_repositories_that_run_one_class_are_each_credited_with_their_own_tests_alone(self):
+        classes = self.compile()
+        class_files = [classes / 'fixture' / 'Used.class', classes / 'fixture' / 'Unused.class']
+        executions = [('cedar-a', self.record(classes, 'left')), ('cedar-b', self.record(classes, 'right', 'other'))]
+        modules = {self.root / name / 'core': (name, class_files) for name in ('cedar-a', 'cedar-b')}
+
+        for order in (executions, executions[::-1]):
+            figures = coverage.merged_figures(modules, order, Path(self.java), self.classpath)
+            # Each run takes one of pick's two branches. Together they cover its three lines.
+            for module in modules:
+                self.assertEqual((3, 6, 2, 2, 2, 1), figures[module], order)
 
 
 if __name__ == '__main__':
