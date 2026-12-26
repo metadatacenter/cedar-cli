@@ -1,9 +1,10 @@
 """CEDAR release toolchain."""
 from __future__ import annotations
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import os
 import platform
 import re
+import shutil
 import subprocess
 from org.metadatacenter.release_support.node_provision import NodeProvisionError, provision_node
 from org.metadatacenter.release_support.policy import (
@@ -199,15 +200,20 @@ class ToolchainResolver:
     def _resolve_java(self) -> list[str]:
         code, _, stderr = self._capture(["java", "-version"])
         major = self._java_major(stderr) if code == 0 else None
-        if major == REQUIRED_JAVA_MAJOR:
+        compiles = self._has_compiler(shutil.which("java", path=self.environment.get("PATH")))
+        if major == REQUIRED_JAVA_MAJOR and compiles:
             return []
         home = self._java_home()
         if not home:
             return []
         self.environment["JAVA_HOME"] = home
         self._prepend_path(str(Path(home) / "bin"))
-        offered = f"Java {major}" if major else "no working java"
+        offered = f"Java {major}{'' if compiles else ' without a compiler'}" if major else "no working java"
         return [f"Java {REQUIRED_JAVA_MAJOR} from {home}; the shell offered {offered}"]
+
+    def _has_compiler(self, java: str | None) -> bool:
+        """Whether a java belongs to a JDK. One that cannot be located is given the benefit of it."""
+        return java is None or self.exists(str(Path(os.path.realpath(java)).with_name("javac")))
 
     def _java_home(self) -> str | None:
         if self.system == "Darwin":
@@ -218,7 +224,7 @@ class ToolchainResolver:
             candidates = list(self.jvms())
         for candidate in candidates:
             java = str(Path(candidate) / "bin" / "java")
-            if not self.exists(java):
+            if not self.exists(java) or not self._has_compiler(java):
                 continue
             code, _, stderr = self._capture([java, "-version"])
             if code == 0 and self._java_major(stderr) == REQUIRED_JAVA_MAJOR:

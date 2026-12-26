@@ -19,6 +19,7 @@ entry against what the host offers.
 
 A declared version matches a found one when its dot-separated parts are a prefix of the found
 version's: "8.4" matches "8.4.13", "3.14" matches "3.14.10", and "7.2.7" matches only "7.2.7".
+A prerelease, such as "3.14.0rc1", comes before the version it leads to and matches no declaration.
 """
 from __future__ import annotations
 
@@ -85,23 +86,38 @@ class Toolchain:
         return digest.hexdigest()[:12]
 
 
+# A dotted version at the start of what a tool printed, and the marker a prerelease adds to it.
+_FOUND = re.compile(
+    r"\D*(\d+(?:\.\d+)*)(?P<prerelease>[-._+]?(?:alpha|beta|rc|pre|dev|snapshot|ea|nightly|[abm](?=\d)))?",
+    re.IGNORECASE)
+
+
+def _found(version: str | None) -> tuple[list[int], bool] | None:
+    match = _FOUND.match(version or "")
+    if not match:
+        return None
+    return [int(part) for part in match[1].split(".")], match["prerelease"] is not None
+
+
 def version_matches(declared: str, found: str | None) -> bool:
-    if not found:
+    known = _found(found)
+    if known is None:
         return False
-    found_parts = re.findall(r"\d+", found)
-    declared_parts = declared.split(".")
-    return found_parts[:len(declared_parts)] == declared_parts
+    parts, prerelease = known
+    wanted = [int(part) for part in declared.split(".")]
+    return parts[:len(wanted)] == wanted and not prerelease
 
 
 def version_at_least(minimum: str, found: str | None) -> bool:
     """Whether found is minimum or later, comparing each dotted part as a number."""
-    if not found:
+    known = _found(found)
+    if known is None:
         return False
-    found_parts = [int(part) for part in re.findall(r"\d+", found)]
-    minimum_parts = [int(part) for part in minimum.split(".")]
-    width = max(len(found_parts), len(minimum_parts))
-    pad = lambda parts: parts + [0] * (width - len(parts))
-    return pad(found_parts) >= pad(minimum_parts)
+    parts, prerelease = known
+    wanted = [int(part) for part in minimum.split(".")]
+    width = max(len(parts), len(wanted))
+    parts, wanted = (numbers + [0] * (width - len(numbers)) for numbers in (parts, wanted))
+    return parts > wanted if prerelease else parts >= wanted
 
 
 def _version(section: str, value) -> str:

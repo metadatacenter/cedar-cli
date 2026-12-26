@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import http.client
 import json
 import os
 from pathlib import Path
@@ -84,7 +85,7 @@ def _opensearch_version(environment) -> tuple[str | None, str]:
     try:
         with urllib.request.urlopen("http://127.0.0.1:9200", timeout=3) as response:
             return json.load(response)["version"]["number"], "running on 9200"
-    except (OSError, ValueError, KeyError):
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         pass
     launcher = shutil.which("opensearch", path=environment.get("PATH"))
     if launcher:
@@ -116,8 +117,8 @@ def playwright_lock_versions(cedar_home: Path) -> dict:
     versions = {}
     for lock in _walk(cedar_home, "package-lock.json"):
         try:
-            packages = json.loads(lock.read_text()).get("packages", {})
-        except (OSError, ValueError):
+            packages = json.loads(lock.read_text()).get("packages") or {}
+        except (OSError, ValueError, AttributeError):
             continue
         entry = packages.get("node_modules/playwright-core") or packages.get("node_modules/@playwright/test")
         if entry and entry.get("version"):
@@ -247,8 +248,12 @@ def statuses(environment: dict, toolchain: Toolchain = TOOLCHAIN) -> list[ToolSt
     node = _search(r"v(\d+\.\d+\.\d+)", _run(["node", "--version"], environment))
     python_found = _search(r"Python (\S+)", _run([python, "--version"], environment))
     maven = _search(r"Apache Maven (\S+)", _run(["mvn", "-v"], environment))
+    java_path = shutil.which("java", path=environment.get("PATH")) or ""
+    if java and java_path and not Path(os.path.realpath(java_path)).with_name("javac").is_file():
+        java = f"{java} without javac"
     rows = [
-        ToolStatus("java", str(toolchain.java_major), java, True, shutil.which("java", path=environment.get("PATH")) or ""),
+        ToolStatus("java", str(toolchain.java_major), java, True, java_path,
+                   verdict=False if java and "without" in java else None),
         ToolStatus("node", toolchain.node_version, node, False, shutil.which("node", path=environment.get("PATH")) or ""),
         ToolStatus("python", toolchain.python_version, python_found, False,
                    shutil.which(python, path=environment.get("PATH")) or python),
@@ -290,7 +295,7 @@ def statuses(environment: dict, toolchain: Toolchain = TOOLCHAIN) -> list[ToolSt
         if not wrong_tags else image_found, False,
         f"{toolchain.playwright_image}; {len(references)} scripts name it",
         verdict=not wrong_tags and digest == toolchain.playwright_image_digest))
-    desktop = _search(r"Docker Desktop (\d+\.\d+\.\d+)",
+    desktop = _search(r"Docker Desktop (\d+\.\d+\.\d+[^\s(]*)",
                       _run(["docker", "version", "--format", "{{.Server.Platform.Name}}"], environment))
     rows.append(ToolStatus("docker-desktop", toolchain.docker_minimum_desktop, desktop, False,
                            "Docker Desktop", minimum=True, kind="minimum"))
