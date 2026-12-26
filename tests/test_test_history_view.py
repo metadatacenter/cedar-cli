@@ -63,13 +63,12 @@ def test_index_retains_latest_date_and_origin_after_restart_and_machine_filter(t
 def test_unchanged_requests_do_not_parse_or_summarize_again(tmp_path):
     reports, ci, view = fixture(tmp_path)
     retain(reports)
-    with patch.object(m, 'load_runs', wraps=m.load_runs) as load, patch.object(m, 'summarize', wraps=m.summarize) as summarize:
+    with patch.object(m, 'load_runs', wraps=m.load_runs) as load, patch.object(m, 'Evidence', wraps=m.Evidence) as derive:
         first = json.loads(view.index())
-        built = summarize.call_count
         unchanged = json.loads(view.index(known_version=first['version']))
         assert unchanged['unchanged'] and 'data' not in unchanged
         assert json.loads(view.index()) == first
-        assert load.call_count == 1 and summarize.call_count == built
+        assert load.call_count == derive.call_count == 1
 
 
 def test_concurrent_first_requests_share_one_build(tmp_path):
@@ -188,7 +187,7 @@ def test_an_upload_moving_a_bundle_into_the_shared_folder_rebuilds_nothing(tmp_p
     s.atomic(root / 'shared' / queued[0].relative_to(root / 'outbox'), queued[0].read_bytes())
     queued[0].unlink()
     with patch.object(m, 'load_runs', side_effect=AssertionError('reparsed sources')), \
-         patch.object(m, 'summarize', side_effect=AssertionError('rebuilt the index')), \
+         patch.object(m, 'Evidence', side_effect=AssertionError('rebuilt the index')), \
          patch.object(s, 'decode_bundle', side_effect=AssertionError('decoded a known bundle')):
         assert json.loads(view.index()) == first
         assert json.loads(HistoryView(tmp_path, reports, tmp_path / 'ci').index()) == first
@@ -334,6 +333,7 @@ def test_corrupt_detail_rebuilds_without_touching_evidence(tmp_path):
     retain(reports)
     first = json.loads(view.index())
     identifier = first['data']['tests'][0]['id']
+    original = view.evidence(first['version'], identifier)
     with sqlite3.connect(view.cache_path) as db:
         db.execute('UPDATE tests SET body=? WHERE id=?', (b'corrupted', identifier))
     restarted = HistoryView(tmp_path, reports, ci)
@@ -342,7 +342,7 @@ def test_corrupt_detail_rebuilds_without_touching_evidence(tmp_path):
         restarted.evidence(first['version'], identifier)
     rebuilt = json.loads(restarted.index())
     assert rebuilt['version'] != first['version']
-    assert restarted.evidence(rebuilt['version'], identifier) == view.evidence(first['version'], identifier)
+    assert restarted.evidence(rebuilt['version'], identifier) == original
 
 
 def test_cache_write_failure_keeps_complete_evidence(tmp_path):
@@ -356,11 +356,13 @@ def test_cache_write_failure_keeps_complete_evidence(tmp_path):
     assert view.evidence(result['version'], expected['tests'][0]['id']) == expected['tests'][0]
 
 
-def test_prepared_observations_do_not_merge_different_runs_with_same_id():
+def test_different_runs_with_the_same_id_are_not_merged():
     runs = [m.make_run('same', 'cedar-workspace', '2026-11-01',
                       [{'name': name, 'suite': 'Browser', 'status': status}], origin='CLI')
             for name, status in [('first', 'failed'), ('second', 'passed')]]
-    assert m.summarize(runs, prepared={}) == m.summarize(runs)
+    report = m.summarize(runs)
+    assert {t['name']: t['latest']['status'] for t in report['tests']} == {'first': 'failed', 'second': 'passed'}
+    assert [r['counts'] for r in report['runs']] == [{'failed': 1}, {'passed': 1}]
 
 
 @pytest.mark.parametrize('table', ['metadata', 'indexes', 'local', 'tests'])
@@ -369,6 +371,8 @@ def test_damaged_derived_rows_recover_from_sources(tmp_path, table):
     reports, ci, view = fixture(tmp_path)
     retain(reports)
     original = json.loads(view.index())
+    [test] = original['data']['tests']
+    history = view.evidence(original['version'], test['id'])
     with sqlite3.connect(view.cache_path) as db:
         db.execute(f'UPDATE {table} SET body=?', (b'invalid checksum',))
     restarted = HistoryView(tmp_path, reports, ci)
@@ -384,7 +388,7 @@ def test_damaged_derived_rows_recover_from_sources(tmp_path, table):
             restarted.evidence(result['version'], identifier)
         result = json.loads(restarted.index())
     assert result['data'] == original['data']
-    assert restarted.evidence(result['version'], identifier) == view.evidence(original['version'], identifier)
+    assert restarted.evidence(result['version'], identifier) == history
 
 
 def test_failed_atomic_replacement_leaves_previous_generation_readable(tmp_path):
@@ -395,7 +399,7 @@ def test_failed_atomic_replacement_leaves_previous_generation_readable(tmp_path)
     disk = DerivedCache(view.cache_path.resolve())
     with patch.object(Path, 'replace', side_effect=OSError('interrupted publication')):
         with pytest.raises(OSError):
-            DerivedCache.write(view.cache_path, {}, {}, {}, [])
+            DerivedCache.write(view.cache_path, [('metadata', [('state', b'{}')])])
     assert json.loads(disk.get('indexes', '')) == first['data']
     assert json.loads(HistoryView(tmp_path, reports, ci).index()) == first
 
@@ -418,3 +422,162 @@ def test_a_machine_whose_runs_predate_tag_labels_shows_the_same_test(tmp_path):
         assert view.evidence(result['version'], test['id']) == test
         identifiers.add(test['id'])
     assert len(identifiers) == 1
+
+
+def test_an_unknown_test_is_an_error_that_discards_nothing(tmp_path):
+    """A link to a test that no longer exists must not cost a rebuild of the whole history."""
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    view.index()
+    for shown in (view, HistoryView(tmp_path, reports, ci)):
+        for machine in (None, 'a'):
+            version = json.loads(shown.index(machine))['version']
+            with patch.object(m, 'load_runs', side_effect=AssertionError('reparsed sources')):
+                with pytest.raises(ValueError, match='Unknown test: absent') as error:
+                    shown.evidence(version, 'absent')
+                assert not isinstance(error.value, SnapshotExpired)
+                assert json.loads(shown.index(machine))['version'] == version
+
+
+def test_the_parsed_runs_are_released_once_the_index_is_written(tmp_path):
+    """Parsed, they occupy gigabytes, and the index and details are read from the cache."""
+    import gc
+    import weakref
+
+    class Run(dict):
+        pass
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    references, load = [], m.load_runs
+
+    def tracked(*arguments):
+        runs, warnings = load(*arguments)
+        runs = [Run(run) for run in runs]
+        references.extend(weakref.ref(run) for run in runs)
+        return runs, warnings
+    with patch.object(m, 'load_runs', side_effect=tracked):
+        result = json.loads(view.index())
+    gc.collect()
+    assert references and not any(reference() for reference in references)
+    [test] = result['data']['tests']
+    assert view.evidence(result['version'], test['id']) == m.inventory(tmp_path, reports, ci)['tests'][0]
+
+
+def test_a_replaced_generation_is_closed_when_its_last_snapshot_goes(tmp_path):
+    import gc
+    import sqlite3
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    view.index()
+    connection = view.disk.connection
+    for n in range(5):
+        retain(reports, str(n), name=str(n))
+        view.index()
+    gc.collect()
+    with pytest.raises(sqlite3.ProgrammingError):
+        connection.execute('SELECT 1')
+
+
+def test_a_refused_cache_is_closed(tmp_path):
+    import sqlite3
+    from org.metadatacenter.test_history_cache import DerivedCache
+    reports, ci, view = fixture(tmp_path)
+    retain(reports)
+    view.index()
+    with sqlite3.connect(view.cache_path) as db:
+        db.execute('UPDATE metadata SET body=?', (b'damaged',))
+    opened, connect = [], sqlite3.connect
+
+    def tracked(*arguments, **options):
+        opened.append(connect(*arguments, **options))
+        return opened[-1]
+    with patch.object(sqlite3, 'connect', side_effect=tracked), pytest.raises(ValueError):
+        DerivedCache(view.cache_path.resolve())
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute('SELECT 1')
+
+
+def test_a_request_during_the_first_derivation_shows_the_restored_index(tmp_path):
+    """The board asks for the index twice as it opens, once for the current evidence and once at once."""
+    from concurrent.futures import ThreadPoolExecutor
+    reports, ci, view = fixture(tmp_path)
+    retain(reports, status='passed')
+    before = json.loads(view.index())
+    retain(reports, 'new', name='new test')
+    restarted = HistoryView(tmp_path, reports, ci)
+    release, restoring, asked = threading.Event(), threading.Event(), threading.Event()
+    published, load, restore = threading.Event(), m.load_runs, restarted._restore
+
+    def slow(*arguments):
+        assert release.wait(10)
+        return load(*arguments)
+
+    def restored():
+        restoring.set()
+        assert asked.wait(10)
+        restore()
+
+    def at_once():
+        threading.Timer(0.1, asked.set).start()  # By then this request has found nothing published.
+        return restarted.index(current=False)
+    with patch.object(m, 'load_runs', side_effect=slow), patch.object(restarted, '_restore', restored), \
+            ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            current = pool.submit(restarted.index)
+            assert restoring.wait(10)
+            shown = pool.submit(at_once)
+            shown.add_done_callback(lambda _: published.set())
+            assert published.wait(5), 'the restored index waited for the derivation'
+            assert json.loads(shown.result()) == before
+        finally:
+            release.set()
+        assert len(json.loads(current.result(10))['data']['tests']) == 2
+
+
+def test_shared_runs_are_reread_from_the_cache_only_when_they_are_needed(tmp_path):
+    reports = tmp_path / '.cedar/reports'
+    s.machine(tmp_path, 'Laptop')
+    remote = {'id': 'b' * 32, 'label': 'Desk'}
+    runs = [m.make_run(name, 'cedar-workspace', '2026-11-02', [{'name': name, 'suite': 'Browser', 'status': 'failed'}],
+                       origin='CLI', outcome='failed') for name in ('one', 'two', 'three')]
+    publish(tmp_path, runs[0], remote, '2026-11-02')
+    damaged = publish(tmp_path, runs[1], remote, '2026-11-02')
+    view = HistoryView(tmp_path, reports, tmp_path / 'ci')
+    view.index()
+    publish(tmp_path, runs[2], remote, '2026-11-02')
+    with patch.object(s, 'decode_bundle', wraps=s.decode_bundle) as decode:
+        shown = json.loads(view.index())
+        assert decode.call_count == 1  # Only the new bundle.
+        assert {t['name'] for t in shown['data']['tests']} == {'one', 'two', 'three'}
+        assert shown['data'] == browser_index(m.inventory(tmp_path, reports, tmp_path / 'ci'))
+        damaged.write_bytes(b'damaged')
+        shown = json.loads(view.index())
+    assert {t['name'] for t in shown['data']['tests']} == {'one', 'three'}
+    assert shown['warnings'] == ['Unreadable shared history bundle: ' + damaged.name]
+
+
+def test_a_renamed_machine_is_shown_without_reading_its_reports_again(tmp_path):
+    reports = tmp_path / '.cedar/reports'
+    s.machine(tmp_path, 'Old')
+    run = m.make_run('one', 'cedar-workspace', '2026-11-02', [{'name': 'works', 'suite': 'Browser', 'status': 'passed'}],
+                     origin='CLI', outcome='passed')
+    s.save(reports / 'test-monitor/runs/one.json', run)
+    view = HistoryView(tmp_path, reports, tmp_path / 'ci')
+    assert [machine['label'] for machine in json.loads(view.index())['data']['machines']] == ['Old']
+    s.machine(tmp_path, 'New')
+    with patch.object(m, 'load_runs', side_effect=AssertionError('reparsed sources')):
+        result = json.loads(view.index())
+    assert [machine['label'] for machine in result['data']['machines']] == ['New']
+    [test] = result['data']['tests']
+    assert view.evidence(result['version'], test['id'])['latest']['machine']['label'] == 'New'
+
+
+def test_a_credential_in_a_local_run_never_reaches_the_cache(tmp_path):
+    reports = tmp_path / '.cedar/reports'
+    run = m.make_run('one', 'cedar-workspace', '2026-11-02', [{'name': 'works', 'suite': 'Browser', 'status': 'passed'}],
+                     origin='CLI', outcome='passed', source={'access_token': 'hunter2'})
+    s.save(reports / 'test-monitor/runs/one.json', run)
+    view = HistoryView(tmp_path, reports, tmp_path / 'ci')
+    assert b'hunter2' not in view.index()
+    [stored] = view.disk.local_runs()
+    assert stored['source'] == {'access_token': '[redacted]'}
