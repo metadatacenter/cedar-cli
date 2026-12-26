@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from contextvars import copy_context
 import datetime as dt
 import fcntl
+import itertools
 import os
 import platform
 import re
-import json
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,9 +20,11 @@ from org.metadatacenter.local_ci import containers, evidence
 from org.metadatacenter.local_ci.coverage import (
     RepositoryCoverage, repository_coverage, runs_in_linux)
 from org.metadatacenter.local_ci.errors import LocalCIError
-from org.metadatacenter.local_ci.executor import JobRunner, JobResult, base_environment
+from org.metadatacenter.local_ci.executor import (
+    JobResult, JobRunner, ancestor_results, base_environment, job_outcome)
 from org.metadatacenter.local_ci.registry import Registry, load_registry
 from org.metadatacenter.local_ci.workflows import git
+from org.metadatacenter.util import atomic_file
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -90,7 +93,8 @@ def toolchain_environment(source: dict) -> tuple[dict, list[str]]:
     return environment, notes
 
 
-def _versions(environment: dict) -> dict:
+def _versions(environment: dict, *, tools: bool = True) -> dict:
+    """What this machine ran the jobs with; without `tools`, only what a run in containers uses."""
     def capture(*command):
         try:
             result = subprocess.run(list(command), text=True, capture_output=True, check=False,
@@ -99,9 +103,29 @@ def _versions(environment: dict) -> dict:
             return ""
         return (result.stdout or result.stderr).strip().splitlines()[0] if (
             result.stdout or result.stderr).strip() else ""
-    return {"node": capture("node", "--version"), "npm": capture("npm", "--version"),
-            "java": capture("java", "-version"), "git": capture("git", "--version"),
+    versions = {"node": capture("node", "--version"), "npm": capture("npm", "--version"),
+                "java": capture("java", "-version")} if tools else {}
+    return {**versions, "git": capture("git", "--version"),
             "os": platform.platform(), "machine": platform.machine()}
+
+
+def _with_called(legs):
+    """Every leg, and every leg of the workflows they call."""
+    for coverage in legs:
+        yield coverage
+        yield from _with_called(coverage.called)
+
+
+def _new_run_directory(runs: Path, name: str) -> Path:
+    """A directory no other run has, also when two runs of one commit start in the same second."""
+    runs.mkdir(parents=True, exist_ok=True)
+    for attempt in itertools.count(1):
+        directory = runs / (name if attempt == 1 else f"{name}-{attempt}")
+        try:
+            directory.mkdir()
+            return directory
+        except FileExistsError:
+            continue
 
 
 def _ordered(legs):
@@ -129,23 +153,13 @@ def _ordered(legs):
     return order
 
 
-def _needs_context(results: dict, coverage) -> dict:
-    context = {}
-    for need in coverage.leg.needs:
-        legs = results.get((coverage.leg.workflow.path, need), [])
-        outcome = "skipped" if legs and all(r.conclusion == "skipped" for r in legs) else (
-            "failure" if any(r.conclusion == "failure" for r in legs) else "success")
-        outputs = {}
-        for result in legs:
-            outputs.update(result.outputs)
-        context[need] = {"result": outcome, "outputs": outputs}
-    return context
-
-
 def _run_legs(job_runner, legs, repository, reporter, parallel) -> list:
     """Every leg once its needs have finished, several at a time, as GitHub schedules them."""
     from concurrent.futures import FIRST_COMPLETED, wait
     ordered = _ordered(legs)
+    needed: dict[str, dict[str, list[str]]] = {}
+    for coverage in ordered:
+        needed.setdefault(coverage.leg.workflow.path, {})[coverage.leg.job_id] = coverage.leg.needs
     totals: dict[tuple, int] = {}
     for coverage in ordered:
         identity = (coverage.leg.workflow.path, coverage.leg.job_id)
@@ -156,13 +170,24 @@ def _run_legs(job_runner, legs, repository, reporter, parallel) -> list:
     running = {}
     with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
         while pending or running:
+            if containers.is_cancelled():
+                pending.clear()
+                if not running:
+                    break
             for index, coverage in list(pending):
                 workflow = coverage.leg.workflow.path
                 if all(len(results.get((workflow, need), [])) == totals.get((workflow, need), 0)
                        for need in coverage.leg.needs):
                     pending.remove((index, coverage))
                     reporter(f"{repository}: {coverage.leg.leg}")
-                    future = pool.submit(job_runner.run, coverage, _needs_context(results, coverage))
+                    finished = {job: job_outcome(done) for (path, job), done in results.items()
+                                if path == workflow}
+                    # A thread starts without the invocation and the cancellation this one carries.
+                    future = pool.submit(
+                        copy_context().run, job_runner.run, coverage,
+                        {need: finished[need] for need in coverage.leg.needs},
+                        ancestors=ancestor_results(coverage.leg.job_id, needed[workflow], {
+                            job: outcome["result"] for job, outcome in finished.items()}))
                     running[future] = (index, coverage)
             if not running:
                 raise LocalCIError("the workflows' needs form a cycle or name a missing job")
@@ -193,19 +218,23 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
     if parallel is None:
         from org.metadatacenter.util.InvocationContext import default_local_ci_parallel
         parallel = default_local_ci_parallel()
-    environment, notes = toolchain_environment(source_environment)
-    for note in notes:
-        reporter(f"Toolchain: {note}")
+    legs = list(_with_called(coverage.legs))
+    # A leg in a container takes its tools from there, so finding this machine's is work for nothing.
+    uses_this_machine = any("steps" in leg.leg.definition and not (leg.config and leg.config.omit)
+                            and not runs_in_linux(leg.leg, leg.config) for leg in legs)
+    environment = dict(source_environment)
+    if uses_this_machine:
+        environment, notes = toolchain_environment(source_environment)
+        for note in notes:
+            reporter(f"Toolchain: {note}")
     clean = base_environment(source_environment, environment)
     from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
     credentials = environment_with_nexus_credentials(dict(source_environment))
     secrets = {name: credentials[name] for name in ("BMIR_NEXUS_USERNAME", "BMIR_NEXUS_PASSWORD")
                if credentials.get(name)}
-    requirements = sorted({requirement for leg in coverage.legs if leg.config
-                           for requirement in leg.config.requires}
-                          | ({"docker"} if any(runs_in_linux(leg.leg, leg.config)
-                                               for leg in coverage.legs) else set()))
-    if "docker" in requirements and not _docker_ready(clean):
+    needs_docker = any("docker" in leg.config.requires or runs_in_linux(leg.leg, leg.config)
+                       for leg in legs if leg.config)
+    if needs_docker and not _docker_ready(clean):
         return RepositoryOutcome(repository, revision, "error",
                                  "its jobs need Docker, and Docker is not running")
     root = cedar_home / repository
@@ -214,16 +243,18 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
     # One directory per run, also for a checkout under a directory such as mcp/.
     run_name = (f"{started.strftime('%Y%m%dT%H%M%SZ')}-{repository.replace('/', '-')}"
                 f"-{revision[:8]}")
-    run_directory = evidence.root(source_environment) / "runs" / run_name
-    run_directory.mkdir(parents=True, exist_ok=True)
+    run_directory = _new_run_directory(evidence.root(source_environment) / "runs", run_name)
     job_runner = JobRunner(
         cedar_home=cedar_home, repository=repository, revision=revision,
         parent=parents[0] if parents else None, run_directory=run_directory, environment=clean,
         secrets=secrets, maven_repository=evidence.root(source_environment) / "maven" / "repository",
         reporter=reporter, branch=registry.branch(repository))
-    exclusions = {leg.config.exclusive for leg in coverage.legs if leg.config and leg.config.exclusive}
+    exclusions = {leg.config.exclusive for leg in legs if leg.config and leg.config.exclusive}
     with exclusive(cedar_home, exclusions):
         finished = _run_legs(job_runner, coverage.legs, repository, reporter, parallel)
+    if containers.is_cancelled():
+        # The legs it stopped failed because of that, which says nothing about the commit.
+        raise LocalCIError("local CI was cancelled")
     failed = [result.leg for result in finished if result.conclusion == "failure"]
     record = {
         "schemaVersion": evidence.SCHEMA_VERSION,
@@ -236,7 +267,7 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
         "registrySha256": registry.digest(repository),
         "statusContext": registry.status_context,
         "inputs": dict(sorted(job_runner.inputs_used.items())),
-        "toolchain": _versions(clean),
+        "toolchain": _versions(clean, tools=uses_this_machine),
         "cedarCliRevision": git(Path(__file__).resolve().parents[3], "rev-parse", "HEAD", check=False).strip(),
         "host": evidence.host(),
         "startedAt": started.isoformat(),
@@ -245,7 +276,7 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
         "jobs": [_with_log_digest(result.as_record()) for result in finished],
     }
     # Keep each execution, including repeated attempts of the same commit.
-    (run_directory / "test-monitor-record.json").write_text(json.dumps(record, indent=2) + "\n")
+    atomic_file.write_json(run_directory / "test-monitor-record.json", record, indent=2)
     path = evidence.write_record(record, source_environment)
     outcome = RepositoryOutcome(repository, revision, "failed" if failed else "passed",
                                 f"{len(finished)} job(s); failed: {', '.join(failed)}" if failed
@@ -273,14 +304,14 @@ def run(cedar_home, repositories: list[str], *, revisions: dict[str, str] | None
         jobs: int = 2, parallel: int | None = None, post: bool = True,
         reporter: Callable[[str], None] = print,
         source_environment: dict | None = None) -> list[RepositoryOutcome]:
-    import os
     cedar_home = Path(cedar_home)
     source_environment = dict(os.environ if source_environment is None else source_environment)
     registry = load_registry(cedar_home)
     revisions = revisions or {}
     plans = []
     outcomes: list[RepositoryOutcome] = []
-    for repository in repositories:
+    # Naming a repository twice asks for one run of it, not for two side by side.
+    for repository in dict.fromkeys(repositories):
         branch = registry.branch(repository)
         try:
             revision = resolve_revision(cedar_home, repository, revisions.get(repository), branch)
@@ -306,12 +337,13 @@ def run(cedar_home, repositories: list[str], *, revisions: dict[str, str] | None
             return run_repository(cedar_home, repository, revision, coverage, registry,
                                   source_environment=source_environment, post=post,
                                   reporter=reporter, **kwargs)
-        except LocalCIError as error:
+        except (LocalCIError, OSError) as error:
             return RepositoryOutcome(repository, revision, "error", str(error))
 
     with containers.cleanup_on_interrupt(reporter=reporter):
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-            outcomes.extend(pool.map(execute, plans))
+            futures = [pool.submit(copy_context().run, execute, plan) for plan in plans]
+            outcomes.extend(future.result() for future in futures)
     return outcomes
 
 

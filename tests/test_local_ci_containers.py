@@ -560,3 +560,110 @@ def test_a_run_that_ends_leaves_a_concurrent_run_s_containers_running():
     assert ["docker", "rm", "--force", "--volumes", "cedar-local-ci-ced-abc"] in removed
     assert containers.active_containers() == ()
     containers.reset_cancellation()
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError, LocalCIError])
+def test_a_container_that_could_not_be_prepared_is_removed_whatever_stopped_it(tmp_path, error):
+    """An interrupt during preparation left the idle container running."""
+    commands = []
+
+    def runner(command, **_kwargs):
+        commands.append(command)
+        if command[:3] == ["docker", "container", "inspect"]:
+            raise error("stopped here")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    containers.reset_cancellation()
+    with pytest.raises((error, LocalCIError)):
+        containers.start(name="cedar-local-ci-r1-prep", image="i", kind="runner", repository="r",
+                         commands=tmp_path / "meta", maven_repository=tmp_path / "m2",
+                         runner_image=None, environment={}, runner=runner)
+    assert commands[-1] == ["docker", "rm", "--force", "--volumes", "cedar-local-ci-r1-prep"]
+    assert containers.active_containers() == ()
+
+
+def test_a_container_docker_made_after_the_run_was_cancelled_is_removed(tmp_path):
+    commands = []
+
+    def runner(command, **_kwargs):
+        commands.append(command)
+        if command[:2] == ["docker", "run"]:
+            containers.request_cancellation()
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    containers.reset_cancellation()
+    try:
+        with pytest.raises(LocalCIError, match="cancelled"):
+            containers.start(name="cedar-local-ci-r1-late", image="i", kind="runner", repository="r",
+                             commands=tmp_path / "meta", maven_repository=tmp_path / "m2",
+                             runner_image=None, environment={}, runner=runner)
+    finally:
+        containers.reset_cancellation()
+    assert commands[-1][:3] == ["docker", "rm", "--force"]
+
+
+def test_an_interrupt_while_the_container_registry_is_locked_does_not_hang():
+    """The handler removed the containers itself, and waited for a lock the main thread held."""
+    import signal
+
+    removed, lines = [], []
+
+    def fake_runner(command, **_kwargs):
+        removed.append(command[-1])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def hung(_signum, _frame):
+        raise AssertionError("the interrupt waited for a lock its own thread holds")
+
+    containers.reset_cancellation()
+    containers.register_active_container("cedar-local-ci-r1-held", {}, runner=fake_runner)
+    previous = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(20)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with containers.cleanup_on_interrupt(reporter=lines.append):
+                with containers._ACTIVE_LOCK:
+                    os.kill(os.getpid(), signal.SIGINT)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+        containers.reset_cancellation()
+    assert removed == ["cedar-local-ci-r1-held"]
+    assert lines == ["Interrupted (SIGINT); stopped 1 container(s): cedar-local-ci-r1-held"]
+
+
+def test_the_loader_deletes_its_file_when_the_step_s_path_holds_no_tools(tmp_path):
+    variables = tmp_path / "variables"
+    containers.write_environment(variables, {"PATH": str(tmp_path / "empty"), "SECRET": "hunter2"})
+    result = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", containers.LOADER, "local-ci",
+                             str(variables), "/bin/sh", "-c", 'echo "$SECRET"'],
+                            text=True, capture_output=True, check=False)
+    assert result.stdout == "hunter2\n", result.stderr
+    assert not variables.exists()
+
+
+@pytest.mark.parametrize("path, kept", [
+    ("out/../out/file.txt", True), ("../outside.txt", False), ("out/../../outside.txt", False),
+    ("/etc/hosts", False),
+])
+def test_an_upload_from_a_container_never_leaves_the_workspace(tmp_path, local_container, path, kept):
+    local_container.leg["slug"] = "leg"
+    where = containers.places("runner", "cedar-sample")
+    work = Path(where.workspace)
+    (work / "out").mkdir(parents=True)
+    (work / "out/file.txt").write_text("kept")
+    (work.parent / "outside.txt").write_text("outside")
+    job_root = tmp_path / "job"
+    (job_root / "tmp").mkdir(parents=True)
+    runner = JobRunner(cedar_home=tmp_path, repository="cedar-sample", revision="a" * 40, parent=None,
+                       run_directory=local_container.run, environment={}, secrets={},
+                       maven_repository=tmp_path / "m2")
+    container = Container("c", "i", "runner", where, "/usr/bin:/bin", {}, runner=local_container.docker.run)
+    log = SimpleNamespace(write=lambda text: None)
+    if kept:
+        runner._container_upload({"name": "a", "path": path}, job_root, where, log, container)
+        assert (runner.artifacts / "a/file.txt").read_text() == "kept"
+    else:
+        with pytest.raises(LocalCIError, match="outside the workspace"):
+            runner._container_upload({"name": "a", "path": path}, job_root, where, log, container)
+    assert not list((job_root / "tmp").iterdir())
