@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import base64
 import fcntl
+from functools import lru_cache
 import gzip
 import hashlib
 import io
@@ -25,7 +26,8 @@ import uuid
 
 from org.metadatacenter import test_monitor as monitor
 from org.metadatacenter.util import atomic_file
-from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
+from org.metadatacenter.util.InvocationContext import invocation_environment
+from org.metadatacenter.util.NexusCredentials import CredentialError, environment_with_nexus_credentials
 from org.metadatacenter.util.redaction import REDACTED, is_credential, redact
 
 NEXUS = 'https://nexus.bmir.stanford.edu'
@@ -89,6 +91,7 @@ def machine(home, label=None):
             if not label or len(label) > 100 or any(ord(c) < 32 for c in label):
                 raise ValueError('Machine label must contain 1–100 printable characters.')
             value['label'] = label
+        value = public_record(value, known_secrets())
         save(root / 'machine.json', value)
     return value
 
@@ -231,46 +234,78 @@ class Nexus:
                 raise ValueError('Nexus did not retain the expected history bundle') from error
 
 
-def public_record(run, secrets=()):
-    """Strip credential-shaped values from diagnostics, commands and source metadata.
+def known_secrets():
+    """Use the resolved CLI profile, including credentials supplied by Maven settings."""
+    try:
+        values = environment_with_nexus_credentials()
+    except CredentialError:
+        # An unreadable settings file must not disable local retention or profile redaction.
+        values = invocation_environment()
+    return [value for key, value in values.items() if isinstance(value, str) and value
+            and (is_credential(key) or (len(value) >= 8 and re.search(r'(?i)(password|secret|token|api_?key)', key)))]
 
-    What leaves this machine is read more strictly than what stays: a word such as password
-    followed by another word counts as a credential even without a separator between them.
-    """
+
+# Protocol keys must survive even a password like "test", which otherwise renames "tests".
+# Reporters may supply additional keys and nested user data.
+_RECORD_FIELDS = frozenset((
+    'run', 'revision', 'observedAt', 'id', 'localId', 'machine', 'label', 'createdAt', 'attribution',
+    'at', 'repository', 'category', 'origin', 'outcome', 'command', 'source', 'diagnostic', 'limitations',
+    'retryOf', 'reportDigests', 'labelledFromTags', 'tests', 'name', 'suite', 'status', 'message',
+    'retry', 'repeat', 'seconds',
+))
+
+
+def record_scrubber(secrets):
+    """Scrub complete records, including reporter extensions and user-supplied mapping keys."""
+    masks = sorted(set(filter(None, secrets)), key=len, reverse=True)
     spaced = re.compile(r"(?i)((?:password|passwd|secret|token|api[-_]?key)\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)")
-    def scrub(value):
+
+    # A history repeats names and suites millions of times. Bound the cache to this operation.
+    @lru_cache(maxsize=8192)
+    def text(value, identity=False):
+        for secret in masks:
+            value = value.replace(secret, REDACTED)
+        value = redact(value)
+        # A title like "token rejects empty input" is prose. Explicit assignments and
+        # known values inside parameterized identities have already been removed.
+        return value if identity else spaced.sub(rf'\1{REDACTED}', value)
+
+    def scrub(value, field=None):
         if isinstance(value, dict):
-            return {key: REDACTED if is_credential(key) else scrub(item) for key,item in value.items()}
-        if isinstance(value, list):
+            result = {}
+            for key, item in value.items():
+                clean_key = key if key in _RECORD_FIELDS or not isinstance(key, str) else text(key, True)
+                result[clean_key] = REDACTED if is_credential(key) else scrub(item, key)
+            return value if result == value else result
+        if isinstance(value, (list, tuple)):
             return [scrub(item) for item in value]
         if isinstance(value, str):
-            for secret in secrets:
-                value = value.replace(secret, REDACTED)
-            return spaced.sub(rf'\1{REDACTED}', redact(value))
+            return text(value, field in ('name', 'suite'))
         return value
-    def scrubbed(case):
-        # A case without a message, as nearly every case is, is unchanged and need not be copied.
-        message = scrub(case['message']) if case.get('message') else None
-        return case if message is None or message == case['message'] else {**case, 'message':message}
-    result = dict(run)
-    for field in ('command', 'diagnostic', 'source', 'limitations'):
-        if field in result:
-            result[field] = scrub(result[field])
-    result['tests'] = [scrubbed(case) for case in run['tests']]
-    return result
+    return scrub
 
 
-def queue_runs(root, runs, host, secrets=()):
-    catalog = read(root / 'published.json', {})
+def public_record(run, secrets=None):
+    return record_scrubber(known_secrets() if secrets is None else secrets)(run)
+
+
+def _bundle(machine_id, records):
+    data = gzip.compress(encoded({'schemaVersion': 1, 'records': records}), mtime=0)
+    asset = 'v1/' + machine_id + '/' + hashlib.sha256(data).hexdigest() + '.json.gz'
+    decode_bundle(data, asset)
+    return asset, data
+
+
+def queue_runs(root, runs, host, secrets=None):
+    scrub = record_scrubber(known_secrets() if secrets is None else secrets)
+    catalog = {scrub(key): revision for key, revision in read(root / 'published.json', {}).items()}
     batch, size = [], 0
 
     def flush():
         nonlocal batch, size
         if not batch:
             return
-        data = gzip.compress(encoded({'schemaVersion': 1, 'records': batch}), mtime=0)
-        path = 'v1/' + host['id'] + '/' + hashlib.sha256(data).hexdigest() + '.json.gz'
-        decode_bundle(data, path)
+        path, data = _bundle(host['id'], batch)
         atomic(root / 'outbox' / path, data)
         for record in batch:
             catalog[record['run']['id']] = record['revision']
@@ -279,7 +314,7 @@ def queue_runs(root, runs, host, secrets=()):
         batch, size = [], 0
 
     for raw in runs:
-        run = public_record(attributed(raw, host), secrets)
+        run = scrub(attributed(raw, host))
         if run['machine']['id'] != host['id']:
             continue
         payload = encoded(run)
@@ -293,6 +328,18 @@ def queue_runs(root, runs, host, secrets=()):
     flush()
 
 
+def _for_upload(asset, data, scrub):
+    # An older worker may have queued records before these secrets were known.
+    # Re-address changed bytes, keeping the old file pending until acknowledged.
+    records = decode_bundle(data, asset)
+    clean = scrub(records)
+    if clean == records:
+        return asset, data
+    for record in clean:
+        record['revision'] = hashlib.sha256(encoded(record['run'])).hexdigest()
+    return _bundle(asset.split('/')[1], clean)
+
+
 def synchronize(home, *, client=None, ci_root=None, download_only=False, wait=False):
     home = Path(home)
     root = home / RELATIVE_ROOT
@@ -301,22 +348,23 @@ def synchronize(home, *, client=None, ci_root=None, download_only=False, wait=Fa
             return {**read(root / 'sync.json', {}), 'busy': True}
         status = {**read(root / 'sync.json', {}), 'lastAttempt': now(), 'uploaded': 0, 'downloaded': 0, 'error': None}
         try:
-            host = machine(home)
+            secrets = known_secrets()
+            scrub = record_scrubber(secrets)
             if not download_only:
+                host = machine(home)
                 runs, _ = monitor.load_runs(home, home / '.cedar/reports', ci_root)
-                values = environment_with_nexus_credentials()
-                secrets = [value for key,value in values.items() if isinstance(value,str) and len(value)>=8
-                           and re.search(r'(?i)(password|secret|token|api_?key)',key)]
                 queue_runs(root, runs, host, secrets)
             client = client or Nexus()
-            for path in sorted((root / 'outbox').glob('v1/*/*.json.gz')):
-                asset = path.relative_to(root / 'outbox').as_posix()
-                data = path.read_bytes()
-                decode_bundle(data, asset)
-                client.put(asset, data)
-                atomic(root / 'shared' / asset, data)
-                path.unlink()
-                status['uploaded'] += 1
+            if not download_only:
+                for path in sorted((root / 'outbox').glob('v1/*/*.json.gz')):
+                    asset = path.relative_to(root / 'outbox').as_posix()
+                    data = path.read_bytes()
+                    asset, data = _for_upload(asset, data, scrub)
+                    client.put(asset, data)
+                    atomic(root / 'shared' / asset, data)
+                    path.unlink()
+                    status['uploaded'] += 1
+            unsafe = False
             for asset in client.assets():
                 if not ASSET.fullmatch(asset):
                     continue
@@ -324,9 +372,15 @@ def synchronize(home, *, client=None, ci_root=None, download_only=False, wait=Fa
                 if intact(path):
                     continue  # A damaged local cache entry is downloaded again.
                 data = client.get(asset)
-                decode_bundle(data, asset)
+                records = decode_bundle(data, asset)
+                if scrub(records) != records:
+                    # An immutable download cannot be edited under its original checksum.
+                    unsafe = True
+                    continue
                 atomic(path, data)
                 status['downloaded'] += 1
+            if unsafe:
+                raise ValueError('Unsafe history bundle')
             status['lastSuccess'] = now()
         except Exception as error:
             # Exception strings can contain server response bodies or URLs; report

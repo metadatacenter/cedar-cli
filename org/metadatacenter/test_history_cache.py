@@ -183,11 +183,11 @@ class DerivedCache:
         return [self._verified_run_row(machine, row)[1] for row in fetched]
 
     def run_position(self, machine, identifier):
-        """The generation position of the newest matching run for a machine filter, or None."""
+        """The unique generation position for this snapshot row key and machine filter."""
         with self.lock:
             row = self.connection.execute(
                 'SELECT ord, id, pos, category, search, body, digest '
-                'FROM run_rows WHERE machine=? AND id=? ORDER BY ord LIMIT 1',
+                'FROM run_rows WHERE machine=? AND id=?',
                 (machine, identifier),
             ).fetchone()
         if row is None:
@@ -267,7 +267,7 @@ class DerivedCache:
             connection.execute('CREATE INDEX test_rows_id ON test_rows (machine, id)')
             connection.execute('CREATE INDEX test_rows_attention ON test_rows (machine, attention, ord)')
             connection.execute('CREATE INDEX test_rows_category ON test_rows (machine, category, ord)')
-            connection.execute('CREATE INDEX run_rows_id ON run_rows (machine, id, ord)')
+            connection.execute('CREATE UNIQUE INDEX run_rows_id ON run_rows (machine, id)')
             connection.commit()
             connection.close()
             connection = None

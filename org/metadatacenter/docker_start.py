@@ -70,7 +70,7 @@ def resolve_train(train, local, prefer_active=False):
     try:
         return DockerTrain.resolve(train)
     except ValueError as error:
-        console.print(f"[red]{escape(str(error))}[/red]")
+        console.print(str(error), style="red", markup=False)
         raise typer.Exit(code=1)
 
 
@@ -161,8 +161,10 @@ def start_frontend(
     ))
 
 
-@app.command("admin", help="Start the four optional admin-tool containers.")
+@app.command("admin", help="Start optional admin tools outside the verified train inventory.")
 def start_admin(detach: bool = DETACH, pull: PullPolicy = PULL,
-                train: str = TRAIN, local: bool = LOCAL):
+                train: str = typer.Option(None, "--train", help=(
+                    "Select locally built admin tags for this train. Requires --pull never. "
+                    "Admin images have no train digests.")), local: bool = LOCAL):
     exit_on_failure(DockerWorker.start_admin(
         detach, pull.value, resolve_train(train, local, prefer_active=True)))

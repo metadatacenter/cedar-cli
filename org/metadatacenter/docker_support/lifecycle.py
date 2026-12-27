@@ -361,7 +361,31 @@ def start_frontend(frontend, detach=False, pull='never', train=None):
 
 
 def start_admin(detach=False, pull='never', train=None):
-    return _individual_start('admin', detach, pull, train)
+    if not train:
+        return _individual_start('admin', detach, pull)
+    # The runbook builds these separately with the train's tag. No train digest exists.
+    if pull != 'never':
+        _output_component.console.print(
+            '[red]Admin images are outside the Docker train. Build locally and use --pull never.[/red]')
+        return 1
+    environment = invocation_environment().copy()
+    environment['CEDAR_DOCKER_VERSION'] = train
+    try:
+        names = DockerImages.resolve('admin')
+        if len(set(names)) != len(_policy_component.STATUS_SERVICE_ORDER['admin']):
+            raise ValueError('Incomplete admin image inventory')
+        for name in names:
+            reference = DockerImages.reference(name, train, environment)
+            inspected, error = _images_component._inspect_image(reference)
+            if not inspected or not inspected.get('Id'):
+                reason = error or 'missing local image ID'
+                raise ValueError(f'Cannot use local admin image {reference}: {reason}')
+    except (OSError, ValueError) as error:
+        _output_component.console.print(str(error), style='red', markup=False)
+        return 1
+    _output_component.console.print(
+        '[yellow]Using local admin images. Their digests are outside train verification.[/yellow]')
+    return compose('admin', 'up', detach, pull, environment=environment)
 
 
 def stop_infrastructure():

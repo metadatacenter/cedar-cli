@@ -18,14 +18,18 @@ async function loadTestEvidence(data,test){
  }
  return testEvidence.get(key);
 }
-async function loadRunEvidence(data,runId){
- if(Array.isArray(data.runs))return data.runs.find(r=>r.id===runId)||null;
- const key=data.version+':'+runId;
+function inlineRunEvidence(runs,key){
+ const matches=runs.filter(r=>(r.runKey??r.id)===key);
+ return matches.length===1?matches[0]:null;
+}
+async function loadRunEvidence(data,runKey){
+ if(Array.isArray(data.runs))return inlineRunEvidence(data.runs,runKey);
+ const key=data.version+':'+runKey;
  if(!testRunEvidence.has(key)){
   const pending=(async()=>{
    testPending++;
    try{
-    const r=await fetch('/api/test-run?version='+encodeURIComponent(data.version)+'&id='+encodeURIComponent(runId));
+    const r=await fetch('/api/test-run?version='+encodeURIComponent(data.version)+'&id='+encodeURIComponent(runKey));
     const body=await r.json();
     if(r.status===400||r.status===404)return null;
     if(!r.ok)throw Object.assign(new Error(body.error||r.statusText),{status:r.status});
@@ -114,6 +118,7 @@ function testNote(){
 }
 async function renderTests(revealSelection=false,retried=false){
  const request=++testRender;
+ testRunLoad++;
  const scroll=$('#test-monitor').scrollTop;
  const d=testData, match=r=>(testCategory==='all'||r.category===testCategory)&&[r.name,r.repository,r.suite,r.command,r.origin].join(' ').toLowerCase().includes(testSearch.toLowerCase());
  const table=(heads,rows)=>`<div class="test-table"><table><thead><tr>${heads.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
@@ -128,13 +133,13 @@ async function renderTests(revealSelection=false,retried=false){
  if(testView==='suites'){
  const cats=d.categories.filter(c=>testCategory==='all'||testCategory===c.name);
  content='<h3>Tests by category</h3><p class="note">Known tests are distinct named test configurations ever recorded. Category counts use each known test’s latest recorded result; dates can differ. Suite rows show the latest execution, which may cover a selected subset. Counts use first attempts; recovered retries are shown in test details. Missing counts are unknown, not zero passes. Search below filters suite rows; category totals cover the selected category.</p>'+table(['Category','Known tests','Ran','Passed','Latest recorded failures','Skipped','Suites without counts','Reused summaries'],cats.map(c=>`<tr><td>${esc(c.name)}</td><td>${c.known}</td><td>${(c.counts.passed||0)+(c.counts.failed||0)}</td><td>${c.counts.passed||0}</td><td>${c.counts.failed||0}</td><td>${c.counts.skipped||0}</td><td>${c.unavailable}</td><td>${c.reused}</td></tr>`));
- content+='<h3>Latest results by suite</h3>'+table(['Suite','Latest outcome','Test counts','Recorded','Machine','Evidence'],d.suites.filter(match).map(s=>`<tr><td>${esc(s.repository)}<br>${esc(s.name)}</td><td>${status(s.outcome)}</td><td>${s.known?counts(s.counts):'Unavailable'}</td><td>${date(s.at)}</td><td>${host(s)}</td><td>${runLink(s.run)}</td></tr>`));
+ content+='<h3>Latest results by suite</h3>'+table(['Suite','Latest outcome','Test counts','Recorded','Machine','Evidence'],d.suites.filter(match).map(s=>`<tr><td>${esc(s.repository)}<br>${esc(s.name)}</td><td>${status(s.outcome)}</td><td>${s.known?counts(s.counts):'Unavailable'}</td><td>${date(s.at)}</td><td>${host(s)}</td><td>${runLink(s.runKey??s.run)}</td></tr>`));
  }else if(testView==='history'){
  let runs=[];
  if(Array.isArray(d.runs)){runs=inlineTestRuns(d,testCategory,testSearch);}
  else{try{runs=await loadTestRuns(d,testCategory,testSearch);}catch(e){if(request!==testRender||testData!==d||!testMode)return;if(e.status===409&&!retried){await openTests(true,false,false,true);return;}$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}
  if(request!==testRender||testData!==d||!testMode)return;
- content=table(['Run','Outcome','Recorded counts','Recorded','Machine','Evidence'],runs.map(r=>`<tr><td>${esc(r.repository)}<br><span class="note">${esc(r.origin)}${r.retryOf?' · linked retry':''}</span></td><td>${status(r.outcome)}</td><td>${Object.keys(r.counts).length?counts(r.counts):'Unavailable'}</td><td>${date(r.at)}</td><td>${host(r)}</td><td>${runLink(r.id)}</td></tr>`));
+ content=table(['Run','Outcome','Recorded counts','Recorded','Machine','Evidence'],runs.map(r=>`<tr><td>${esc(r.repository)}<br><span class="note">${esc(r.origin)}${r.retryOf?' · linked retry':''}</span></td><td>${status(r.outcome)}</td><td>${Object.keys(r.counts).length?counts(r.counts):'Unavailable'}</td><td>${date(r.at)}</td><td>${host(r)}</td><td>${runLink(r.runKey??r.id)}</td></tr>`));
  }else{
  let pageData;
  if(Array.isArray(d.tests)){pageData=inlineTestRows(d,testView,testCategory,testSearch,testPage);}
@@ -148,7 +153,7 @@ async function renderTests(revealSelection=false,retried=false){
  if(!total)content+='<p class="empty">No recorded tests match these filters.</p>';
  let history=[];
  if(selected){try{history=(await loadTestEvidence(d,selected)).history;}catch(e){if(request!==testRender||testData!==d||!testMode)return;if(e.status===409&&!retried){await openTests(true,false,false,true);return;}$('#test-monitor').textContent='Could not read test history: '+e.message;return;}}
- if(selected)content+=`<section class="test-detail" aria-labelledby="test-detail-title"><div class="item-heading"><h2 id="test-detail-title" tabindex="-1">${esc(selected.name)}</h2><span class="item-position">${start+pageRows.indexOf(selected)+1}/${total}</span></div><p>${esc(selected.repository)} · ${esc(selected.suite)}</p><p>${latest(selected)}</p><p>${selected.recovered} recoveries on retry</p>`+table(['Recorded','Machine','Outcome','Source','Failure / evidence'],history.slice(0,40).map(h=>`<tr><td>${date(h.at)}${h.retryOf?'<br>Linked retry':''}</td><td>${host(h)}</td><td>${status(h.status)}</td><td><details><summary>Source identity</summary><pre>${esc(JSON.stringify(h.source,null,2)||'Unavailable')}</pre></details></td><td>${esc(h.message)}${h.attemptRecords?.length>1?`<details><summary>${h.attemptRecords.length} attempts / repeats</summary>${h.attemptRecords.map(a=>`<p>Repeat ${esc((a.repeat||0)+1)}, attempt ${esc((a.retry||0)+1)}: ${status(a.status)} ${esc(a.message)}</p>`).join('')}</details>`:''}<br>${runLink(h.run)}</td></tr>`))+'</section>';
+ if(selected)content+=`<section class="test-detail" aria-labelledby="test-detail-title"><div class="item-heading"><h2 id="test-detail-title" tabindex="-1">${esc(selected.name)}</h2><span class="item-position">${start+pageRows.indexOf(selected)+1}/${total}</span></div><p>${esc(selected.repository)} · ${esc(selected.suite)}</p><p>${latest(selected)}</p><p>${selected.recovered} recoveries on retry</p>`+table(['Recorded','Machine','Outcome','Source','Failure / evidence'],history.slice(0,40).map(h=>`<tr><td>${date(h.at)}${h.retryOf?'<br>Linked retry':''}</td><td>${host(h)}</td><td>${status(h.status)}</td><td><details><summary>Source identity</summary><pre>${esc(JSON.stringify(h.source,null,2)||'Unavailable')}</pre></details></td><td>${esc(h.message)}${h.attemptRecords?.length>1?`<details><summary>${h.attemptRecords.length} attempts / repeats</summary>${h.attemptRecords.map(a=>`<p>Repeat ${esc((a.repeat||0)+1)}, attempt ${esc((a.retry||0)+1)}: ${status(a.status)} ${esc(a.message)}</p>`).join('')}</details>`:''}<br>${runLink(h.runKey??h.run)}</td></tr>`))+'</section>';
  }
  if(request!==testRender||testData!==d||!testMode)return;
  const search=$('#test-search'),selection=search&&document.activeElement===search?[search.selectionStart,search.selectionEnd]:null;
@@ -165,7 +170,7 @@ async function renderTests(revealSelection=false,retried=false){
  $('#test-monitor').querySelectorAll('[data-test-run]').forEach(b=>b.onclick=()=>{
   const runRequest=++testRunLoad;
   if(Array.isArray(d.runs)){
-   const r=d.runs.find(r=>r.id===b.dataset.testRun);
+   const r=inlineRunEvidence(d.runs,b.dataset.testRun);
    $('#test-run-detail').innerHTML=renderRunDetail(r);
    $('#test-run-detail').scrollIntoView({block:'start'});
    return;

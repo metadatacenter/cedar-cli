@@ -99,12 +99,12 @@ def _elapsed(seconds):
 
 def _render_stage_records(records):
     for label, path, state, error in records:
-        color = {'recorded': 'green', 'pending': 'yellow', 'unavailable': 'red'}[state]
+        color = {'verified': 'green', 'recorded': 'green', 'pending': 'yellow', 'unavailable': 'red'}[state]
         _output_component.console.print(f'  {label}: [{color}]{state}[/{color}]')
-        if state == 'recorded':
+        if state in ('verified', 'recorded'):
             _output_component.console.print(f'    {BuildTrain.browse_url(path)}', soft_wrap=True)
         elif error and state == 'unavailable':
-            _output_component.console.print(f'    {error}', soft_wrap=True)
+            _output_component.console.print(f'    {error}', soft_wrap=True, markup=False)
 
 
 # The workflow concludes success a few seconds before the Docker completion record appears on
@@ -128,21 +128,27 @@ def _finishing(workflow):
         ended = dt.datetime.fromisoformat(str(finished).replace('Z', '+00:00'))
     except ValueError:
         return False
+    if ended.tzinfo is None:
+        return False
     # This clock can run behind GitHub's, which puts the end of the workflow in its future.
     age = (dt.datetime.now(dt.timezone.utc) - ended).total_seconds()
     return abs(age) <= COMPLETION_RECORD_GRACE_SECONDS
 
 
-def _render_recovery(version, records, workflow):
+def _render_recovery(version, records, workflow, *, workflow_unavailable=False):
     state = {label: value for label, _path, value, _error in records}
-    active = workflow and workflow.get('status') in {'queued', 'in_progress', 'waiting', 'pending'}
-    if state.get('Docker') == 'recorded':
+    if state.get('Docker') == 'verified':
         _output_component.console.print('[green]Decision: complete; do not resume or abandon this train.[/green]')
         _output_component.console.print(
-            f'Publication: Maven, npm, and all {CORE_IMAGE_COUNT} Docker images are verified.')
+            f'Publication: the completion record verifies all {CORE_IMAGE_COUNT} core Docker image digests.')
         return True
-    if active:
+    if _workflow_component._is_active(workflow):
         _output_component.console.print('[yellow]Decision: still running; do not dispatch another train.[/yellow]')
+        return False
+    if (workflow_unavailable or 'unavailable' in state.values()
+            or state.get('Docker') != 'pending' or state.get('source') not in ('pending', 'recorded')):
+        _output_component.console.print(
+            '[red]Decision: train state is unconfirmed. Recheck status before dispatching or resuming.[/red]')
         return False
     if _finishing(workflow):
         _output_component.console.print(
@@ -155,16 +161,16 @@ def _render_recovery(version, records, workflow):
         _output_component.console.print('Recommended command: cedarcli publish train', soft_wrap=True)
         return False
 
-    verified = [
-        label for label in ('Maven', 'npm model', 'npm CEE', 'npm frontends', 'Docker')
+    recorded = [
+        label for label in ('Maven', 'npm model', 'npm CEE', 'npm frontends')
         if state.get(label) == 'recorded'
     ]
     _output_component.console.print(
         '[yellow]Decision: source state is recorded and publication is incomplete; '
         'resume this ID if the source stays unchanged.[/yellow]'
     )
-    if verified:
-        _output_component.console.print('Verified publication stages: ' + ', '.join(verified))
+    if recorded:
+        _output_component.console.print('Recorded publication stages: ' + ', '.join(recorded))
     else:
         _output_component.console.print(
             'Publication may be partial; no major publication completion is recorded yet.')
@@ -182,10 +188,12 @@ def _render_recovery(version, records, workflow):
 def _render_releasability(version):
     """Whether a completed train can still back a release, asked while the answer can be acted on."""
     try:
-        source = BuildTrain._read(f'trains/{version}.json')
+        source = _workflow_component._read_stage(version, 'source', f'trains/{version}.json')
+        if not isinstance(source.get('repositories'), dict) or not source['repositories']:
+            raise ValueError('this train recorded no source repositories')
         moved, unreadable, captured = _survey_component.releasability_survey(source)
     except ValueError as error:
-        _output_component.console.print(f'Releasable: not checked ({error})')
+        _output_component.console.print(f'Releasable: not checked ({error})', markup=False)
         return
     if moved:
         _output_component.console.print(
@@ -218,14 +226,15 @@ def status(version=None, watch=False):
         _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
 
+    workflow_unavailable = False
     try:
         workflow = _workflow_component._workflow_run(selected)
     except ValueError as error:
         workflow = None
+        workflow_unavailable = True
         _output_component.console.print(f'[yellow]{escape(str(error))}[/yellow]')
 
     progress = None
-    watch_aborted = False
     max_poll_errors = 12
     if workflow:
         run_id = workflow.get('databaseId')
@@ -243,14 +252,13 @@ def status(version=None, watch=False):
                     if not watch or consecutive_errors >= max_poll_errors:
                         raise
                     _output_component.console.print(
-                        f'[yellow]Transient poll error ({consecutive_errors}/{max_poll_errors}): {error}; retrying in 15s[/yellow]',
+                        f'[yellow]Transient poll error ({consecutive_errors}/{max_poll_errors}): '
+                        f'{escape(str(error))}; retrying in 15s[/yellow]',
                         soft_wrap=True,
                     )
                     time.sleep(15)
                     continue
-                if not (watch and progress.get('status') in {
-                    'queued', 'in_progress', 'waiting', 'pending',
-                }):
+                if not (watch and _workflow_component._is_active(progress)):
                     break
                 summary = _workflow_summary(progress)
                 now = time.monotonic()
@@ -260,23 +268,24 @@ def status(version=None, watch=False):
                     _output_component.console.print(
                         f'{summary} | active {detail} | '
                         f'elapsed {_elapsed(now - watch_started)}',
-                        soft_wrap=True,
+                        soft_wrap=True, markup=False,
                     )
                     previous = summary
                     last_report = now
                 time.sleep(10)
             summary = _workflow_summary(progress)
             if summary != previous:
-                _output_component.console.print(summary, soft_wrap=True)
-            _output_component.console.print(f"Workflow: {progress.get('url') or workflow.get('url')}", soft_wrap=True)
+                _output_component.console.print(summary, soft_wrap=True, markup=False)
+            _output_component.console.print(f"Workflow: {progress.get('url') or workflow.get('url')}",
+                                            soft_wrap=True, markup=False)
             failure = _failed_subcheck(progress)
             if failure:
-                _output_component.console.print(f'[red]Failed subcheck: {failure}[/red]')
+                _output_component.console.print(f'Failed subcheck: {failure}', style='red', markup=False)
         except KeyboardInterrupt:
             _output_component.console.print('[yellow]Stopped watching; the workflow is still running.[/yellow]')
             return 130
         except ValueError as error:
-            watch_aborted = watch
+            workflow_unavailable = True
             _output_component.console.print(f'[yellow]{escape(str(error))}[/yellow]')
 
     records = _workflow_component._stage_records(selected)
@@ -286,9 +295,9 @@ def status(version=None, watch=False):
         f'Manifest branch: {BuildTrain.STATE_BROWSE_URL}',
         soft_wrap=True,
     )
-    if _render_recovery(selected, records, progress or workflow):
+    if _render_recovery(selected, records, progress or workflow, workflow_unavailable=workflow_unavailable):
         _render_releasability(selected)
         return 0
-    if watch_aborted:
+    if workflow_unavailable or any(state == 'unavailable' for _, _, state, _ in records):
         return 1
     return int(bool(progress and progress.get('conclusion') in _policy_component.FAILED_CONCLUSIONS))

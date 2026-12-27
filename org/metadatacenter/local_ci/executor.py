@@ -243,7 +243,7 @@ class JobRunner:
     # -- contexts ---------------------------------------------------------------------------
 
     def github_context(self, workspace: str, event_path: str, job_id: str, workflow_name: str) -> dict:
-        before = self.parent or "0" * 40
+        before = self.parent  # push base, never inferred from the commit parent
         return {
             "event_name": "push", "ref": f"refs/heads/{self.branch}", "ref_name": self.branch,
             "ref_type": "branch", "sha": self.revision,
@@ -262,10 +262,13 @@ class JobRunner:
     # -- running ----------------------------------------------------------------------------
 
     def run(self, coverage: LegCoverage, needs: dict, *, ancestors: list[str] | None = None,
-            inputs: dict | None = None, workflow_env: dict | None = None,
-            label: str | None = None) -> JobResult:
+            inputs: dict | None = None, label: str | None = None) -> JobResult:
         """Run one leg. `needs` is the context its expressions read, and `ancestors` the results of
         every job it depends on, which its condition is judged by; by default those of `needs`."""
+        if not coverage.covered or coverage.before != self.parent:
+            raise LocalCIError("job does not have coverage for this push")
+        if any(not self.secrets.get(name) for name in coverage.required_secrets):
+            raise LocalCIError("a secret required by the job is unavailable")
         if ancestors is None:
             ancestors = [need.get("result") for need in needs.values()]
         leg = coverage.leg
@@ -303,8 +306,7 @@ class JobRunner:
         definition = leg.definition
         result = JobResult(leg.leg, "success", 0.0, str(log.path))
         try:
-            document_env = workflow_env if workflow_env is not None else self._env_values(
-                leg.workflow.document.get("env"), context)
+            document_env = self._env_values(leg.workflow.document.get("env"), context)
             context["env"] = dict(document_env)
             if config.omit:
                 result.conclusion = "skipped"
@@ -418,7 +420,6 @@ class JobRunner:
         given = interpolate(coverage.leg.definition.get("with") or {}, context)
         inputs = {name: (spec or {}).get("default") for name, spec in declared.items()}
         inputs.update(given)
-        workflow_env = self._env_values(workflow.document.get("env"), {**context, "inputs": inputs})
         results: list[JobResult] = []
         legs: dict[str, list[JobResult]] = {}
         needed = {child.leg.job_id: child.leg.needs for child in coverage.called}
@@ -436,7 +437,7 @@ class JobRunner:
                     child, {need: finished[need] for need in child.leg.needs},
                     ancestors=ancestor_results(child.leg.job_id, needed, {
                         job_id: outcome["result"] for job_id, outcome in finished.items()}),
-                    inputs=inputs, workflow_env=workflow_env, label=f"{slug}--{child.leg.leg}")
+                    inputs=inputs, label=f"{slug}--{child.leg.leg}")
                 results.append(child_result)
                 legs.setdefault(child.leg.job_id, []).append(child_result)
         return results
@@ -594,18 +595,18 @@ class JobRunner:
         # A secret the workflow substitutes into the command is part of its text.
         script_name = f"step-{uuid.uuid4().hex[:8]}.sh"
         script_file = meta / script_name
-        script_file.touch(mode=0o600)
-        script_file.write_text(script, encoding="utf-8")
-        try:
+        # Register cleanup before the first write, including failures before process launch.
+        with ExitStack() as files:
+            files.callback(script_file.unlink, missing_ok=True)
+            script_file.touch(mode=0o600)
+            script_file.write_text(script, encoding="utf-8")
             return self._run_script(step, context, job_root, where, state, log, deadline, container,
                                     script=script, script_name=script_name, directory=directory, cwd=cwd,
-                                    shell=shell)
-        finally:
-            script_file.unlink(missing_ok=True)
+                                    shell=shell, files=files)
 
     def _run_script(self, step, context, job_root: Path, where: Places, state, log, deadline,
                     container: Container | None, *, script: str, script_name: str, directory: str,
-                    cwd: str, shell: str):
+                    cwd: str, shell: str, files: ExitStack):
         meta = job_root / "meta"
         script_path = f"{where.commands}/{script_name}"
         command = (["bash", "--noprofile", "--norc", "-eo", "pipefail", script_path]
@@ -615,16 +616,17 @@ class JobRunner:
         output_file = meta / output_name
         env_file = meta / "env"
         path_file = meta / "path"
-        for path in (output_file, env_file, path_file):
-            path.write_text("")
+        for path in (output_file, env_file, path_file, meta / "summary.md"):
+            files.callback(path.unlink, missing_ok=True)
+            path.touch(mode=0o600, exist_ok=False)
         environment = self._process_environment(context, state, where, container)
         environment.update({"GITHUB_OUTPUT": f"{where.commands}/{output_name}",
                             "GITHUB_ENV": f"{where.commands}/env",
                             "GITHUB_PATH": f"{where.commands}/path"})
-        variables = None
         if container is not None:
             variables_name = f"variables-{uuid.uuid4().hex[:8]}"
             variables = meta / variables_name
+            files.callback(variables.unlink, missing_ok=True)
             containers.write_environment(variables, environment)
             command = container.command(command, cwd=cwd,
                                         env_file=f"{where.commands}/{variables_name}")
@@ -690,8 +692,6 @@ class JobRunner:
                     log.write(f"Retained {count} structured test reports\n")
             except Exception as error:
                 log.write(f"Structured test report collection failed: {error}\n")
-            if variables is not None:
-                variables.unlink(missing_ok=True)
         if containers.is_cancelled():
             raise LocalCIError("local CI was cancelled")
         if expired.is_set() or remaining <= 0:

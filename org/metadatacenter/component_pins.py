@@ -105,7 +105,7 @@ class ConsumerPlan:
     manifest: str
     lock: str
     current: str | None
-    target: str
+    target: str | None
     restage: tuple[str, ...]
     lock_only: bool = False
 
@@ -123,7 +123,7 @@ class ComponentPlan:
     dist: tuple[str, ...]
     published: str
     head: str
-    target: str
+    target: str | None
     consumers: tuple[ConsumerPlan, ...]
     published_by: str | None = None
     # Followed from the package its CI published for its develop head, rather than from a
@@ -133,6 +133,12 @@ class ComponentPlan:
     blocked: str | None = None
     # Whether the registry already holds the version this component's head publishes.
     held: bool = False
+    # A release preparation head deliberately has no development publication.
+    release_head: bool = False
+
+    @property
+    def awaiting_ci(self) -> bool:
+        return self.follows_head and bool(self.blocked) and not self.release_head
 
     @property
     def publishes(self) -> bool:
@@ -179,6 +185,10 @@ def advance_component_pins(apply=False, only=None, commit=False, push=False, set
         for passed in range(1, MAX_PASSES + 1):
             plans = plan(Util.cedar_home, only=only)
             _report(plans, apply)
+            if settle and any(item.awaiting_ci for item in plans):
+                plans = _wait_for_ci(Util.cedar_home, None, only, wait_minutes, sleep, clock,
+                                     initial=plans)
+                _report(plans, apply)
             if not any(item.moves for item in plans):
                 break
             if not apply:
@@ -197,10 +207,10 @@ def advance_component_pins(apply=False, only=None, commit=False, push=False, set
             _wait_for_ci(Util.cedar_home, components, only, wait_minutes, sleep, clock)
         else:
             raise ComponentPinError(f"pins still moved after {MAX_PASSES} passes; read the plan")
-        if push:
+        if push and committed - pushed:
             pushed |= _push(Util.cedar_home, sorted(committed - pushed))
     except ComponentPinError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(str(error), style="red", markup=False)
         return 1
     if applied and not commit:
         console.print("\nNothing is committed. Review each repository's diff, then commit and push it.")
@@ -211,29 +221,35 @@ def advance_component_pins(apply=False, only=None, commit=False, push=False, set
     return 0
 
 
-def _wait_for_ci(cedar_home, components, only, wait_minutes, sleep, clock):
+def _wait_for_ci(cedar_home, components, only, wait_minutes, sleep, clock, *, initial=None):
     """Wait until CI has published a package for each followed component's pushed head.
 
     The plan has just succeeded, so one that fails here met a remote or a registry that did not
     answer. The wait asks again rather than abandon a settle half done.
     """
-    deadline = clock() + wait_minutes * 60
+    budget = wait_minutes * 60
+    deadline = clock() + budget
     announced = None
     while True:
         try:
-            reasons = tuple(item.blocked for item in plan(cedar_home, only=only)
-                            if item.repository in components and item.follows_head and item.blocked)
+            plans = initial if initial is not None else plan(cedar_home, only=only)
+            initial = None
+            reasons = tuple(item.blocked for item in plans if item.awaiting_ci
+                            and (components is None or item.repository in components))
         except ComponentPinError as error:
             reasons = (str(error),)
         if not reasons:
-            return
-        if clock() >= deadline:
+            return plans
+        remaining = min(budget, deadline - clock())
+        if remaining <= 0:
             raise ComponentPinError(
                 f"CI has not published after {wait_minutes} minutes: " + "; ".join(reasons))
         if reasons != announced:
-            console.print("Waiting for CI: " + "; ".join(reasons))
+            console.print("Waiting for CI: " + "; ".join(reasons), markup=False)
             announced = reasons
-        sleep(WAIT_POLL_SECONDS)
+        delay = min(WAIT_POLL_SECONDS, remaining)
+        sleep(delay)
+        budget -= delay
 
 
 # Planning
@@ -369,8 +385,9 @@ def plan(cedar_home, only=None):
         published_by = item.get("publishedBy")
         blocked = None
         held = False
+        release_head = False
         if item.get("followsHead"):
-            target, blocked = _ci_head_version(cedar_home, item)
+            target, blocked, release_head = _ci_head_version(cedar_home, item)
         elif published_by:
             target = _reference_version(cedar_home, item)
         else:
@@ -395,6 +412,7 @@ def plan(cedar_home, only=None):
             follows_head=bool(item.get("followsHead")),
             blocked=blocked,
             held=held,
+            release_head=release_head,
         ))
     return plans
 
@@ -490,13 +508,13 @@ def _ci_head_version(cedar_home, item):
         raise ComponentPinError(f"{directory.name}'s committed {manifest} declares no version")
     if "-dev." not in version:
         return None, (f"develop carries the release version {version}, "
-                      "from which its CI publishes no development package")
+                      "from which its CI publishes no development package"), True
     date = _commit_date(directory, "origin/develop")
     sha = _git_checked(directory, ["rev-parse", f"--short={CI_SHA_LENGTH}", "origin/develop"])
     target = f"{version.split('-')[0]}-dev.{date}.{commit_identifier(sha)}"
     if not _registry_holds(item["registry"], item["publishedName"], target):
-        return None, f"{target} is not in the registry yet; its CI run on {sha} publishes it"
-    return target, None
+        return None, f"{target} is not in the registry yet; its CI run on {sha} publishes it", False
+    return target, None, False
 
 
 def _registry_holds(registry, package, version):

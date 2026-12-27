@@ -298,4 +298,3 @@ def synchronize(home, *, client=None, download_only=False):
         status['pending'] = sum(1 for _ in (folder / 'sharing/outbox').glob('review-v1/*/*.json.gz'))
         transport.save(folder / 'sharing/status.json', status)
         return status
-

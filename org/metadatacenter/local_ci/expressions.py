@@ -483,13 +483,24 @@ def expressions_in(value) -> list[str]:
     return []
 
 
-def referenced_contexts(text: str) -> set[str]:
+def referenced_contexts(text: str, *, full: bool = False) -> set[str]:
     """What an expression reads of each context: `secrets.TOKEN` for one property, however it is
     written; `secrets.*` for one chosen by another value; `secrets` for the context as a whole."""
     references = set()
 
     def visit(node):
-        if isinstance(node, _Member) and isinstance(node.base, _Context):
+        if full and isinstance(node, _Member):
+            path = []
+            while isinstance(node, _Member):
+                visit(node.key)
+                key = node.key.value if isinstance(node.key, _Literal) else None
+                path.append(key if isinstance(key, str) and "." not in key else "*")
+                node = node.base
+            if isinstance(node, _Context):
+                references.add(".".join([node.name, *reversed(path)]))
+            else:
+                visit(node)
+        elif isinstance(node, _Member) and isinstance(node.base, _Context):
             named = isinstance(node.key, _Literal) and isinstance(node.key.value, str)
             references.add(f"{node.base.name}.{node.key.value if named else '*'}")
             visit(node.key)

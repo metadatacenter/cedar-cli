@@ -160,7 +160,7 @@ def test_a_changed_file_whose_name_is_not_ascii_still_meets_the_filters(tmp_path
         git(tmp_path, "add", "-A")
         git(tmp_path, "-c", "user.email=ci@example.org", "-c", "user.name=CI", "commit", "-q", "-m", name)
 
-    [changed] = changed_files(tmp_path, "HEAD")
+    [changed] = changed_files(tmp_path, "HEAD", git(tmp_path, "rev-parse", "HEAD^"))
 
     assert changed.startswith("docs/") and changed.endswith(".md") and '"' not in changed
 
@@ -323,7 +323,9 @@ test "$BASELINE_REF" = "$(git rev-parse HEAD^)"
 echo "answer=42" >> "$GITHUB_OUTPUT"
 echo "LATER=from-env-file" >> "$GITHUB_ENV" """}}
     path.write_text(json.dumps(registry))
+    base = git(repository, "rev-parse", "HEAD^")
     [outcome] = run(home, ["cedar-sample"], post=False, reporter=lambda line: None,
+                    push_bases={"cedar-sample": base},
                     revisions={"cedar-sample": "HEAD"}, source_environment=_environment(tmp_path))
     assert outcome.state == "passed", outcome.detail
 
@@ -580,7 +582,8 @@ class FakeGh:
 
 def test_a_run_posts_its_verdict_as_a_commit_status():
     gh = FakeGh()
-    record = {"repository": "cedar-sample", "revision": "a" * 40, "conclusion": "success",
+    record = {"schemaVersion": evidence.SCHEMA_VERSION, "pushBefore": None, "covered": True,
+              "repository": "cedar-sample", "revision": "a" * 40, "conclusion": "success",
               "host": "workstation", "registrySha256": "b" * 64,
               "jobs": [{"seconds": 120}, {"seconds": 60}]}
     posted = evidence.post_status(record, "cedar/local-ci", runner=gh)
@@ -616,7 +619,8 @@ def test_an_unreadable_status_answer_is_no_answer_rather_than_a_crash(tmp_path, 
 
 def test_a_record_made_under_another_registry_entry_answers_for_nothing(tmp_path):
     environment = {"CEDAR_LOCAL_CI_DIR": str(tmp_path)}
-    record = {"schemaVersion": 1, "repository": "r", "revision": "d" * 40, "tree": "e" * 40,
+    record = {"schemaVersion": evidence.SCHEMA_VERSION, "pushBefore": None,
+              "repository": "r", "revision": "d" * 40, "tree": "e" * 40,
               "conclusion": "success", "covered": True, "registrySha256": "old", "jobs": []}
     evidence.write_record(record, environment)
     answer = evidence.ledger_verdict(tmp_path, "r", "d" * 40, "new", environment)
@@ -625,9 +629,10 @@ def test_a_record_made_under_another_registry_entry_answers_for_nothing(tmp_path
 
 def _passing_record(tmp_path, registry, **changes):
     environment = {"CEDAR_LOCAL_CI_DIR": str(tmp_path)}
-    record = {"schemaVersion": 1, "repository": "r", "revision": "d" * 40, "tree": "e" * 40,
+    record = {"schemaVersion": evidence.SCHEMA_VERSION, "pushBefore": None,
+              "repository": "r", "revision": "d" * 40, "tree": "e" * 40,
               "conclusion": "success", "covered": True, "registrySha256": registry.digest("r"),
-              "jobs": [{"seconds": 60}], **changes}
+              "jobs": [{"seconds": 60, "conclusion": "success"}], **changes}
     evidence.write_record(record, environment)
     return environment
 
@@ -648,14 +653,15 @@ def test_a_passing_record_without_a_status_is_published(tmp_path):
 def test_a_status_github_already_holds_is_not_posted_again(tmp_path):
     environment = _passing_record(tmp_path, PUBLISHING_REGISTRY)
     held = {"context": "cedar/local-ci", "state": "success", "updated_at": "2026-11-10T10:00:00Z",
-            "description": evidence.status_description({"registrySha256": PUBLISHING_REGISTRY.digest("r")})}
+            "description": evidence.status_description(evidence.read_record("r", "d" * 40, environment))}
     gh = FakeGh([held])
     assert evidence.publish_record(
         tmp_path, "r", "d" * 40, PUBLISHING_REGISTRY, gh, environment) is None
     assert all("--method" not in command for command in gh.calls)
 
     # One posted under an earlier registry entry answers nothing now, so this record replaces it.
-    gh = FakeGh([{**held, "description": evidence.status_description({"registrySha256": "0" * 64})}])
+    gh = FakeGh([{**held, "description": evidence.status_description(
+        {**evidence.read_record("r", "d" * 40, environment), "registrySha256": "0" * 64})}])
     assert evidence.publish_record(
         tmp_path, "r", "d" * 40, PUBLISHING_REGISTRY, gh, environment)["state"] == "success"
 
@@ -675,7 +681,7 @@ def test_a_status_posted_under_an_earlier_registry_entry_answers_for_nothing(tmp
 def test_a_release_attestation_names_no_registry_entry_and_still_answers(tmp_path):
     """It says that a commit moves only versions on top of a verified tree, whatever the registry holds."""
     gh = FakeGh([{"context": "cedar/local-ci", "state": "success", "updated_at": "2026-11-10T10:00:00Z",
-                  "description": "mechanical 3.0.14-SNAPSHOT advance; verified via local cedar-project"}])
+                  "description": "release-v2 " + "d" * 40 + " mechanical 3.0.14-SNAPSHOT advance; verified via local cedar-project"}])
     answer = evidence.verdict(tmp_path, "r", "d" * 40, registry=PUBLISHING_REGISTRY, runner=gh,
                               environment={"CEDAR_LOCAL_CI_DIR": str(tmp_path)})
     assert answer.green and answer.source == "status"
@@ -870,8 +876,9 @@ def test_a_status_is_posted_on_the_repository_github_names():
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, "{}", "")
 
-    post_status({"repository": "mcp/cedar-sample-mcp", "revision": "a" * 40, "conclusion": "success",
-                 "jobs": []}, "cedar/local-ci", runner=runner)
+    post_status({"schemaVersion": evidence.SCHEMA_VERSION, "pushBefore": None, "covered": True,
+                 "repository": "mcp/cedar-sample-mcp", "revision": "a" * 40, "conclusion": "success",
+                 "jobs": [{"conclusion": "success"}]}, "cedar/local-ci", runner=runner)
     assert commands[0][4] == f"repos/metadatacenter/cedar-sample-mcp/statuses/{'a' * 40}"
 
 

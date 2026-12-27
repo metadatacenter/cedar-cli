@@ -234,14 +234,22 @@ def promote(stage, directory):
         try:
             os.rename(incoming, directory)
         except OSError:
-            # Another build may have stored the same entry in the gap, and it serves as well.
+            # Another build may have stored the same entry in the gap.
             if not directory.is_dir():
-                if retired.is_dir():
-                    os.rename(retired, directory)
                 raise
+    except BaseException as failure:
+        # An interrupt can arrive even as the retirement rename returns. Never
+        # discard the backup if restoring it also fails.
+        if retired.is_dir() and not directory.is_dir():
+            try:
+                os.rename(retired, directory)
+            except OSError as rollback:
+                raise failure from rollback
+        raise
     finally:
         shutil.rmtree(incoming, ignore_errors=True)
-        shutil.rmtree(retired, ignore_errors=True)
+        if directory.is_dir():
+            shutil.rmtree(retired, ignore_errors=True)
 
 
 def publish(config):

@@ -30,8 +30,8 @@ def _status(description: str, state: str = "success"):
 
 def test_a_published_answer_counts_only_under_the_present_registry_entry(home):
     digest = load_registry(home).digest("cedar-a")
-    present = _status(f"2 job(s) passed locally in 3 min; registry {digest[:8]}")
-    earlier = _status("2 job(s) passed locally in 3 min; registry 00000000")
+    present = _status(f"2 job(s) passed locally in 3 min; registry {digest[:8]}; push all")
+    earlier = _status("2 job(s) passed locally in 3 min; registry 00000000; push all")
 
     assert gates.published_answer(home, "cedar-a", COMMIT, runner=present).green
     assert gates.published_answer(home, "cedar-a", COMMIT, runner=earlier).state == "none"
@@ -70,8 +70,8 @@ def test_running_here_starts_from_the_invocation_s_environment(covered, monkeypa
 def test_running_here_reuses_a_passing_record_of_the_commit(covered, monkeypatch):
     environment = {"CEDAR_LOCAL_CI_DIR": str(covered / "evidence")}
     path = evidence.write_record({
-        "schemaVersion": 1, "repository": "cedar-a", "revision": COMMIT, "tree": "b" * 40,
-        "conclusion": "success", "covered": True, "jobs": [],
+        "schemaVersion": evidence.SCHEMA_VERSION, "pushBefore": None, "repository": "cedar-a", "revision": COMMIT, "tree": "b" * 40,
+        "conclusion": "success", "covered": True, "jobs": [{"conclusion": "success"}],
         "registrySha256": load_registry(covered).digest("cedar-a")}, environment)
     monkeypatch.setattr(evidence, "publish_record", lambda *args, **kwargs: None)
     monkeypatch.setattr(run, "run", lambda *args, **kwargs: pytest.fail("the commit ran again"))

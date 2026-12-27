@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from org.metadatacenter.release_support import archives, node_provision
+from org.metadatacenter.release_support import node_provision
+from tests.archive_fixtures import tarfile_without_data_filter
 from org.metadatacenter.release_support.node_provision import (
     NodeProvisionError,
     node_platform,
@@ -91,7 +92,7 @@ class NodeProvisionTest(unittest.TestCase):
         # Python 3.10.11, the macOS CI baseline, has no extractall(filter=...).
         body = archive()
         with tempfile.TemporaryDirectory() as home, pinned(body), \
-                patch.object(archives, "HAS_DATA_FILTER", False):
+                tarfile_without_data_filter():
             bin_dir = provision_node(home, system="Darwin", machine="arm64", fetch=Fetcher(body))
             self.assertTrue(os.access(bin_dir / "node", os.X_OK))
             self.assertEqual("../lib/node_modules/npm/bin/npm-cli.js", os.readlink(bin_dir / "npm"))
@@ -104,7 +105,7 @@ class NodeProvisionTest(unittest.TestCase):
             tar.addfile(link)
         body = buffer.getvalue()
         with tempfile.TemporaryDirectory() as home, pinned(body), \
-                patch.object(archives, "HAS_DATA_FILTER", False):
+                tarfile_without_data_filter():
             with self.assertRaisesRegex(NodeProvisionError, "leaves its destination"):
                 provision_node(home, system="Darwin", machine="arm64", fetch=Fetcher(body))
             self.assertEqual([], list((Path(home) / ".cedar" / "toolchains").iterdir()))

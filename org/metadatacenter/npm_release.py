@@ -287,6 +287,12 @@ def abandon(reason: str = typer.Option(..., "--reason", help="Why this run canno
             if unfinished:
                 raise NpmReleaseError(
                     f"{', '.join(unfinished)} already merged to main; resume the run rather than abandon it")
+            uncertain = [record for record in run["packages"] if NpmReleaseRoute.merge_uncertain(record)]
+            if uncertain:
+                home, tools = _context()
+                route = _route(home, tools, state)
+                for record in uncertain:
+                    route.require_unmerged(record)
             released = [record["package"] for record in run["packages"] if ABANDONABLE_BEFORE in record["completed"]]
             run["abandonment"] = {"reason": reason, "at": now(), "released": released}
             state.conclude(run, "abandoned")

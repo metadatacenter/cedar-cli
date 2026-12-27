@@ -19,12 +19,13 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from org.metadatacenter.github_ci import push_before
 from org.metadatacenter.local_ci import containers
 from org.metadatacenter.local_ci.errors import LocalCIError
 from org.metadatacenter.local_ci.expressions import (
     UnsupportedExpression, condition_expression, evaluate, expressions_in, interpolate,
     referenced_contexts, truthy, uses_status_function)
-from org.metadatacenter.local_ci.registry import JobConfig, Registry
+from org.metadatacenter.local_ci.registry import JobConfig, Registry, github_name
 from org.metadatacenter.local_ci.workflows import (
     JobLeg, Workflow, changed_files, git, job_legs, load_document, step_key, triggered_by_push,
     workflows_at)
@@ -40,8 +41,9 @@ CONTEXTS = frozenset({"github", "env", "matrix", "steps", "needs", "inputs", "ru
                       "secrets"})
 GITHUB_PROPERTIES = frozenset({
     "event_name", "ref", "ref_name", "ref_type", "sha", "repository", "repository_owner",
-    "workspace", "event", "run_id", "run_number", "run_attempt", "server_url", "api_url", "actor",
-    "base_ref", "head_ref", "job", "workflow", "action", "triggering_actor", "event_path",
+    "workspace", "server_url", "api_url", "base_ref", "head_ref", "job", "workflow",
+    "event.after", "event.ref", "event.head_commit.id", "event.repository.full_name",
+    "event.repository.name", "event.pull_request.base.sha", "event.before",
 })
 REQUIREMENTS = frozenset({"docker"})
 SHELLS = frozenset({None, "bash", "sh"})
@@ -65,6 +67,8 @@ class LegCoverage:
     problems: list[str] = field(default_factory=list)
     called: list["LegCoverage"] = field(default_factory=list)
     called_workflow: tuple | None = None
+    before: str | None = None
+    required_secrets: set[str] = field(default_factory=set)
 
     @property
     def covered(self) -> bool:
@@ -81,6 +85,7 @@ class RepositoryCoverage:
     revision: str
     legs: list[LegCoverage]
     problems: list[str] = field(default_factory=list)
+    before: str | None = None
 
     @property
     def runs_ci(self) -> bool:
@@ -159,19 +164,6 @@ def never_runs(step: dict, leg: JobLeg, runner: dict | None) -> bool:
         return False
 
 
-def _runner_condition_problems(step: dict, label: str, hosted: dict | None, linux: bool) -> list[str]:
-    """What the step's condition reads of the runner that is not the same here as on GitHub."""
-    try:
-        references = referenced_contexts(condition_expression(step["if"]))
-    except (KeyError, UnsupportedExpression):
-        return []  # No condition, or one `_condition_problems` reports.
-    here = local_runner(linux)
-    return [f"{label} runs only on some systems, and its condition reads runner.{name}, which is "
-            f"{hosted[name]} on GitHub and {here[name]} here"
-            for name in sorted(here) if hosted and hosted[name] != here[name]
-            and references & {"runner", "runner.*", f"runner.{name}"}]
-
-
 def runs_in_linux(leg: JobLeg, config: JobConfig | None) -> bool:
     """Whether local CI runs the leg in a Linux container: its own, or the runner image."""
     if config is None or not config.linux:
@@ -181,40 +173,53 @@ def runs_in_linux(leg: JobLeg, config: JobConfig | None) -> bool:
     return containers.runner_release(containers.runs_on(leg.definition, leg.matrix)) is not None
 
 
-def _reference_problems(expression: str, label: str) -> list[str]:
+def _reference_problems(expression: str, label: str, coverage: LegCoverage) -> list[str]:
     """What one expression reads that local CI does not hold, or cannot tell whether it holds."""
     problems = []
-    for reference in sorted(referenced_contexts(expression)):
+    for reference in sorted(referenced_contexts(expression, full=True)):
         context, _, member = reference.partition(".")
         if context not in CONTEXTS:
             problems.append(f"{label} reads the context {context!r}, which local CI does not have")
-        elif context in ("secrets", "github") and member in ("", "*"):
+        elif context in ("secrets", "github", "runner") and member in ("", "*"):
             problems.append(f"{label} reads {'a computed property of' if member else 'the whole of'} the "
                             f"context {context!r}, of which local CI holds only a part")
         elif context == "secrets" and member not in SECRETS:
             problems.append(f"{label} reads the secret {member}, which local CI does not hold")
+        elif context == "secrets":
+            coverage.required_secrets.add(member)
+        elif context == "runner":
+            leg = coverage.leg
+            hosted = github_runner(containers.runs_on(leg.definition, leg.matrix))
+            here = local_runner(runs_in_linux(leg, coverage.config))
+            if member not in ("temp", "tool_cache") and (
+                    member not in here or not hosted or hosted[member] != here[member]):
+                problems.append(f"{label} reads runner.{member}, which local CI cannot match")
+        elif context == "job" and member != "status":
+            problems.append(f"{label} reads job.{member}, which local CI does not provide")
+        elif context == "github" and member == "event.before" and coverage.before is None:
+            problems.append(f"not covered locally: {label} needs the push base (github.event.before)")
         elif context == "github" and member not in GITHUB_PROPERTIES:
             problems.append(f"{label} reads github.{member}, which local CI does not provide")
     return problems
 
 
-def _expression_problems(value, label: str) -> list[str]:
+def _expression_problems(value, label: str, coverage: LegCoverage) -> list[str]:
     problems = []
     try:
         for expression in expressions_in(value):
             if uses_status_function(expression):
                 raise UnsupportedExpression("a status function is only meaningful in a condition")
-            problems.extend(_reference_problems(expression, label))
+            problems.extend(_reference_problems(expression, label, coverage))
     except UnsupportedExpression as error:
         problems.append(f"{label} has an expression local CI cannot read ({error})")
     return problems
 
 
-def _condition_problems(value, label: str) -> list[str]:
+def _condition_problems(value, label: str, coverage: LegCoverage) -> list[str]:
     if value is None or isinstance(value, bool):
         return []
     try:
-        return _reference_problems(condition_expression(value), label)
+        return _reference_problems(condition_expression(value), label, coverage)
     except UnsupportedExpression as error:
         return [f"{label} has a condition local CI cannot read ({error})"]
 
@@ -223,19 +228,19 @@ def _action(uses: str) -> str:
     return uses.split("@", 1)[0].strip()
 
 
-def step_problems(step: dict, key: str, config: JobConfig, *, leg: JobLeg | None = None,
+def step_problems(step: dict, key: str, coverage: LegCoverage, *,
                   linux: bool = False, default_shell: str | None = None) -> list[str]:
+    config, leg = coverage.config, coverage.leg
     if key in config.skip:
         return []
     label = f"step {key!r}"
     problems = []
     step = config.local_step(key, step)
     action = _action(str(step.get("uses", "")))
-    problems.extend(_condition_problems(step.get("if"), label))
     # Local CI has nothing to restore or save, so it never reads what a cache action is given. The
     # keys there are the one place the workflows call hashFiles().
     unread = {"if", "with"} if action.startswith("actions/cache") else {"if"}
-    problems.extend(_expression_problems({k: v for k, v in step.items() if k not in unread}, label))
+    problems.extend(_expression_problems({k: v for k, v in step.items() if k not in unread}, label, coverage))
     if "uses" in step:
         if action.startswith("./") or action not in SUPPORTED_ACTIONS:
             problems.append(f"{label} uses {step['uses']}, which local CI does not implement")
@@ -277,6 +282,13 @@ def step_problems(step: dict, key: str, config: JobConfig, *, leg: JobLeg | None
                 problems.append(f"{label} checks out submodules, which local CI does not")
     elif "run" in step:
         script = str(step["run"])
+        # The event file is only a projection. A shell reading arbitrary fields cannot
+        # be checked like an expression. Runner variables must agree just as expressions do.
+        if re.search(r"\bGITHUB_EVENT_PATH\b", script):
+            problems.append(f"{label} reads the incomplete push event file")
+        for member in ("os", "arch"):
+            if re.search(rf"\bRUNNER_{member.upper()}\b", script):
+                problems.extend(_reference_problems(f"runner.{member}", label, coverage))
         shell = step.get("shell") or default_shell
         if shell not in SHELLS:
             problems.append(f"{label} runs under the shell {shell!r}, which local CI does not")
@@ -291,8 +303,8 @@ def step_problems(step: dict, key: str, config: JobConfig, *, leg: JobLeg | None
 
 
 def leg_coverage(cedar_home: Path, repository: str, leg: JobLeg, config: JobConfig | None,
-                 *, depth: int = 0) -> LegCoverage:
-    coverage = LegCoverage(leg, config)
+                 *, depth: int = 0, before: str | None = None) -> LegCoverage:
+    coverage = LegCoverage(leg, config, before=before)
     if config is None:
         coverage.problems.append(f"the local CI registry names no job {leg.key} for {repository}")
         return coverage
@@ -311,16 +323,33 @@ def leg_coverage(cedar_home: Path, repository: str, leg: JobLeg, config: JobConf
     for requirement in config.requires:
         if requirement not in REQUIREMENTS:
             coverage.problems.append(f"the registry requires {requirement!r}, which local CI cannot provide")
-    coverage.problems.extend(linux_problems(leg, config))
+    coverage.problems.extend(linux_problems(leg, config, coverage))
     linux = runs_in_linux(leg, config)
     if definition.get("services"):
         coverage.problems.append("the job needs service containers, which local CI does not provide yet")
-    coverage.problems.extend(_condition_problems(definition.get("if"), "the job condition"))
+    try:
+        if expressions_in(leg.matrix):
+            coverage.problems.append("a matrix with computed values requires GitHub")
+        if depth:
+            triggers = leg.workflow.document.get("on")
+            call = (triggers.get("workflow_call") or {}) if isinstance(triggers, dict) else {}
+            if expressions_in(call.get("inputs")):
+                coverage.problems.append("computed defaults in reusable workflow inputs require GitHub")
+    except UnsupportedExpression as error:
+        coverage.problems.append(f"cannot read the job's inputs ({error})")
+    for name in ("env", "defaults"):
+        coverage.problems.extend(_expression_problems(
+            leg.workflow.document.get(name), f"the workflow's {name}", coverage))
+    if definition.get("continue-on-error", False) is not False:
+        coverage.problems.append("job-level continue-on-error requires GitHub")
+    coverage.problems.extend(_condition_problems(definition.get("if"), "the job condition", coverage))
     for name in ("env", "outputs", "defaults", "timeout-minutes", "continue-on-error"):
         if name in definition:
-            coverage.problems.extend(_expression_problems(definition[name], f"the job's {name}"))
+            coverage.problems.extend(_expression_problems(definition[name], f"the job's {name}", coverage))
     if "uses" in definition:
-        coverage.problems.extend(_expression_problems(definition.get("with") or {}, "the call's inputs"))
+        coverage.problems.extend(_expression_problems(definition.get("with") or {}, "the call's inputs", coverage))
+        if definition.get("secrets"):
+            coverage.problems.append("passing secrets to a reusable workflow requires GitHub")
         match = REUSABLE.match(str(definition["uses"]).strip())
         if not match:
             coverage.problems.append(f"the job calls {definition['uses']}, which local CI cannot resolve")
@@ -343,7 +372,7 @@ def leg_coverage(cedar_home: Path, repository: str, leg: JobLeg, config: JobConf
         coverage.called_workflow = (match.group("repository"), revision, called)
         for child in job_legs(called):
             coverage.called.append(leg_coverage(
-                cedar_home, repository, child, config.for_called(child.job_id), depth=depth + 1))
+                cedar_home, repository, child, config.for_called(child.job_id), depth=depth + 1, before=before))
         return coverage
     steps = definition.get("steps")
     if not isinstance(steps, list) or not steps:
@@ -360,13 +389,19 @@ def leg_coverage(cedar_home: Path, repository: str, leg: JobLeg, config: JobConf
         if not isinstance(step, dict):
             coverage.problems.append(f"step {index + 1} is not a mapping")
             continue
-        if keys[index] not in config.skip:
-            coverage.problems.extend(
-                _runner_condition_problems(step, f"step {keys[index]!r}", hosted, linux))
-        if never_runs(step, leg, hosted):
+        if keys[index] in config.skip:
             continue
-        coverage.problems.extend(step_problems(step, keys[index], config, leg=leg, linux=linux,
+        label = f"step {keys[index]!r}"
+        coverage.problems.extend(_condition_problems(step.get("if"), label, coverage))
+        if never_runs(step, leg, hosted):
+            # The runner evaluates env before the condition, even for a skipped step.
+            local = config.local_step(keys[index], step)
+            coverage.problems.extend(_expression_problems(local.get("env"), label, coverage))
+            continue
+        coverage.problems.extend(step_problems(step, keys[index], coverage, linux=linux,
                                                default_shell=default_shell))
+    if depth and coverage.required_secrets:
+        coverage.problems.append("secret access from a reusable workflow requires GitHub")
     return coverage
 
 
@@ -376,7 +411,7 @@ def run_defaults(leg: JobLeg) -> dict:
             **((leg.definition.get("defaults") or {}).get("run") or {})}
 
 
-def linux_problems(leg: JobLeg, config: JobConfig) -> list[str]:
+def linux_problems(leg: JobLeg, config: JobConfig, coverage: LegCoverage) -> list[str]:
     """What keeps local CI from running a leg where the workflow and the registry ask."""
     definition = leg.definition
     own = containers.job_container(definition)
@@ -390,7 +425,7 @@ def linux_problems(leg: JobLeg, config: JobConfig) -> list[str]:
             problems.append(f"the job container sets {', '.join(unknown)}, which local CI does not")
         if not own.get("image"):
             problems.append("the job container names no image")
-        problems.extend(_expression_problems(own, "the job container"))
+        problems.extend(_expression_problems(own, "the job container", coverage))
         return problems
     if "uses" in definition:
         return []  # The jobs of the called workflow name the runners.
@@ -430,7 +465,8 @@ def resolve_ref(repository: Path, ref: str) -> str:
 
 
 def repository_coverage(cedar_home, repository: str, revision: str, registry: Registry,
-                        *, branch: str = "develop") -> RepositoryCoverage:
+                        *, branch: str = "develop", before: str | None = None,
+                        environment=None) -> RepositoryCoverage:
     """What a push of `revision` to `branch` runs in `repository`, and whether local CI covers it."""
     root = Path(cedar_home) / repository
     coverage = RepositoryCoverage(repository, revision, [])
@@ -439,7 +475,14 @@ def repository_coverage(cedar_home, repository: str, revision: str, registry: Re
         return coverage
     try:
         workflows = workflows_at(root, revision)
-        changed = changed_files(root, revision)
+        if before is None:
+            before = push_before(github_name(repository), revision, branch, environment)
+        if before is not None and before != "0" * 40:
+            if (not isinstance(before, str) or not re.fullmatch("[0-9a-f]{40}", before) or before == revision
+                    or not git(root, "rev-parse", "--verify", "-q", f"{before}^{{commit}}", check=False)):
+                before = None
+        coverage.before = before
+        changed = changed_files(root, revision, before)
     except LocalCIError as error:
         coverage.problems.append(str(error))
         return coverage
@@ -457,7 +500,7 @@ def repository_coverage(cedar_home, repository: str, revision: str, registry: Re
             except LocalCIError as error:
                 coverage.problems.append(str(error))
                 continue
-            coverage.legs.append(leg_coverage(cedar_home, repository, leg, config))
+            coverage.legs.append(leg_coverage(cedar_home, repository, leg, config, before=before))
     if coverage.legs and registry.entry(repository) is None:
         coverage.problems.insert(0, f"the local CI registry has no entry for {repository}")
     return coverage

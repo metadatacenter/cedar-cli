@@ -11,7 +11,7 @@ from org.metadatacenter.npm_policy import npm_user_config_findings
 from org.metadatacenter.release_support import packaging as _packaging_component
 from org.metadatacenter.train_support import report_wrapper as _report_wrapper_component
 from org.metadatacenter.release_support.errors import ReleaseError
-from org.metadatacenter.util.BuildTrain import BuildTrain
+from org.metadatacenter.util.BuildTrain import BuildTrain, TrainStateNotFound
 from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
 from org.metadatacenter.util.Util import Util
 from concurrent.futures import ThreadPoolExecutor
@@ -555,9 +555,7 @@ def _preflight(selected, resume, rehearsal=False, *, skip_local_smoke=False):
     try:
         source = BuildTrain._read(source_path)
         source_exists = True
-    except ValueError as error:
-        if 'does not exist' not in str(error):
-            raise
+    except TrainStateNotFound:
         source = None
         source_exists = False
     if resume:

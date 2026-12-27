@@ -1,4 +1,5 @@
 """Extraction on a Python without tarfile's data filter, which the macOS runner's 3.10.11 lacks."""
+from contextlib import nullcontext
 import io
 import os
 import tarfile
@@ -6,6 +7,7 @@ import tarfile
 import pytest
 
 from org.metadatacenter.release_support import archives
+from tests.archive_fixtures import tarfile_without_data_filter
 
 
 def member(name, content=b"", kind=tarfile.REGTYPE, target="", mode=0o644):
@@ -24,15 +26,26 @@ def archive(*members):
 
 @pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.skipif(
     not archives.HAS_DATA_FILTER, reason="this Python has no data filter"))])
-def extract(request, monkeypatch, tmp_path):
-    monkeypatch.setattr(archives, "HAS_DATA_FILTER", request.param)
+def extract(request, tmp_path):
     destination = tmp_path / "outer" / "destination"
     destination.mkdir(parents=True)
 
     def run(*members):
         archives.extract_within(archive(*members), destination)
         return destination
-    return run
+    with nullcontext() if request.param else tarfile_without_data_filter():
+        yield run
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_legacy_extraction_checks_members_without_the_runtime_default(tmp_path):
+    original = getattr(tarfile.TarFile, "extraction_filter", None)
+    with tarfile_without_data_filter():
+        archives.extract_within(archive(member("file", b"data")), tmp_path)
+        with pytest.raises(archives.UnsafeArchive):
+            archives.extract_within(archive(member("../outside", b"data")), tmp_path)
+    assert (tmp_path / "file").read_bytes() == b"data"
+    assert getattr(tarfile.TarFile, "extraction_filter", None) is original
 
 
 def test_an_ordinary_archive_keeps_its_links_and_executable_bits(extract):

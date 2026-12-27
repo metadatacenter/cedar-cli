@@ -8,6 +8,7 @@ its outcome stops the run rather than assume it.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import base64
 import datetime as dt
 import inspect
@@ -19,6 +20,7 @@ import tempfile
 import threading
 
 from org.metadatacenter.github_ci import (
+    release_attestation,
     GREEN_CONCLUSIONS,
     LOCAL_CI_STATUS_CONTEXT,
     TRAIN_WORKFLOW_PATH,
@@ -26,8 +28,9 @@ from org.metadatacenter.github_ci import (
     finished_runs,
     probe_exact_commit,
     run_url,
-    unanswered_workflows,
 )
+from org.metadatacenter.release_support.errors import ReleaseError
+from org.metadatacenter.release_support.follow_through import refresh_baseline_commit
 from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
 from org.metadatacenter.npm_package import (
     NpmPackageError,
@@ -35,6 +38,7 @@ from org.metadatacenter.npm_package import (
     inspect_tarball,
     pack_and_inspect,
 )
+from org.metadatacenter.npm_release_support.attestation import matches_advance
 from org.metadatacenter.npm_release_support.definitions import (
     MODEL_DEV_NAME,
     MODEL_PUBLIC_NAME,
@@ -310,10 +314,18 @@ class NpmReleaseRoute:
                 paths.add(path)
         return paths
 
-    def _tree_of(self, repository: Path, paths: list[str]) -> str:
-        if paths:
-            self.tools.git(repository, "add", "--", *paths)
-        return self.tools.git(repository, "write-tree")
+    def _require_clean(self, repository: Path, commit: str, *, develop=False) -> None:
+        if develop and self.tools.git(repository, "rev-parse", "--abbrev-ref", "HEAD") != "develop":
+            raise NpmReleaseError(f"{repository.name} is no longer on develop")
+        if self.tools.git(repository, "rev-parse", "HEAD") != commit:
+            raise NpmReleaseError(f"{repository.name} HEAD moved from {commit[:8]}")
+        dirty = self._dirty(repository)
+        if dirty:
+            raise NpmReleaseError(f"{repository.name} has uncommitted changes: {', '.join(dirty)}")
+
+    def _install(self, definition: NpmPackage, repository: Path, log: Path) -> None:
+        for directory in definition.installs:
+            self.tools.logged(["npm", "ci"], repository / directory, log)
 
     def _logs(self, run: dict, definition: NpmPackage, name: str) -> Path:
         return self._attempt(run, definition) / "logs" / f"{name}.log"
@@ -325,13 +337,12 @@ class NpmReleaseRoute:
         peeled = values.get(f"{ref}^{{}}")
         return peeled or values.get(ref)
 
-    def _install_model(self, definition: NpmPackage, spec: str, log: Path) -> None:
+    def _install_model(self, repository: Path, definition: NpmPackage, spec: str, log: Path) -> None:
         """Pin the model exactly in every graph that names it, retrying a registry still catching up.
 
         npmjs serves a version a minute or two after its publish returns, so a release of the model
         followed at once by a consumer finds `ETARGET` or `E404` for that long.
         """
-        repository = self.repository(definition)
         for directory in definition.model_manifests:
             cwd = repository if directory == "." else repository / directory
             for attempt, delay in enumerate((*self.registry_delays, None), start=1):
@@ -339,6 +350,8 @@ class NpmReleaseRoute:
                 try:
                     self.tools.logged(["npm", "install", "--save-exact", spec], cwd, log)
                     break
+                except NpmReleaseCancelled:
+                    raise
                 except NpmReleaseError as error:
                     with log.open("rb") as stream:
                         stream.seek(offset)
@@ -349,8 +362,7 @@ class NpmReleaseRoute:
                     self.report(f"  {spec} is not installable yet in {directory}; retrying in {delay:g}s")
                     self.tools.sleep(delay)
 
-    def _model_resolutions(self, definition: NpmPackage) -> list[dict]:
-        repository = self.repository(definition)
+    def _model_resolutions(self, repository: Path, definition: NpmPackage) -> list[dict]:
         resolutions = []
         for directory in definition.model_manifests:
             prefix = repository if directory == "." else repository / directory
@@ -377,14 +389,16 @@ class NpmReleaseRoute:
         from org.metadatacenter.local_ci.gates import run_here
         return run_here(self.home, repository, commit, environment=self.tools.environment)
 
-    def _probe_once(self, repository: str, commit: str):
-        """Probe exact-SHA workflows once with zero indexing retries when supported by `ci_probe`."""
+    def _probe(self, repository: str, commit: str, *, once=False):
         kwargs = {"environment": self.tools.environment, "sleeper": self.tools.sleep}
         try:
-            if "delays" in inspect.signature(self.ci_probe).parameters:
-                kwargs["delays"] = ()
+            parameters = inspect.signature(self.ci_probe).parameters
         except (TypeError, ValueError):
-            pass
+            parameters = {}
+        if once and "delays" in parameters:
+            kwargs["delays"] = ()
+        if "runner" in parameters:
+            kwargs["runner"] = self._gh_command
         return self.ci_probe(repository, commit, **kwargs)
 
     def _inspect_pr_rollup(self, definition: NpmPackage, commit: str, pull_request: int | None) -> tuple[list[dict], bool]:
@@ -440,24 +454,43 @@ class NpmReleaseRoute:
             "pullRequestChecks": len(rollup),
         }
 
+    @staticmethod
+    def _actions_runs(probe, commit: str):
+        """Both GitHub paths need a green develop push and an answer for every cancellation."""
+        known = [run for run in probe.runs if isinstance(run, dict)
+                 and run.get("head_sha") == commit and run.get("path") != TRAIN_WORKFLOW_PATH]
+        active = finished_runs(known)
+
+        def identity(run):
+            return (run.get("workflow_id"), run.get("path"), run.get("event"), run.get("head_branch"))
+
+        def valid(run):
+            workflow, path, event, branch = identity(run)
+            has_workflow = ((type(workflow) is int and workflow > 0)
+                            or (isinstance(path, str) and bool(path.strip())))
+            return (type(run.get("id")) is int and run["id"] > 0 and has_workflow
+                    and isinstance(event, str) and bool(event) and isinstance(branch, str) and bool(branch))
+
+        def replaced(run):
+            return valid(run) and any(valid(other) and identity(other) == identity(run)
+                                      and other["id"] > run["id"] for other in active)
+
+        cancelled = sorted({str(run.get("name") or run.get("path") or "unknown workflow")
+                            for run in known if run not in active and not replaced(run)})
+        push = any(valid(run) and run["event"] == "push" and run["head_branch"] == "develop"
+                   and run.get("status") == "completed" and run.get("conclusion") in GREEN_CONCLUSIONS
+                   for run in active)
+        return active, cancelled, push
+
     def _existing_actions_outcome(self, definition: NpmPackage, commit: str, *,
                                   pull_request: int | None, label: str) -> dict | None:
         """Return finished exact-SHA GitHub Actions evidence if already green, else None."""
         try:
-            probe = self._probe_once(definition.repository, commit)
+            probe = self._probe(definition.repository, commit, once=True)
         except GithubCIProbeError:
             return None
-        runs = [
-            run for run in probe.runs
-            if isinstance(run, dict)
-            and run.get("head_sha") == commit
-            and run.get("path") != TRAIN_WORKFLOW_PATH
-        ]
-        if not runs or unanswered_workflows(runs):
-            return None
-        active = finished_runs(runs)
-        push_runs = [run for run in active if run.get("event") == "push"]
-        if not push_runs:
+        active, cancelled, push = self._actions_runs(probe, commit)
+        if cancelled or not push:
             return None
         if any(
             run.get("status") != "completed" or run.get("conclusion") not in GREEN_CONCLUSIONS
@@ -538,16 +571,10 @@ class NpmReleaseRoute:
         deadline = started + self.ci_timeout_seconds
         while True:
             try:
-                probe = self.ci_probe(definition.repository, commit, environment=self.tools.environment,
-                                      sleeper=self.tools.sleep)
+                probe = self._probe(definition.repository, commit)
             except GithubCIProbeError as error:
                 raise NpmReleaseError(str(error)) from error
-            known = [run for run in probe.runs
-                     if isinstance(run, dict) and run.get("head_sha") == commit
-                     and run.get("path") != TRAIN_WORKFLOW_PATH]
-            # A cancelled run says nothing about the code. Another run of its workflow answers.
-            runs = finished_runs(known)
-            push_runs = [run for run in known if run.get("event") == "push"]
+            runs, cancelled, push = self._actions_runs(probe, commit)
             failed = [run for run in runs if run.get("status") == "completed"
                       and run.get("conclusion") not in GREEN_CONCLUSIONS]
             unstarted = [run for run in failed if github_failed_to_start(
@@ -559,13 +586,12 @@ class NpmReleaseRoute:
                 raise NpmReleaseError(f"{definition.repository} {label} {commit[:8]} failed CI: {detail}")
             self._rerun_unstarted(definition, commit, unstarted, reruns)
             pending = [run for run in runs if run.get("status") != "completed"] + unstarted
-            cancelled = unanswered_workflows(known)
             if cancelled and not pending:
                 raise NpmReleaseWait(
                     f"{definition.repository} CI on {commit[:8]} was cancelled, so it answers nothing for "
                     f"{', '.join(cancelled)}; rerun it on GitHub, then resume")
             rollup, rollup_pending = self._inspect_pr_rollup(definition, commit, pull_request)
-            if push_runs and not cancelled and not pending and not rollup_pending:
+            if push and not cancelled and not pending and not rollup_pending:
                 return self._actions_result(commit, runs, rollup)
             remaining = deadline - self.tools.clock()
             if remaining <= 0:
@@ -579,6 +605,56 @@ class NpmReleaseRoute:
             self.tools.sleep(min(self.ci_poll_seconds, max(1.0, remaining)))
 
     # Re-preparation ---------------------------------------------------------------------------
+
+    @staticmethod
+    def merge_uncertain(record: dict) -> bool:
+        # Older ledgers persist only the in-progress stage before calling gh.
+        return ("merge" not in record["completed"]
+                and (record.get("stage") == "merge" or "mergeAttempt" in record))
+
+    def require_unmerged(self, record: dict) -> None:
+        """An interrupted merge may already have changed main even without stage evidence."""
+        if not self.merge_uncertain(record):
+            return
+        definition = PACKAGES[record["package"]]
+        repository = self.repository(definition)
+        evidence = record.get("evidence", {})
+        number = evidence.get("pull-request", {}).get("number")
+        prepared = evidence.get("commit", {}).get("commit")
+        unknown = NpmReleaseError(
+            f"cannot confirm that {definition.repository} PR #{number} is unmerged; resume the run")
+        if not number or not prepared:
+            raise unknown
+        view = self.tools.gh_json(
+            "pr", "view", str(number), "--repo", definition.github, "--json",
+            "state,mergeCommit,headRefOid,baseRefName,baseRefOid,autoMergeRequest")
+        if not isinstance(view, dict):
+            raise unknown
+        self.tools.git(repository, "fetch", "origin", "main")
+        main = self.tools.git(repository, "rev-parse", "FETCH_HEAD")
+        if not main or main != self._remote_ref(repository, "refs/heads/main"):
+            raise unknown
+        if view.get("state") == "MERGED":
+            merge = view.get("mergeCommit")
+            if not isinstance(merge, dict) or merge.get("oid") != main or view.get("headRefOid") != prepared:
+                raise unknown
+            raise NpmReleaseError(f"{definition.repository} already merged to main at {main[:8]}; resume the run")
+        attempt = record.get("mergeAttempt", {})
+        if (view.get("state") not in ("OPEN", "CLOSED") or view.get("mergeCommit", True) is not None
+                or view.get("autoMergeRequest") or attempt.get("accepted")
+                or view.get("baseRefName") != "main" or view.get("baseRefOid") != main
+                or (attempt.get("base") and attempt["base"] != main)
+                or not view.get("headRefOid") or main == prepared
+                or self.tools.git_result(repository, "merge-base", "--is-ancestor", main, prepared).returncode):
+            raise unknown
+        # A pushed fix may legitimately have advanced the open PR. Verify that exact
+        # descendant on origin before treating the new head as the same preparation.
+        head = view["headRefOid"]
+        if head != prepared:
+            self.tools.git(repository, "fetch", "origin", "develop")
+            if (head != self._remote_ref(repository, "refs/heads/develop")
+                    or self.tools.git_result(repository, "merge-base", "--is-ancestor", prepared, head).returncode):
+                raise unknown
 
     def reprepare(self, run: dict, package: str) -> list[str]:
         """Release a pushed, unmerged package from develop's present head, gated again.
@@ -600,6 +676,7 @@ class NpmReleaseRoute:
             raise NpmReleaseError(f"{package} has not pushed its preparation commit; resume it as it stands")
         if ABANDONABLE_BEFORE in completed:
             raise NpmReleaseError(f"{package} has already merged to main, so its released commit is settled")
+        self.require_unmerged(record)
         repository = self.repository(definition)
         previous = record["evidence"]["commit"]["commit"]
         self.tools.git(repository, "fetch", "origin", "develop")
@@ -626,9 +703,12 @@ class NpmReleaseRoute:
             raise NpmReleaseError(
                 f"develop changed paths the release prepared since {previous[:8]}: {', '.join(touched)}")
         tree = self.tools.git(repository, "rev-parse", f"{remote}^{{tree}}")
-        log = self._run_gate(definition, run, "regate")
+        with self.tools.worktree(repository, remote) as checkout:
+            log = self._run_gate(checkout, definition, run, "regate")
+            self._require_clean(checkout, remote)
         if self._dirty(repository) or self.tools.git(repository, "rev-parse", "HEAD") != remote:
             raise NpmReleaseError(f"the {definition.id} gate changed tracked files at {remote[:8]}")
+        self.require_unmerged(record)  # The gate can take minutes while a merge is still in flight.
         commits = self.tools.git(repository, "log", "--format=%h %s", f"{previous}..{remote}").splitlines()
         evidence = record["evidence"]
         record.setdefault("repreparations", []).append({
@@ -642,6 +722,7 @@ class NpmReleaseRoute:
             evidence.pop(stage, None)
         record["completed"] = [stage for stage in completed if stage not in ("pull-request", "checks")]
         record["stage"] = None
+        record.pop("mergeAttempt", None)
         self._clear_stops(run)
         return [f"{definition.repository}: releases develop {remote[:8]}, gated again, in place of "
                 f"{previous[:8]}"] + [f"  {line}" for line in commits]
@@ -656,21 +737,17 @@ class NpmReleaseRoute:
         if branch != "develop" or head != base:
             raise NpmReleaseError(
                 f"{definition.repository} is at {branch} {head[:8]}, not develop {base[:8]} as planned")
-        allowed = self._allowed_paths(definition)
-        dirty = self._dirty(repository)
-        stray = sorted(set(dirty) - allowed)
-        if stray:
-            raise NpmReleaseError(
-                f"{definition.repository} has changes the release does not make: {', '.join(stray)}")
-        if dirty:
-            # A previous attempt stopped partway. Its edits are the route's own and are redone.
-            self.tools.git(repository, "checkout", "HEAD", "--", *dirty)
+        self._require_clean(repository, base, develop=True)
+        with self.tools.worktree(repository, base) as checkout:
+            return self._prepare_tree(checkout, definition, record, run)
 
+    def _prepare_tree(self, repository: Path, definition: NpmPackage, record: dict, run: dict) -> dict:
+        allowed = self._allowed_paths(definition)
         evidence: dict = {}
         stamp_time = self.tools.local_now()
         log = self._logs(run, definition, "prepare")
         if definition.consumes_model:
-            pins = [resolution["pin"] for resolution in self._model_resolutions(definition)]
+            pins = [resolution["pin"] for resolution in self._model_resolutions(repository, definition)]
             evidence["previousModelPins"] = pins
         self.tools.logged(
             ["npm", "version", record["version"], "--no-git-tag-version", "--allow-same-version"],
@@ -684,8 +761,8 @@ class NpmReleaseRoute:
                     f"{definition.published_manifest} names {published.get('version')} after npm version, "
                     f"not {record['version']}; the repository's version hook did not run")
         if definition.consumes_model:
-            self._install_model(definition, dependency_spec(record["modelVersion"], None), log)
-            resolutions = self._model_resolutions(definition)
+            self._install_model(repository, definition, dependency_spec(record["modelVersion"], None), log)
+            resolutions = self._model_resolutions(repository, definition)
             for resolution in resolutions:
                 if resolution["pin"] != record["modelVersion"] or resolution["version"] != record["modelVersion"]:
                     raise NpmReleaseError(
@@ -714,33 +791,38 @@ class NpmReleaseRoute:
         root = json.loads((repository / "package.json").read_text())
         if root.get("version") != record["version"]:
             raise NpmReleaseError(f"package.json names {root.get('version')}, not {record['version']}")
-        evidence.update({"paths": changed, "stampedAt": stamp_time.isoformat(timespec="minutes")})
+        self.tools.git(repository, "add", "--", *changed)
+        evidence.update({"paths": changed, "stampedAt": stamp_time.isoformat(timespec="minutes"),
+                         "tree": self.tools.git(repository, "write-tree")})
         return evidence
 
     def _gate(self, definition: NpmPackage, record: dict, run: dict) -> dict:
         repository = self.repository(definition)
-        paths = record["evidence"]["prepare"]["paths"]
-        if self.tools.git(repository, "rev-parse", "HEAD") != record["baseCommit"]:
-            raise NpmReleaseError(f"{definition.repository} HEAD moved after the release was prepared")
-        if sorted(self._dirty(repository)) != sorted(paths):
-            raise NpmReleaseError(f"{definition.repository}'s prepared changes are not the ones recorded")
-        tree = self._tree_of(repository, paths)
-        log = self._run_gate(definition, run, "gate")
-        if self._tree_of(repository, paths) != tree or sorted(self._dirty(repository)) != sorted(paths):
-            raise NpmReleaseError(f"the {definition.id} gate changed tracked files; the gated tree is not the prepared one")
+        base = record["baseCommit"]
+        self._require_clean(repository, base, develop=True)
+        prepared = record["evidence"]["prepare"]
+        tree = prepared.get("tree")
+        if not tree or self.tools.git_result(repository, "cat-file", "-e", tree).returncode:
+            # An old preparation recorded paths alone, or Git collected the unreferenced tree
+            # during a long pause. Recreate it only after proving the operator's checkout clean.
+            prepared = self._prepare(definition, record, run)
+            tree = prepared["tree"]
+            with self._lock:
+                record["evidence"]["prepare"] = {**prepared, "completedAt": now()}
+                self.state.save(run)
+        with self.tools.worktree(repository, base) as checkout:
+            self.tools.git(checkout, "read-tree", "-u", "-m", base, tree)
+            log = self._run_gate(checkout, definition, run, "gate")
+            if (self.tools.git(checkout, "write-tree") != tree
+                    or self.tools.git_result(checkout, "diff", "--quiet").returncode
+                    or self._dirty(checkout) != sorted(prepared["paths"])):
+                raise NpmReleaseError(f"the {definition.id} gate changed the prepared tree")
         return {"tree": tree, "log": str(log)}
 
-    def _run_gate(self, definition: NpmPackage, run: dict, name: str) -> Path:
-        """Install every directory the package installs and run its fast pre-commit gate, logged as `name`.
-
-        Full multi-browser and visual suites run once at the `checks` stage against the pushed commit;
-        framework consumer demos run once against the packed `.tgz` in `build-main`.
-        """
-        repository = self.repository(definition)
+    def _run_gate(self, repository: Path, definition: NpmPackage, run: dict, name: str) -> Path:
+        """Install and run the fast pre-commit gate in a private checkout."""
         log = self._logs(run, definition, name)
-        for directory in definition.installs:
-            cwd = repository if directory == "." else repository / directory
-            self.tools.logged(["npm", "ci"], cwd, log)
+        self._install(definition, repository, log)
         for command in definition.gate:
             self.tools.logged(list(command), repository, log)
         return log
@@ -757,18 +839,34 @@ class NpmReleaseRoute:
         message = self._commit_message(definition, record)
         head = self.tools.git(repository, "rev-parse", "HEAD")
         if head != record["baseCommit"]:
-            parent = self.tools.git(repository, "rev-parse", "HEAD^")
+            parent = self.tools.git(repository, "show", "-s", "--format=%P", "HEAD")
             if (parent == record["baseCommit"] and self.tools.git(repository, "rev-parse", "HEAD^{tree}") == tree
                     and self.tools.git(repository, "log", "-1", "--format=%s") == message):
                 return {"commit": head, "reused": True}
             raise NpmReleaseError(f"{definition.repository} HEAD moved to {head[:8]} after the gate")
-        paths = record["evidence"]["prepare"]["paths"]
-        if self._tree_of(repository, paths) != tree:
-            raise NpmReleaseError(f"{definition.repository}'s index no longer holds the gated tree")
-        self.tools.git(repository, "commit", "-m", message)
-        commit = self.tools.git(repository, "rev-parse", "HEAD")
-        if self.tools.git(repository, "rev-parse", "HEAD^{tree}") != tree:
-            raise NpmReleaseError("the preparation commit's tree is not the gated tree; a commit hook changed it")
+
+        def verify_source():
+            # A gate from the old route left its exact tree staged. A fast-forward to
+            # that same tree is safe only if neither the index nor the files have moved.
+            prepared = record["evidence"]["prepare"]
+            if not prepared.get("tree") and self._dirty(repository) == sorted(prepared["paths"]):
+                if (self.tools.git(repository, "rev-parse", "--abbrev-ref", "HEAD") == "develop"
+                        and self.tools.git(repository, "rev-parse", "HEAD") == head
+                        and self.tools.git(repository, "write-tree") == tree
+                        and self.tools.git_result(repository, "diff", "--quiet").returncode == 0):
+                    return
+            self._require_clean(repository, head, develop=True)
+
+        verify_source()
+        with self.tools.worktree(repository, head) as checkout:
+            self.tools.git(checkout, "read-tree", "-u", "-m", head, tree)
+            self.tools.git(checkout, "commit", "-m", message)
+            commit = self.tools.git(checkout, "rev-parse", "HEAD")
+            if (self.tools.git(checkout, "rev-parse", "HEAD^{tree}") != tree
+                    or self.tools.git(checkout, "show", "-s", "--format=%P", "HEAD") != head):
+                raise NpmReleaseError("the preparation commit differs from the gated tree or its base")
+            verify_source()
+            self.tools.git(repository, "merge", "--ff-only", commit)
         return {"commit": commit, "message": message}
 
     def _push(self, definition: NpmPackage, record: dict, run: dict) -> dict:
@@ -819,10 +917,22 @@ class NpmReleaseRoute:
         commit = record["evidence"]["commit"]["commit"]
         number = str(record["evidence"]["pull-request"]["number"])
         view = self.tools.gh_json("pr", "view", number, "--repo", definition.github,
-                                  "--json", "state,mergeCommit,headRefOid")
+                                  "--json", "state,mergeCommit,headRefOid,baseRefOid")
         if view.get("state") == "OPEN":
+            if view.get("headRefOid") != commit:
+                raise NpmReleaseError(f"pull request #{number} no longer heads {commit[:8]}")
+            if record.get("mergeAttempt", {}).get("accepted"):
+                raise NpmReleaseWait(f"GitHub accepted the merge of #{number}; resume once it completes")
+            if "mergeAttempt" in record:
+                self.require_unmerged(record)
+            with self._lock:
+                record["mergeAttempt"] = {"base": view.get("baseRefOid")}
+                self.state.save(run)
             self.tools.gh("pr", "merge", number, "--repo", definition.github, "--merge",
                           "--match-head-commit", commit)
+            with self._lock:
+                record["mergeAttempt"]["accepted"] = True
+                self.state.save(run)
         merge = None
         for delay in (*self.registry_delays[:4], None):
             view = self.tools.gh_json("pr", "view", number, "--repo", definition.github,
@@ -838,18 +948,19 @@ class NpmReleaseRoute:
         if view.get("headRefOid") != commit:
             raise NpmReleaseError(f"pull request #{number} merged {str(view.get('headRefOid'))[:8]}, not {commit[:8]}")
         self.tools.git(repository, "fetch", "origin", "main")
-        if self.tools.git(repository, "rev-parse", "origin/main") != merge:
+        if (self.tools.git(repository, "rev-parse", "origin/main") != merge
+                or self._remote_ref(repository, "refs/heads/main") != merge):
             raise NpmReleaseError(f"origin main of {definition.repository} is not the merge commit {merge[:8]}")
         if self.tools.git(repository, "rev-parse", f"{merge}^{{tree}}") != record["evidence"]["gate"]["tree"]:
             raise NpmReleaseError(
                 f"main's merge commit {merge[:8]} does not hold the gated tree; main had diverged from develop")
         parents = self.tools.git(repository, "rev-list", "--parents", "-n", "1", merge).split()[1:]
-        if commit not in parents:
+        if len(parents) != 2 or parents[1] != commit:
             raise NpmReleaseError(f"the merge commit {merge[:8]} is not a merge of the preparation commit")
         return {"commit": merge}
 
-    def _check_staged(self, definition: NpmPackage, record: dict) -> Path:
-        repository = self.repository(definition)
+    def _check_staged(self, definition: NpmPackage, record: dict, *, repository: Path | None = None) -> Path:
+        repository = repository or self.repository(definition)
         stage = repository / definition.stage_directory
         manifest = json.loads((stage / "package.json").read_text())
         problems = []
@@ -886,13 +997,15 @@ class NpmReleaseRoute:
     def _build_main(self, definition: NpmPackage, record: dict, run: dict) -> dict:
         repository = self.repository(definition)
         merge = record["evidence"]["merge"]["commit"]
-        if self._dirty(repository):
-            raise NpmReleaseError(f"{definition.repository} has uncommitted changes before the main build")
-        self.tools.git(repository, "checkout", "--detach", merge)
+        with self.tools.worktree(repository, merge) as checkout:
+            return self._build_tarball(checkout, definition, record, run)
+
+    def _build_tarball(self, repository: Path, definition: NpmPackage, record: dict, run: dict) -> dict:
         log = self._logs(run, definition, "build-main")
+        self._install(definition, repository, log)
         for command in definition.main_build:
             self.tools.logged(list(command), repository, log)
-        stage = self._check_staged(definition, record)
+        stage = self._check_staged(definition, record, repository=repository)
         destination = self._attempt(run, definition) / "tarball"
         shutil.rmtree(destination, ignore_errors=True)
         try:
@@ -908,8 +1021,7 @@ class NpmReleaseRoute:
         identity = f"{definition.public_name}@{record['version']}"
         if identity not in text or PUBLIC_REGISTRY not in text or "tag latest" not in text:
             raise NpmReleaseError(f"the dry run does not publish {identity} to {PUBLIC_REGISTRY} under latest")
-        if self.tools.git(repository, "status", "--porcelain=v1", "--untracked-files=no"):
-            raise NpmReleaseError(f"the {definition.id} main build changed tracked files")
+        self._require_clean(repository, record["evidence"]["merge"]["commit"])
         return {"tarball": str(tarball), "sha256": inspection.sha256, "integrity": inspection.integrity,
                 "bytes": tarball.stat().st_size, "log": str(log)}
 
@@ -948,7 +1060,8 @@ class NpmReleaseRoute:
         """Prove npmjs serves the gated bytes as the latest version, retrying while it catches up."""
         built = record["evidence"]["build-main"]
         identity = f"{definition.public_name}@{record['version']}"
-        readme_title = (self.repository(definition) / "README.md").read_text().splitlines()[0]
+        merge = record["evidence"]["merge"]["commit"]
+        readme_title = self.tools.git(self.repository(definition), "show", f"{merge}:README.md").splitlines()[0]
         last = "npmjs has not served the version yet"
         for delay in (*self.registry_delays, None):
             document = self.tools.npm_view(identity, PUBLIC_REGISTRY)
@@ -1058,40 +1171,75 @@ class NpmReleaseRoute:
         message = f"Advance {definition.title} to the next development version"
         self.tools.git(repository, "fetch", "origin", "develop", "main")
         remote = self.tools.git(repository, "rev-parse", "origin/develop")
-        self.tools.git(repository, "checkout", "develop")
+        if self.tools.git(repository, "rev-parse", "--abbrev-ref", "HEAD") != "develop":
+            if self._dirty(repository):
+                raise NpmReleaseError(f"{definition.repository} has uncommitted changes before checkout")
+            self.tools.git(repository, "checkout", "develop")
         head = self.tools.git(repository, "rev-parse", "HEAD")
-        # Resume: the advance commit exists, locally or already on origin.
-        for candidate in (remote, head):
-            if (self.tools.git(repository, "log", "-1", "--format=%s", candidate) == message
-                    and self.tools.git_result(repository, "merge-base", "--is-ancestor", merge, candidate).returncode == 0):
-                return {**self._advance_evidence(definition, candidate),
-                        **self._push_advance(definition, candidate, run)}
-        dirty = self._dirty(repository)
-        stray = sorted(set(dirty) - self._allowed_paths(definition))
-        if stray:
-            raise NpmReleaseError(f"{definition.repository} develop has changes the release does not make: {', '.join(stray)}")
-        if dirty:
-            self.tools.git(repository, "checkout", "HEAD", "--", *dirty)
-        if self.tools.git_result(repository, "merge-base", "--is-ancestor", remote, head).returncode:
-            self.tools.git(repository, "merge", "--ff-only", "origin/develop")
-        head = self.tools.git(repository, "rev-parse", "HEAD")
-        if self.tools.git_result(repository, "merge-base", "--is-ancestor", merge, head).returncode:
-            if head == prepared:
-                self.tools.git(repository, "merge", "--ff-only", merge)
-            else:
-                # Others pushed to develop while the release ran. The merge commit adds nothing to
-                # the tree, so taking it with a merge of develop's own changes nothing either.
-                before = self.tools.git(repository, "rev-parse", "HEAD^{tree}")
-                self.tools.git(repository, "merge", "--no-edit", "--no-ff", merge)
-                if self.tools.git(repository, "rev-parse", "HEAD^{tree}") != before:
-                    raise NpmReleaseError("taking the release merge into develop changed develop's tree")
-        head = self.tools.git(repository, "rev-parse", "HEAD")
-        short = self.tools.git(repository, "rev-parse", "--short", "HEAD")
+        # A recorded advance survives an interrupted push or publication. Older runs can
+        # also have stopped just after the local fast-forward, before saving the SHA.
+        recorded = record.get("advanceCommit")
+        for candidate in dict.fromkeys((remote, head)):
+            if recorded and candidate != recorded:
+                continue
+            if (self.tools.git(repository, "log", "-1", "--format=%s", candidate) != message
+                    or self.tools.git_result(repository, "merge-base", "--is-ancestor", merge, candidate).returncode):
+                continue
+            evidence = self._advance_evidence(definition, candidate)
+            base = evidence["base"]
+            manifest = json.loads(self.tools.git(repository, "show", f"{candidate}:package.json"))
+            if (self.tools.git(repository, "show", "-s", "--format=%P", candidate) != base
+                    or not str(manifest.get("version")).startswith(f"{record['nextBase']}-dev.")
+                    or not evidence["paths"] or set(evidence["paths"]) - self._allowed_paths(definition)
+                    or (candidate != remote and base not in (remote, merge)
+                        and not self._merged_develop(repository, base, remote, merge))):
+                raise NpmReleaseError(f"cannot confirm {candidate[:8]} is the release's development advance")
+            return {**evidence, **self._push_advance(definition, candidate, run)}
+        if recorded:
+            raise NpmReleaseError(f"develop no longer holds the recorded advance {recorded[:8]}")
+        self._require_clean(repository, head, develop=True)
+        if head != remote and head != merge:
+            # Accept the tree-preserving merge left by an older interrupted advance.
+            if not self._merged_develop(repository, head, remote, merge):
+                self.tools.git(repository, "merge", "--ff-only", remote)
+                self._require_clean(repository, remote, develop=True)
+                head = remote
+        with self.tools.worktree(repository, head) as checkout:
+            if self.tools.git_result(checkout, "merge-base", "--is-ancestor", merge, head).returncode:
+                if head == prepared:
+                    self.tools.git(checkout, "merge", "--ff-only", merge)
+                else:
+                    # If develop advanced on origin, taking main must leave develop's tree intact.
+                    self.tools.git(checkout, "merge", "--no-edit", "--no-ff", merge)
+                    if self.tools.git_result(checkout, "diff", "--quiet", head, "HEAD").returncode:
+                        raise NpmReleaseError("taking the release merge into develop changed develop's tree")
+            evidence = self._advance_tree(checkout, definition, record, run, message)
+            advance = self.tools.git(checkout, "rev-parse", "HEAD")
+            self._build_advance(checkout, definition, advance, run)
+            self._require_clean(repository, head, develop=True)
+            self.tools.git(repository, "merge", "--ff-only", advance)
+            with self._lock:
+                record["advanceCommit"] = advance
+                self.state.save(run)
+            return {**evidence, **self._push_advance(definition, advance, run, built=checkout)}
+
+    def _merged_develop(self, repository: Path, head: str, remote: str, merge: str) -> bool:
+        parents = self.tools.git(repository, "show", "-s", "--format=%P", head).split()
+        return (parents == [remote, merge]
+                and self.tools.git_result(repository, "diff", "--quiet", remote, head).returncode == 0)
+
+    def _development_version(self, repository: Path, base: str, record: dict) -> tuple[str, str]:
+        short = self.tools.git(repository, "rev-parse", "--short", base)
         # The workflow that publishes a development package derives its version from the commit it
         # builds, in UTC. That commit does not exist yet, so this string names the one below it.
-        seconds = int(self.tools.git(repository, "show", "-s", "--format=%ct", "HEAD"))
+        seconds = int(self.tools.git(repository, "show", "-s", "--format=%ct", base))
         date = dt.datetime.fromtimestamp(seconds, dt.timezone.utc).strftime("%Y%m%d")
         development_version = f"{record['nextBase']}-dev.{date}.{commit_identifier(short)}"
+        return short, development_version
+
+    def _advance_tree(self, repository: Path, definition: NpmPackage, record: dict, run: dict, message: str) -> dict:
+        head = self.tools.git(repository, "rev-parse", "HEAD")
+        short, development_version = self._development_version(repository, head, record)
         log = self._logs(run, definition, "develop")
         self.tools.logged(["npm", "version", development_version, "--no-git-tag-version"], repository, log)
         evidence: dict = {"version": development_version, "base": head}
@@ -1100,8 +1248,8 @@ class NpmReleaseRoute:
             path.write_text(published_manifest_name(path.read_text(), definition.dev_name))
         if definition.consumes_model:
             pin = self._development_model_pin(definition, record)
-            self._install_model(definition, dependency_spec(None, pin), log)
-            for resolution in self._model_resolutions(definition):
+            self._install_model(repository, definition, dependency_spec(None, pin), log)
+            for resolution in self._model_resolutions(repository, definition):
                 if resolution["version"] != pin:
                     raise NpmReleaseError(f"{resolution['directory']} resolves {resolution['version']}, not {pin}")
             evidence["modelPin"] = pin
@@ -1109,17 +1257,26 @@ class NpmReleaseRoute:
             path = repository / definition.load_trace
             stamp = f"{self.tools.local_now().strftime('%Y-%m-%d %H:%M')} {short}"
             path.write_text(stamp_load_trace(path.read_text(), stamp))
-        for command in definition.development_check:
-            self.tools.logged(list(command), repository, log)
         changed = self._dirty(repository)
         stray = sorted(set(changed) - self._allowed_paths(definition))
         if stray:
             raise NpmReleaseError(f"advancing {definition.repository} changed paths it does not own: {', '.join(stray)}")
         self.tools.git(repository, "add", "--", *changed)
+        tree = self.tools.git(repository, "write-tree")
         self.tools.git(repository, "commit", "-m", message)
-        advance = self.tools.git(repository, "rev-parse", "HEAD")
-        return {**evidence, **self._push_advance(definition, advance, run, built=True),
-                "paths": changed}
+        if (self.tools.git(repository, "rev-parse", "HEAD^{tree}") != tree
+                or self.tools.git(repository, "show", "-s", "--format=%P", "HEAD") != head):
+            raise NpmReleaseError("the development commit differs from the prepared advance")
+        return {**evidence, "paths": changed}
+
+    def _build_advance(self, checkout: Path, definition: NpmPackage, advance: str, run: dict) -> None:
+        log = self._logs(run, definition, "develop")
+        self._require_clean(checkout, advance)
+        self._install(definition, checkout, log)
+        self._require_clean(checkout, advance)
+        for command in definition.development_check:
+            self.tools.logged(list(command), checkout, log)
+        self._require_clean(checkout, advance)
 
     def _advance_evidence(self, definition: NpmPackage, advance: str) -> dict:
         """What an advance commit made by an interrupted attempt would have recorded about itself.
@@ -1142,13 +1299,8 @@ class NpmReleaseRoute:
         return evidence
 
     def _publish_dev_package(self, definition: NpmPackage, advance: str, run: dict, *,
-                             built: bool = False) -> dict | None:
-        """Publish the Nexus `-dev` tarball matching `test.yml` directly after pushing `advance`.
-
-        `built` says this attempt has just staged the package from `advance`. Without it, whatever
-        the stage directory holds came from another commit, the public release's among them, so the
-        package is built again from the lock `advance` carries.
-        """
+                             built: Path | None = None) -> dict | None:
+        """Reuse only this call's private build. A resumed advance gets a new worktree."""
         if not definition.publishes_dev_package:
             return None
         credentials = environment_with_nexus_credentials(dict(self.tools.environment))
@@ -1157,11 +1309,6 @@ class NpmReleaseRoute:
         if not username or not password:
             return None
         repository = self.repository(definition)
-        if self.tools.git(repository, "rev-parse", "HEAD") != advance:
-            self.tools.git(repository, "merge", "--ff-only", advance)
-        if self.tools.git(repository, "rev-parse", "HEAD") != advance:
-            self.report(f"  develop is ahead of {advance[:8]}, so its CI publishes the development package")
-            return None
         manifest = json.loads(self.tools.git(repository, "show", f"{advance}:package.json"))
         base = str(manifest.get("version") or "").split("-", 1)[0]
         seconds = int(self.tools.git(repository, "show", "-s", "--format=%ct", advance))
@@ -1176,13 +1323,29 @@ class NpmReleaseRoute:
         }
         if self.tools.npm_view(f"{definition.dev_name}@{dev_version}", NEXUS_REGISTRY) is not None:
             return reused
+        source = nullcontext(built) if built is not None else self.tools.worktree(repository, advance)
+        with source as checkout:
+            if built is None:
+                self._build_advance(checkout, definition, advance, run)
+            self._require_clean(checkout, advance)
+            result = self._publish_stage(checkout, definition, dev_version, username, password)
+        if result.returncode:
+            # The repository's own CI publishes the same version from the same push.
+            if self.tools.npm_view(f"{definition.dev_name}@{dev_version}", NEXUS_REGISTRY) is not None:
+                return reused
+            raise NpmReleaseError(
+                f"npm publish {definition.dev_name}@{dev_version} to Nexus failed: {result.detail}")
+        self.report(f"  published {definition.dev_name}@{dev_version} to Nexus from {advance[:8]}")
+        return {
+            "devPackage": f"{definition.dev_name}@{dev_version}",
+            "devVersion": dev_version,
+            "devPublished": True,
+        }
+
+    def _publish_stage(self, repository: Path, definition: NpmPackage, dev_version: str, username: str, password: str):
         stage_manifest_path = repository / definition.stage_directory / "package.json"
-        if not built or not stage_manifest_path.is_file():
-            log = self._logs(run, definition, "develop")
-            for directory in definition.installs:
-                self.tools.logged(["npm", "ci"], repository if directory == "." else repository / directory, log)
-            for command in definition.development_check:
-                self.tools.logged(list(command), repository, log)
+        if not stage_manifest_path.resolve().is_relative_to(repository.resolve()):
+            raise NpmReleaseError("the development package points outside its build checkout")
         stage_manifest = json.loads(stage_manifest_path.read_text(encoding="utf-8"))
         if stage_manifest.get("name") != definition.dev_name:
             raise NpmReleaseError(
@@ -1203,7 +1366,7 @@ class NpmReleaseRoute:
                     f"//nexus.bmir.stanford.edu/repository/npm-cedar/:_password={encoded}\n"
                     "//nexus.bmir.stanford.edu/repository/npm-cedar/:always-auth=true\n"
                 )
-            result = self.tools.npm(
+            return self.tools.npm(
                 repository,
                 "publish", f"./{definition.stage_directory}",
                 "--tag", "dev",
@@ -1213,20 +1376,9 @@ class NpmReleaseRoute:
             )
         finally:
             Path(userconfig).unlink(missing_ok=True)
-        if result.returncode:
-            # The repository's own CI publishes the same version from the same push.
-            if self.tools.npm_view(f"{definition.dev_name}@{dev_version}", NEXUS_REGISTRY) is not None:
-                return reused
-            raise NpmReleaseError(
-                f"npm publish {definition.dev_name}@{dev_version} to Nexus failed: {result.detail}")
-        self.report(f"  published {definition.dev_name}@{dev_version} to Nexus from {advance[:8]}")
-        return {
-            "devPackage": f"{definition.dev_name}@{dev_version}",
-            "devVersion": dev_version,
-            "devPublished": True,
-        }
 
-    def _push_advance(self, definition: NpmPackage, advance: str, run: dict | None = None, *, built: bool = False) -> dict:
+    def _push_advance(self, definition: NpmPackage, advance: str, run: dict | None = None, *,
+                      built: Path | None = None) -> dict:
         repository = self.repository(definition)
         remote = self._remote_ref(repository, "refs/heads/develop")
         if remote != advance:
@@ -1246,26 +1398,24 @@ class NpmReleaseRoute:
         return result
 
     def _is_mechanical_develop_advance(self, definition: NpmPackage, record: dict) -> bool:
-        """Whether the `develop` advance commit changes only allowed version/pin/trace files on top of `merge`."""
-        develop = record.get("evidence", {}).get("develop") or {}
-        merge = (record.get("evidence", {}).get("merge") or {}).get("commit")
-        paths = develop.get("paths")
-        base = develop.get("base")
-        if not merge or base != merge or not isinstance(paths, list) or not paths:
+        """Attest only the exact committed tree built by this run."""
+        repository = self.repository(definition)
+
+        def git(*args):
+            result = self.tools.git_result(repository, *args)
+            if result.returncode:
+                raise NpmReleaseError("cannot read the development advance")
+            return result.stdout if args[0] == "show" and ":" in args[-1] else result.stdout.strip()
+
+        try:
+            merge = record["evidence"]["merge"]["commit"]
+            for revision in (merge, record["baseCommit"], record["evidence"]["develop"]["commit"]):
+                if not re.fullmatch(r"[a-f0-9]{40}", revision):
+                    return False
+            short, version = self._development_version(repository, merge, record)
+            return matches_advance(definition, record, git, version, short)
+        except (NpmReleaseError, KeyError, ValueError, TypeError, AttributeError, OSError, OverflowError):
             return False
-        if set(paths) - self._allowed_paths(definition):
-            return False
-        if definition.consumes_model:
-            # Verify the model pin simply returned to the already-tested pre-release dev model.
-            chosen = develop.get("modelPin")
-            previous = {
-                pin.removeprefix(f"npm:{MODEL_DEV_NAME}@")
-                for pin in (record.get("evidence", {}).get("prepare") or {}).get("previousModelPins", [])
-                if isinstance(pin, str) and pin.startswith(f"npm:{MODEL_DEV_NAME}@")
-            }
-            if not chosen or (previous and chosen not in previous):
-                return False
-        return True
 
     def _development_checks(self, definition: NpmPackage, record: dict, run: dict) -> dict:
         commit = record["evidence"]["develop"]["commit"]
@@ -1274,7 +1424,8 @@ class NpmReleaseRoute:
             and not run.get("fullDevelopmentChecks")
             and self._is_mechanical_develop_advance(definition, record)
         ):
-            desc = f"mechanical dev advance {record['nextBase']}-dev; build & package verified locally"[:140]
+            desc = release_attestation(
+                commit, f"mechanical dev advance {record['nextBase']}-dev; build & package verified locally")
             posted = self.tools.gh(
                 "api", "--method", "POST",
                 f"repos/{definition.github}/statuses/{commit}",
@@ -1311,26 +1462,25 @@ class NpmReleaseRoute:
                 "a platform release is active, and committing to cedar-development would move a "
                 "repository its train captured; resume once that release is accepted")
         development = self.home / "cedar-development"
-        path = "ops/build/frontend-train.json"
-        if self.tools.git(development, "rev-parse", "--abbrev-ref", "HEAD") != "develop":
-            raise NpmReleaseError("cedar-development is not on develop")
-        if self.tools.git(development, "status", "--porcelain=v1", "--", path):
-            raise NpmReleaseError(f"cedar-development has uncommitted changes to {path}")
-        self.tools.git(development, "fetch", "origin", "develop")
-        if self.tools.git_result(development, "merge-base", "--is-ancestor", "origin/develop", "HEAD").returncode:
-            self.tools.git(development, "merge", "--ff-only", "origin/develop")
-        if self.baseline_refresher is None:
-            raise NpmReleaseError("no lock baseline refresher is configured")
-        code = self.baseline_refresher(repositories)
+
+        def refresh():
+            if self.baseline_refresher is None:
+                raise NpmReleaseError("no lock baseline refresher is configured")
+            return self.baseline_refresher(repositories)
+
+        def remember(pending):
+            run["baselineCommit"] = pending
+            self.state.save(run)
+
+        titles = " and ".join(PACKAGES[record["package"]].title for record in run["packages"])
+        try:
+            code, commit = refresh_baseline_commit(
+                development, self.tools.git, refresh, f"Refresh the npm audit baselines the {titles} release moved",
+                run.get("baselineCommit"), remember)
+        except ReleaseError as error:
+            raise NpmReleaseError(str(error)) from error
         if code:
             raise NpmReleaseError(f"cedarcli publish baselines --refresh failed with exit {code}")
-        if not self.tools.git(development, "status", "--porcelain=v1", "--", path):
+        if not commit:
             return {"changed": False, "repositories": repositories}
-        titles = " and ".join(PACKAGES[record["package"]].title for record in run["packages"])
-        self.tools.git(development, "commit", "-m", f"Refresh the npm audit baselines the {titles} release moved",
-                       "--", path)
-        commit = self.tools.git(development, "rev-parse", "HEAD")
-        self.tools.git(development, "push", "origin", "HEAD:refs/heads/develop")
-        if self._remote_ref(development, "refs/heads/develop") != commit:
-            raise NpmReleaseError("origin develop of cedar-development does not hold the baseline commit")
         return {"changed": True, "commit": commit, "repositories": repositories}

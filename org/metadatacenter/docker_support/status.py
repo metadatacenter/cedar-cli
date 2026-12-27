@@ -73,9 +73,11 @@ def _container_image_status(stack_name, service, container, environment):
     version = environment.get('CEDAR_DOCKER_VERSION') if environment else None
     if not version:
         return 'unknown', None
-    image_name = _images_component._train_image_names(stack_name, (service,))[0]
+    names = _images_component._train_image_names(stack_name, (service,))
+    if not names:
+        return 'outside train', None
     try:
-        expected = DockerImages.reference(image_name, version, environment)
+        expected = DockerImages.reference(names[0], version, environment)
     except ValueError as error:
         return 'unknown', f'could not determine the expected image: {error}'
     actual = (container.get('Config') or {}).get('Image')

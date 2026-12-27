@@ -10,6 +10,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from org.metadatacenter.github_ci import push_before
+from org.metadatacenter.local_ci.registry import github_name
 from org.metadatacenter.local_ci.evidence import LocalVerdict, status_verdict, verdict
 from org.metadatacenter.local_ci.errors import LocalCIError
 
@@ -17,7 +19,7 @@ FAILED_JOB_CONCLUSIONS = frozenset({"failure", "timed_out"})
 
 
 def local_answer(cedar_home, repository: str, revision: str, *, environment=None,
-                 runner=subprocess.run, read_status: bool = True) -> LocalVerdict:
+                 runner=subprocess.run, read_status: bool = True, before: str | None = None) -> LocalVerdict:
     """Local CI's answer for one commit, or 'none' whenever it cannot give one."""
     if not cedar_home:
         return LocalVerdict("none", "CEDAR_HOME is not set")
@@ -30,7 +32,7 @@ def local_answer(cedar_home, repository: str, revision: str, *, environment=None
         return LocalVerdict("none", f"local CI does not cover {repository}")
     try:
         return verdict(cedar_home, repository, revision, registry=registry, runner=runner,
-                       environment=environment, read_status=read_status)
+                       environment=environment, read_status=read_status, before=before)
     except (LocalCIError, OSError) as error:
         return LocalVerdict("none", str(error))
 
@@ -52,10 +54,13 @@ def published_answer(cedar_home, repository: str, revision: str, *, environment=
     if registry.entry(repository) is None:
         return LocalVerdict("none", f"local CI does not cover {repository}")
     return status_verdict(repository, revision, registry.status_context, runner, environment,
-                          registry_digest=registry.digest(repository))
+                          registry_digest=registry.digest(repository),
+                          before=push_before(github_name(repository), revision, registry.branch(repository),
+                                             environment))
 
 
-def run_here(cedar_home, repository: str, revision: str, *, environment=None, reporter=None):
+def run_here(cedar_home, repository: str, revision: str, *, environment=None, reporter=None,
+             before: str | None = None):
     """Run `repository`'s CI here at `revision`, reusing an exact passing record; None if uncovered.
 
     A gate calls this when GitHub cannot answer for a commit. The outcome's record and the commit
@@ -80,19 +85,24 @@ def run_here(cedar_home, repository: str, revision: str, *, environment=None, re
         revision = resolve_revision(cedar_home, repository, revision, branch)
     except LocalCIError:
         return None
-    if not repository_coverage(cedar_home, repository, revision, registry, branch=branch).covered:
-        return None
     env = dict(invocation_environment() if environment is None else environment)
+    if before is None:
+        before = push_before(github_name(repository), revision, branch, env)
+    if not repository_coverage(cedar_home, repository, revision, registry, branch=branch,
+                               before=before, environment=env).covered:
+        return None
     existing = local_evidence.verdict(cedar_home, repository, revision, registry=registry,
-                                      environment=env, read_status=False)
+                                      environment=env, read_status=False, before=before)
     if existing.green:
         record_path = local_evidence.evidence_path(repository, revision, env)
-        status = local_evidence.publish_record(cedar_home, repository, revision, registry, environment=env)
+        status = local_evidence.publish_record(cedar_home, repository, revision, registry, environment=env,
+                                               before=before)
         return RepositoryOutcome(repository, revision, "passed",
                                  f"reused exact local CI record ({existing.detail})", str(record_path),
                                  status=status or {})
+    options = {"push_bases": {repository: before}} if before else {}
     [outcome] = run_local_ci(cedar_home, [repository], revisions={repository: revision},
-                             reporter=reporter or (lambda line: None), source_environment=env)
+                             reporter=reporter or (lambda line: None), source_environment=env, **options)
     return outcome
 
 

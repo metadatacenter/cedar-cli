@@ -1,12 +1,14 @@
 """Every command the route runs, behind one object so a test can stand in for the world."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import datetime as dt
 import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -35,10 +37,13 @@ class Tools:
     run for many minutes and write a log of their own, of which the route keeps only the path.
 
     Packages advance on threads of their own, which an interrupt never reaches. `cancel` ends the
-    long commands they are waiting for, wakes the ones that sleep, and refuses the next command.
+    commands they are waiting for, wakes the ones that sleep, and refuses the next command.
     """
 
-    def __init__(self, environment: dict, *, sleeper=None, clock=time.monotonic, reporter=print):
+    def __init__(self, environment: dict, *, sleeper=None, clock=time.monotonic, reporter=print,
+                 capture_timeout=300, log_timeout=3 * 3600):
+        self.capture_timeout = capture_timeout
+        self.log_timeout = log_timeout
         self.environment = environment
         self.clock = clock
         self.report = reporter
@@ -67,14 +72,9 @@ class Tools:
     # Captured commands -----------------------------------------------------------------------
 
     def run(self, argv: list[str], cwd: Path | None = None, *, check: bool = True) -> Result:
-        self.refuse_if_cancelled()
-        try:
-            completed = subprocess.run(
-                argv, cwd=str(cwd) if cwd else None, env=self.environment,
-                text=True, capture_output=True, check=False)
-        except OSError as error:
-            raise NpmReleaseError(f"cannot run {argv[0]}: {error}") from error
-        result = Result(completed.returncode, completed.stdout or "", completed.stderr or "")
+        with self._process(argv, cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            stdout, stderr = process.communicate(timeout=self.capture_timeout)
+        result = Result(process.returncode, stdout or "", stderr or "")
         if check and result.returncode:
             raise NpmReleaseError(f"{' '.join(argv[:3])} failed in {cwd or '.'}: {result.detail}")
         return result
@@ -84,6 +84,23 @@ class Tools:
 
     def git_result(self, repository: Path, *args: str) -> Result:
         return self.run(["git", *args], repository, check=False)
+
+    @contextmanager
+    def worktree(self, repository: Path, commit: str):
+        """A private index and fresh build outputs for one release operation."""
+        with tempfile.TemporaryDirectory(prefix="cedar-npm-") as directory:
+            checkout = Path(directory) / repository.name
+            try:
+                self.git(repository, "worktree", "add", "--detach", str(checkout), commit)
+                if self.git(checkout, "rev-parse", "HEAD") != commit:
+                    raise NpmReleaseError(f"the temporary checkout does not head {commit}")
+                yield checkout
+            finally:
+                # Cancellation refuses every further route command. Only retire this unique
+                # scratch worktree, never prune another session's worktrees.
+                if (checkout / ".git").is_file():
+                    cleanup = Tools(self.environment, capture_timeout=60)
+                    cleanup.git(repository, "worktree", "remove", "--force", str(checkout))
 
     def gh(self, *args: str, check: bool = True) -> Result:
         return self.run(["gh", *args], check=check)
@@ -113,37 +130,51 @@ class Tools:
         with log.open("ab") as stream:
             stream.write(f"\n$ (cd {cwd} && {command})\n".encode())
             stream.flush()
-            process = self._start(argv, cwd, stream)
-            try:
+            with self._process(argv, cwd, stdout=stream, stderr=subprocess.STDOUT) as process:
                 while True:
+                    remaining = self.log_timeout - (self.clock() - started)
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, self.log_timeout)
                     try:
-                        returncode = process.wait(timeout=heartbeat_seconds)
+                        returncode = process.wait(timeout=min(heartbeat_seconds, remaining))
                         break
                     except subprocess.TimeoutExpired:
+                        if remaining <= heartbeat_seconds:
+                            raise subprocess.TimeoutExpired(argv, self.log_timeout)
                         self.report(f"  still running after {_elapsed(self.clock() - started)}: {command}")
-            except BaseException:
-                stop_group(process, grace=10)
-                raise
-            finally:
-                with self._lock:
-                    self._running.discard(process)
-        self.refuse_if_cancelled()
         elapsed = _elapsed(self.clock() - started)
         if returncode:
             raise NpmReleaseError(f"{command} failed in {cwd} after {elapsed}; the output is in {log}")
         self.report(f"  passed in {elapsed}: {command}")
 
-    def _start(self, argv: list[str], cwd: Path, stream) -> subprocess.Popen:
-        """Start a command in a group of its own, known to `cancel` from the moment it exists."""
+    @contextmanager
+    def _process(self, argv: list[str], cwd: Path | None, **options):
+        """Register atomically with cancellation and stop the whole group on any interrupted wait."""
         with self._lock:
             self.refuse_if_cancelled()
             try:
-                process = subprocess.Popen(argv, cwd=str(cwd), env=self.environment, stdout=stream,
-                                           stderr=subprocess.STDOUT, start_new_session=True)
+                process = subprocess.Popen(argv, cwd=cwd, env=self.environment,
+                                           start_new_session=True, **options)
             except OSError as error:
                 raise NpmReleaseError(f"cannot run {argv[0]}: {error}") from error
             self._running.add(process)
-            return process
+        try:
+            yield process
+        except BaseException as error:
+            stop_group(process, grace=5)
+            if isinstance(error, subprocess.TimeoutExpired):
+                self.refuse_if_cancelled()
+                raise NpmReleaseError(
+                    f"{argv[0]} timed out after {error.timeout:g}s in {cwd or '.'}; "
+                    "check the outcome before retrying") from error
+            raise
+        finally:
+            with self._lock:
+                self._running.discard(process)
+            for stream in (process.stdout, process.stderr):
+                if stream:
+                    stream.close()
+        self.refuse_if_cancelled()
 
     # Registry --------------------------------------------------------------------------------
 

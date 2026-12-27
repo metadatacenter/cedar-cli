@@ -657,3 +657,67 @@ def test_rows_filter_paginate_and_preserve_surrogate_names(tmp_path):
     with pytest.raises(ValueError, match='Unknown run: absent'):
         view.run_evidence(version, 'absent')
     assert json.loads(view.index())['version'] == version
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_cached_parameterized_names_use_the_invoking_profile(tmp_path, shared):
+    from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
+    marker = 'FAKE_VALUE_ONLY'
+    reports = tmp_path / ('.cedar/reports' if shared else 'reports')
+    run = m.make_run('one', 'cedar-cli', '2026-11-02',
+                     [{'name': f'case[{marker}]', 'suite': marker, 'status': 'failed', 'details': [marker]}],
+                     origin=marker, diagnostic=marker)
+    s.save(reports / 'test-monitor/runs/one.json', run)
+    with use_context(InvocationContext(environment={'PROFILE_SECRET': marker})):
+        view = HistoryView(tmp_path, reports, tmp_path / 'ci')
+    index = json.loads(view.index())
+    [row] = all_rows(view, index)
+    assert row['name'] == 'case[[redacted]]'
+    assert marker not in json.dumps([index, list(view.disk.local_runs()),
+                                     view.evidence(index['version'], row['id'])])
+
+
+@pytest.mark.parametrize('memory', [False, True])
+def test_duplicate_run_links_survive_filters_and_cache_restart(tmp_path, memory, monkeypatch):
+    from org.metadatacenter.test_history_cache import DerivedCache
+    reports, ci, view = fixture(tmp_path)
+    if memory:
+        def unavailable(*args):
+            raise OSError('read-only filesystem')
+        monkeypatch.setattr(DerivedCache, 'write', unavailable)
+    for machine, outcome in [('a', 'failed'), ('a', 'passed'), ('b', 'failed')]:
+        tag = machine + '-' + outcome
+        run = m.make_run('same', 'cedar-workspace', '2026-11-01',
+                         [{'name': 'edit', 'suite': 'Browser', 'status': outcome}],
+                         origin='CLI', outcome=outcome, diagnostic=tag, command=tag,
+                         machine={'id': machine, 'label': machine.upper()})
+        s.save(reports / 'test-monitor/runs' / (tag + '.json'), run)
+    expected = {machine: m.inventory(tmp_path, reports, ci, machine) for machine in (None, 'a', 'b')}
+    before = {}
+    for current in (view, HistoryView(tmp_path, reports, ci)):
+        if current is not view and not memory:
+            monkeypatch.setattr(m, 'load_runs', lambda *_: pytest.fail('reparsed on restart'))
+        for machine, count in [(None, 3), ('a', 2), ('b', 1)]:
+            index = json.loads(current.index(machine))
+            version = index['version']
+            rows = current.runs(version)['runs']
+            assert rows == [browser_run(run) for run in expected[machine]['runs']]
+            assert len({row['id'] for row in rows}) == len(rows) == count
+            with pytest.raises(ValueError, match='Unknown run'):
+                current.run_evidence(version, 'same')
+            for row in rows:
+                key, tag = row['id'], row['command']
+                assert before.setdefault(tag, key) == key
+                assert current.runs(version, category='Frontend', query=tag)['runs'] == [row]
+                detail = current.run_evidence(version, key)
+                assert detail['id'] == row['runId'] == 'same'
+                assert detail['diagnostic'] == tag and detail['outcome'] == row['outcome']
+            [suite] = index['data']['suites']
+            assert current.run_evidence(version, suite['runKey'])['command'] == rows[0]['command']
+            [test] = all_rows(current, index)
+            history = current.evidence(version, test['id'])['history']
+            assert [h['runKey'] for h in history] == [row['id'] for row in rows]
+            if machine:
+                other = 'a-failed' if machine == 'b' else 'b-failed'
+                with pytest.raises(ValueError, match='Unknown run'):
+                    current.run_evidence(version, before[other])

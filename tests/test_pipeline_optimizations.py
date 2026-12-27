@@ -311,7 +311,7 @@ class MechanicalDevBumpTest(unittest.TestCase):
     def test_mechanical_path_classifier_and_retryable_probe_error(self):
         self.assertTrue(DevelopmentVerifier._is_mechanical_version_path("pom.xml"))
         self.assertTrue(DevelopmentVerifier._is_mechanical_version_path("cedar-openview-src/package-lock.json"))
-        self.assertTrue(DevelopmentVerifier._is_mechanical_version_path("cedar-openview-dist/main.js"))
+        self.assertFalse(DevelopmentVerifier._is_mechanical_version_path("cedar-openview-dist/main.js"))
         self.assertFalse(DevelopmentVerifier._is_mechanical_version_path("src/main/java/Foo.java"))
         self.assertFalse(DevelopmentVerifier._is_mechanical_version_path(
             "cedar-artifact-server-application/src/main/resources/assets/swagger-api/swagger.json"

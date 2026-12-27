@@ -369,8 +369,9 @@ def retain_command(home, repo, cwd, command, lines, code, started, source_root=N
         identity = source_identity(Path(source_root) if source_root else Path(home)/repo)
     except Exception as error:
         identity = {'unavailable': type(error).__name__}
-    from org.metadatacenter.test_history_sync import machine
+    from org.metadatacenter.test_history_sync import known_secrets, machine, record_scrubber
     host = machine(home)
+    scrub = record_scrubber(known_secrets())
     for group, tests in groups or [([],[])]:
         labelled = {}
         if any(java_class(test) for test in tests):
@@ -382,7 +383,7 @@ def retain_command(home, repo, cwd, command, lines, code, started, source_root=N
                        origin='CLI execution', machine=host, reportDigests=[hashlib.sha256(p.read_bytes()).hexdigest() for p in group],
                        diagnostic=clean('\n'.join(lines[-160:])), **labelled)
         # Escaped JSON, because test names can deliberately contain lone surrogates.
-        atomic_file.write_json(directory/(run['id']+'.json'), run)
+        atomic_file.write_json(directory/(run['id']+'.json'), scrub(run))
 
 
 def journey_runs(r):
@@ -639,11 +640,23 @@ class Evidence:
     with the position of that run, and becomes a full observation only when its test is read.
     """
 
-    def __init__(self, runs, labels=None):
-        """A selection of the runs passes the labels of all of them, so that a test keeps the same identity in both."""
+    def __init__(self, runs, labels=None, machine_id=None):
+        """Choose keys and class labels before filtering so all projections agree."""
         labels = java_labels(runs) if labels is None else labels
-        self.runs, self.heads, self.suites, self.entries = runs, [], [], {}
-        for position, run in enumerate(runs):
+        self.runs, self.heads, self.suites, self.entries = [], [], [], {}
+        identifiers = Counter(run['id'] for run in runs)
+        for ordinal, run in enumerate(runs):
+            if machine_id and (run.get('machine') or {}).get('id') != machine_id:
+                continue
+            # A generation position survives search, machine projections and a cache restart.
+            # Keep the original id for retry matching and for unambiguous legacy links.
+            key = run['id']
+            if identifiers[key] > 1 or not key:
+                key = f'row:{ordinal}'
+                while key in identifiers:
+                    key = ':' + key
+            position = len(self.runs)
+            self.runs.append(run)
             repository, suites = checkout(run['repository']), {}
             for verdict, attempts, recovered in run_observations(run):
                 suite = current_suite(verdict, labels)
@@ -651,7 +664,7 @@ class Evidence:
                 counts = suites.setdefault(suite, {})
                 counts[verdict['status']] = counts.get(verdict['status'], 0) + 1
             self.suites.append(suites)
-            self.heads.append({'run':run['id'], 'at':run['at'], 'source':run.get('source'), 'machine':run.get('machine'),
+            self.heads.append({'run':run['id'], 'runKey':key, 'at':run['at'], 'source':run.get('source'), 'machine':run.get('machine'),
                                'retryOf':run.get('retryOf'), 'origin':run['origin'],
                                'category':'End-to-end' if run['category']=='End-to-end' else category(repository)})
 
@@ -675,12 +688,16 @@ class Projection:
                 total.update(counts)
                 if run['outcome'] == 'passed':
                     sizes[(repository, suite)].append((_when(run['at']), sum(counts.values()), {'run': run['id'], 'at': run['at']}))
-            self.runs.append({k:v for k,v in run.items() if k!='tests'} | {'counts':dict(total)})
+            key = evidence.heads[position]['runKey']
+            self.runs.append({k:v for k,v in run.items() if k not in ('tests', 'runKey')} | {'counts':dict(total)})
+            if key != run['id']:
+                self.runs[-1]['runKey'] = key
             for suite in suites or (run.get('command') or run['origin'],):
                 self.suites.setdefault((repository, suite), {
                     'repository':repository, 'name':suite, 'category':evidence.heads[position]['category'], 'at':run['at'],
                     'machine':run.get('machine'), 'run':run['id'], 'counts':dict(suites.get(suite, {})),
-                    'outcome':run['outcome'], 'known':suite in suites})
+                    'outcome':run['outcome'], 'known':suite in suites,
+                    'runKey':key})
         self.complete = {key: complete_runs(value) for key, value in sizes.items()}
 
     def test(self, key, history):
@@ -711,8 +728,8 @@ class Projection:
         return {'tests':tests,'suites':list(self.suites.values()),'categories':categories,'runs':self.runs,'warnings':list(warnings)}
 
 
-def summarize(runs, warnings=(), *, labels=None):
-    evidence = Evidence(runs, labels)
+def summarize(runs, warnings=(), *, labels=None, machine_id=None):
+    evidence = Evidence(runs, labels, machine_id)
     projection = Projection(evidence)
     return projection.report([projection.test(key, observations(key[1], entries, evidence.heads))
                               for key, entries in evidence.entries.items()], warnings)
@@ -721,24 +738,24 @@ def summarize(runs, warnings=(), *, labels=None):
 def inventory(home, reports, ci_root=None, machine_id=None):
     """The whole projection derived at once, against which the tests compare the board's cached view."""
     runs, warnings = load_runs(home, reports, ci_root)
+    from org.metadatacenter import test_history_sync as sharing
+    scrub = sharing.record_scrubber(sharing.known_secrets())
     sync_status = None
     if Path(reports) == Path(home)/'.cedar/reports':
-        from org.metadatacenter import test_history_sync as sharing
         host = sharing.machine(home)
         remote, issues = sharing.shared_runs(home)
         warnings.extend(issues)
-        combined = {run['id']: run for run in remote}
-        # Fresh local evidence takes precedence over its previously published version.
-        for run in runs:
-            run = sharing.public_record(sharing.attributed(run, host))
-            combined[run['id']] = run
-        runs = sorted(combined.values(), key=lambda r:(r['at'],r['id']), reverse=True)
+        # Local files take precedence over published copies but may share a run id.
+        runs = [scrub(sharing.attributed(run, host)) for run in runs]
+        local = {run['id'] for run in runs}
+        runs.extend(run for run in scrub(remote) if run['id'] not in local)
+        runs.sort(key=lambda r:(r['at'],r['id']), reverse=True)
         sync_status = sharing.read(Path(home)/sharing.RELATIVE_ROOT/'sync.json', {})
         if sync_status.get('error'):
             warnings.append(sync_status['error'])
+    else:
+        runs = scrub(runs)
     machines = {r['machine']['id']:r['machine'] for r in runs if r.get('machine')}
-    labels = java_labels(runs)
-    if machine_id:
-        runs = [r for r in runs if r.get('machine', {}).get('id') == machine_id]
-    return {**summarize(runs, warnings, labels=labels), 'machines': sorted(machines.values(), key=lambda m:m['label']),
+    return {**summarize(runs, scrub(warnings), machine_id=machine_id),
+            'machines': sorted(machines.values(), key=lambda m:m['label']),
             'sync': sync_status}

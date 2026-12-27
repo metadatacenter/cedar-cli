@@ -166,7 +166,7 @@ def _cee_files() -> dict[str, str]:
     dev_model = "1.0.28-dev.20261107.g06be587cca8c.t1858"
     pin = f"npm:@org.metadatacenter/cedar-model-typescript-library@{dev_model}"
     lock_entry = {"version": dev_model, "resolved": route_module.nexus_tarball_url(
-        "@org.metadatacenter/cedar-model-typescript-library", dev_model), "integrity": "sha512-dev"}
+        "@org.metadatacenter/cedar-model-typescript-library", dev_model), "integrity": f"sha512-{dev_model}"}
     manifest = lambda name: json.dumps(  # noqa: E731
         {"name": name, "version": "2.0.34-dev.20261107.a1648a13",
          "dependencies": {"cedar-model-typescript-library": pin}}, indent=2) + "\n"
@@ -267,7 +267,7 @@ class World(Tools):
             ["node", "scripts/test-gate.mjs", "prepare"],
         ):
             root = json.loads((cwd / "package.json").read_text())
-            definition = next(row for row in PACKAGES.values() if (self.home / row.repository) == cwd)
+            definition = next(row for row in PACKAGES.values() if row.repository == cwd.name)
             stage = cwd / definition.stage_directory
             stage.mkdir(parents=True, exist_ok=True)
             dev = "-dev." in root["version"]
@@ -344,6 +344,7 @@ class World(Tools):
             head = pull.get("head") or git(origin, "rev-parse", "develop")
             return Result(0, json.dumps({
                 "state": pull["state"], "headRefOid": head,
+                "baseRefName": "main", "baseRefOid": git(origin, "rev-parse", "main"),
                 "mergeCommit": {"oid": pull["merge"]} if pull.get("merge") else None,
                 "statusCheckRollup": [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
                                        "conclusion": "SUCCESS"}]}), "")
@@ -387,7 +388,8 @@ class World(Tools):
                 for event in ("push", "pull_request")), 1)
         conclusion = "failure" if revision in self.failing_ci else "success"
         return GithubCIProbe(repository, revision, (
-            {"id": 1, "name": "Test", "event": "push", "head_sha": revision, "status": "completed",
+            {"id": 1, "name": "Test", "event": "push", "head_sha": revision, "head_branch": "develop",
+             "path": ".github/workflows/test.yml", "status": "completed",
              "conclusion": conclusion, "html_url": "https://ci/1"},
             {"id": 2, "name": "Test", "event": "pull_request", "head_sha": revision, "status": "completed",
              "conclusion": conclusion, "html_url": "https://ci/2"},
@@ -754,6 +756,7 @@ def test_wait_for_runs_skips_local_ci_when_exact_sha_github_actions_already_gree
     def green_actions(repository, commit, **kwargs):
         return GithubCIProbe(repository, commit, (
             {"id": 101, "name": "CI", "head_sha": commit, "event": "push",
+             "head_branch": "develop", "path": ".github/workflows/ci.yml",
              "status": "completed", "conclusion": "success", "html_url": "https://example/101"},
         ), 1)
 
@@ -775,7 +778,8 @@ def test_develop_publishes_dev_package_for_model_when_nexus_credentials_set(worl
 
     def wrapped_npm(cwd, *args, check=True):
         if args[0] == "publish" and args[1] == "./dist":
-            published_calls.append((cwd, args, json.loads((Path(cwd) / "dist" / "package.json").read_text())))
+            manifest = json.loads((Path(cwd) / "dist" / "package.json").read_text())
+            published_calls.append((git(cwd, "rev-parse", "HEAD"), args, manifest))
             return Result(0, "+ @org.metadatacenter/cedar-model-typescript-library\n", "")
         return original_npm(cwd, *args, check=check)
 
@@ -787,13 +791,13 @@ def test_develop_publishes_dev_package_for_model_when_nexus_credentials_set(worl
 
     assert finished["conclusion"] == "released"
     assert len(published_calls) == 1
-    cwd, args, manifest = published_calls[0]
+    source, args, manifest = published_calls[0]
     advance = finished["packages"][0]["evidence"]["develop"]["commit"]
-    assert git(cwd, "rev-parse", "HEAD") == advance
+    assert source == advance
     assert "--tag" in args and "dev" in args
     assert manifest["name"] == "@org.metadatacenter/cedar-model-typescript-library"
     assert manifest["version"].startswith("1.0.29-dev.")
-    assert manifest["version"].endswith(git(cwd, "rev-parse", "--short=7", advance))
+    assert manifest["version"].endswith(git(world.home / PACKAGES["model"].repository, "rev-parse", "--short=7", advance))
     assert finished["packages"][0]["evidence"]["develop"]["devPublished"] is True
 
 
@@ -1335,7 +1339,8 @@ COMMIT = "c" * 40
 
 def _actions(*runs):
     return lambda repository, commit, **_: GithubCIProbe(repository, commit, tuple(
-        {"head_sha": COMMIT, "status": "completed", "event": "push", "html_url": f"https://ci/{row['id']}", **row}
+        {"head_sha": COMMIT, "status": "completed", "event": "push", "head_branch": "develop",
+         "path": f".github/workflows/{row['name']}.yml", "html_url": f"https://ci/{row['id']}", **row}
         for row in runs), 1)
 
 
@@ -1349,7 +1354,7 @@ def _wait(world, tmp_path, probe, **kwargs):
 
 def test_a_cancelled_run_is_answered_by_the_run_that_replaced_it(world, tmp_path):
     _, wait = _wait(world, tmp_path, _actions(
-        {"id": 2, "name": "Test", "event": "pull_request", "conclusion": "success"},
+        {"id": 2, "name": "Test", "event": "push", "conclusion": "success"},
         {"id": 1, "name": "Test", "conclusion": "cancelled"},
         {"id": 3, "name": "Train", "conclusion": "failure", "path": route_module.TRAIN_WORKFLOW_PATH}))
     assert [run["id"] for run in wait()["runs"]] == [2]
@@ -1447,6 +1452,8 @@ def test_a_resumed_advance_builds_its_package_again_and_keeps_its_evidence(world
     assert evidence["develop"]["base"] == evidence["merge"]["commit"]
     assert evidence["develop"]["paths"] == ["package-dist.json", "package-lock.json", "package.json"]
     assert evidence["development-checks"]["mechanicalAdvance"] is True and len(posted) == 1
+    assert (f"description=release-v2 {evidence['develop']['commit']} "
+            "mechanical dev advance 1.0.29-dev; build & package verified locally") in posted[0]
 
 
 def test_a_resumed_consumer_advance_records_the_model_it_returned_to(world, tmp_path):

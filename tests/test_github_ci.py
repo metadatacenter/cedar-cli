@@ -164,19 +164,19 @@ class CommitStatusTest(unittest.TestCase):
         matching = self._statuses({
             "context": "cedar/local-ci",
             "state": "success",
-            "description": f"3 job(s) passed locally in 2 min; registry {current[:8]}",
+            "description": f"3 job(s) passed locally in 2 min; registry {current[:8]}; push all",
             "updated_at": "2026-11-10T10:00:00Z",
         })
         mismatched = self._statuses({
             "context": "cedar/local-ci",
             "state": "success",
-            "description": f"3 job(s) passed locally in 2 min; registry {stale[:8]}",
+            "description": f"3 job(s) passed locally in 2 min; registry {stale[:8]}; push all",
             "updated_at": "2026-11-10T10:00:00Z",
         })
         attestation = self._statuses({
             "context": "cedar/local-ci",
             "state": "success",
-            "description": "release version bump on verified tree",
+            "description": "release-v2 " + "a" * 40 + " mechanical 3.0.14-SNAPSHOT advance; verified via local cedar-project",
             "updated_at": "2026-11-10T10:00:00Z",
         })
 

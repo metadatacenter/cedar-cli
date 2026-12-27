@@ -278,6 +278,46 @@ def test_a_secret_reaches_neither_the_log_nor_a_file_that_outlives_its_step(work
             assert "hunter2" not in content and encoded not in content, path
 
 
+@pytest.mark.parametrize("abort", [False, True])
+def test_step_command_files_are_consumed_then_removed_even_on_interrupt(workspace, abort):
+    marker = "fake-ci-password"
+    coverage = workspace.coverage("""\
+        test:
+          runs-on: macos-latest
+          steps:
+            - id: write
+              run: |
+                value='${{ secrets.BMIR_NEXUS_PASSWORD }}'
+                echo "NEXT=$value" >> "$GITHUB_ENV"
+                echo "answer=$value" >> "$GITHUB_OUTPUT"
+                echo "/$value" >> "$GITHUB_PATH"
+                echo "$value" >> "$GITHUB_STEP_SUMMARY"
+            - run: |
+                test "$NEXT" = '${{ steps.write.outputs.answer }}'
+                test "${PATH%%:*}" = "/$NEXT"
+        """)
+
+    def interrupted(command, **kwargs):
+        # Abort after the step has written every command file but before the runner reads them.
+        subprocess.run(command, **kwargs, check=True)
+        raise KeyboardInterrupt
+
+    runner = workspace.runner(coverage.revision, secrets={"BMIR_NEXUS_PASSWORD": marker},
+                              command_runner=interrupted if abort else subprocess.Popen)
+    if abort:
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(coverage.legs[0], {})
+    else:
+        result = runner.run(coverage.legs[0], {})
+        assert result.conclusion == "success", log(result)
+    meta = runner.run_directory / "jobs/ci.yml-test/meta"
+    for pattern in ("env", "path", "summary.md", "output-*", "variables-*", "step-*.sh"):
+        assert not list(meta.glob(pattern))
+    for path in runner.run_directory.rglob("*"):
+        if path.is_file():
+            assert marker.encode() not in path.read_bytes(), path
+
+
 def test_a_log_hides_a_secret_that_contains_another_whole(tmp_path):
     written = _Log(tmp_path / "job.log", {"A": "abc", "B": "abcdef", "C": "", "D": "one\ntwo",
                                              "NEXUS_USERNAME": "cedar"})

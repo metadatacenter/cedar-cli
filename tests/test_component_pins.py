@@ -567,7 +567,7 @@ class SettleTest(unittest.TestCase):
 
     def test_a_component_written_in_one_pass_is_pushed_and_awaited_before_the_next(self):
         cee = lambda moves, blocked=None: SimpleNamespace(
-            repository="cedar-embeddable-editor", moves=moves, follows_head=True, blocked=blocked)
+            repository="cedar-embeddable-editor", moves=moves, awaiting_ci=bool(blocked), blocked=blocked)
         plans = iter([
             [cee(True)],                                  # first pass: CEE's model pin moves
             [cee(False, "2.0.35-dev.x is not in the registry yet")],  # waiting for CEE's CI
@@ -594,8 +594,8 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(1, len(sleeps))
 
     def test_the_wait_asks_again_when_a_remote_does_not_answer(self):
-        waiting = SimpleNamespace(repository="cee", follows_head=True, blocked="not published yet")
-        published = SimpleNamespace(repository="cee", follows_head=True, blocked=None)
+        waiting = SimpleNamespace(repository="cee", awaiting_ci=True, blocked="not published yet")
+        published = SimpleNamespace(repository="cee", awaiting_ci=False, blocked=None)
         answers = iter([ComponentPinError("cannot reach the registry"), [waiting], [published]])
 
         def answer(*_args, **_kwargs):

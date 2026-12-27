@@ -3,9 +3,11 @@
 The checks need only the standard library, so they run wherever the suite does.
 """
 import ast
+import builtins
 from functools import lru_cache
 from pathlib import Path
 import re
+import symtable
 
 import pytest
 
@@ -38,6 +40,27 @@ def imports(tree):
 def unused_imports(tree):
     used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     return [(name, line) for name, line in imports(tree) if name not in used]
+
+
+def undefined_globals(source):
+    """Check global reads in every lexical scope, including rarely taken error paths.
+
+    Let Python distinguish locals and closures from globals. This checks for missing
+    bindings, not whether every branch assigns a value before it is read.
+    """
+    module = symtable.symtable(source, '<source>', 'exec')
+    # The loader supplies __file__/__cached__, and Python 3.14 generates a binding
+    # for conditional annotations that does not appear among the source assignments.
+    defined = set(vars(builtins)) | {'__file__', '__cached__', '__conditional_annotations__'}
+    defined.update(symbol.get_name() for symbol in module.get_symbols()
+                   if symbol.is_assigned() or symbol.is_imported())
+    scopes = [module]
+    while scopes:
+        scope = scopes.pop()
+        scopes.extend(scope.get_children())
+        for symbol in scope.get_symbols():
+            if symbol.is_referenced() and symbol.is_global() and symbol.get_name() not in defined:
+                yield symbol.get_name(), scope.get_name(), scope.get_lineno()
 
 
 def names_taken_from(module, tree):
@@ -112,6 +135,24 @@ def test_every_import_is_used():
 
 def test_no_definition_replaces_another():
     assert findings([*SOURCES, *TESTS], lambda path: duplicate_definitions(parsed(path))) == {}
+
+
+def test_production_globals_are_defined():
+    assert findings(SOURCES, lambda path: undefined_globals(path.read_text(encoding='utf-8'))) == {}
+
+
+def test_missing_formatter_in_exception_handler_is_detected():
+    source = """\
+def report(prefix):
+    def format_error():
+        try:
+            return int(prefix)
+        except ValueError as error:
+            return escape(str(error))
+    return format_error()
+"""
+    assert list(undefined_globals(source)) == [('escape', 'format_error', 2)]
+    assert not list(undefined_globals('from html import escape\n' + source))
 
 
 def test_annotations_are_types():

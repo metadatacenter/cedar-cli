@@ -215,6 +215,8 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
                    registry: Registry, *, source_environment: dict, post: bool,
                    reporter: Callable[[str], None], runner=subprocess.run,
                    parallel: int | None = None) -> RepositoryOutcome:
+    if not coverage.covered or (coverage.repository, coverage.revision) != (repository, revision):
+        return RepositoryOutcome(repository, revision, "uncovered", "no matching coverage plan")
     if parallel is None:
         from org.metadatacenter.util.InvocationContext import default_local_ci_parallel
         parallel = default_local_ci_parallel()
@@ -232,6 +234,10 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
     credentials = environment_with_nexus_credentials(dict(source_environment))
     secrets = {name: credentials[name] for name in ("BMIR_NEXUS_USERNAME", "BMIR_NEXUS_PASSWORD")
                if credentials.get(name)}
+    missing = sorted({name for leg in legs for name in leg.required_secrets if not secrets.get(name)})
+    if missing:
+        return RepositoryOutcome(repository, revision, "uncovered",
+                                 f"missing required secrets: {', '.join(missing)}")
     needs_docker = any("docker" in leg.config.requires or runs_in_linux(leg.leg, leg.config)
                        for leg in legs if leg.config)
     if needs_docker and not _docker_ready(clean):
@@ -246,7 +252,7 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
     run_directory = _new_run_directory(evidence.root(source_environment) / "runs", run_name)
     job_runner = JobRunner(
         cedar_home=cedar_home, repository=repository, revision=revision,
-        parent=parents[0] if parents else None, run_directory=run_directory, environment=clean,
+        parent=coverage.before, run_directory=run_directory, environment=clean,
         secrets=secrets, maven_repository=evidence.root(source_environment) / "maven" / "repository",
         reporter=reporter, branch=registry.branch(repository))
     exclusions = {leg.config.exclusive for leg in legs if leg.config and leg.config.exclusive}
@@ -262,6 +268,7 @@ def run_repository(cedar_home: Path, repository: str, revision: str, coverage: R
         "revision": revision,
         "tree": git(root, "rev-parse", f"{revision}^{{tree}}"),
         "parent": parents[0] if parents else None,
+        "pushBefore": coverage.before,
         "conclusion": "failure" if failed else "success",
         "covered": coverage.covered,
         "registrySha256": registry.digest(repository),
@@ -301,7 +308,7 @@ def _with_log_digest(record: dict) -> dict:
 
 
 def run(cedar_home, repositories: list[str], *, revisions: dict[str, str] | None = None,
-        jobs: int = 2, parallel: int | None = None, post: bool = True,
+        push_bases: dict[str, str] | None = None, jobs: int = 2, parallel: int | None = None, post: bool = True,
         reporter: Callable[[str], None] = print,
         source_environment: dict | None = None) -> list[RepositoryOutcome]:
     cedar_home = Path(cedar_home)
@@ -318,7 +325,9 @@ def run(cedar_home, repositories: list[str], *, revisions: dict[str, str] | None
         except LocalCIError as error:
             outcomes.append(RepositoryOutcome(repository, revisions.get(repository, ""), "error", str(error)))
             continue
-        coverage = repository_coverage(cedar_home, repository, revision, registry, branch=branch)
+        coverage = repository_coverage(cedar_home, repository, revision, registry, branch=branch,
+                                       before=(push_bases or {}).get(repository),
+                                       environment=source_environment)
         if not coverage.runs_ci and not coverage.problems:
             outcomes.append(RepositoryOutcome(repository, revision, "no-ci",
                                               f"no workflow runs on a push of this commit to {branch}"))

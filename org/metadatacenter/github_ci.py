@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
+from pathlib import Path
 import re
 import subprocess
 import time
@@ -54,57 +56,29 @@ def probe_exact_commit(
         f"repos/metadatacenter/{repository}/actions/runs"
         f"?head_sha={revision}&per_page=20"
     )
+
+    def fetch(page):
+        url = route if page == 1 else f"{route}&page={page}"
+        return _gh_api_json(url, runner=runner, environment=environment, delays=())
+
     for index in range(total):
         attempt = index + 1
         try:
-            result = runner(
-                ["gh", "api", route],
-                text=True,
-                capture_output=True,
-                check=False,
-                env=environment,
-            )
-        except OSError as error:
-            detail = str(error)
-            if index < len(delays) and _transient_error(detail):
+            # Restart at page one after a transient error. Never splice two attempts.
+            runs = _collect_pages(fetch, "workflow_runs", 20)
+        except GithubCIProbeError as error:
+            if index < len(delays) and _transient_error(str(error).removeprefix(route)):
                 delay = delays[index]
                 if reporter:
                     reporter(
                         f"{repository} {revision[:8]} CI probe attempt {attempt}/{total} "
-                        f"failed transiently ({detail}); retrying in {delay:g}s"
+                        f"failed transiently ({error}); retrying in {delay:g}s"
                     )
                 sleeper(delay)
                 continue
             raise GithubCIProbeError(
-                f"{repository} {revision[:8]} CI state is unreadable: {detail}"
+                f"{repository} {revision[:8]} CI state is unreadable: {error}"
             ) from error
-        detail = (result.stderr or result.stdout or "").strip()
-        if result.returncode:
-            if index < len(delays) and _transient_error(detail):
-                delay = delays[index]
-                if reporter:
-                    reporter(
-                        f"{repository} {revision[:8]} CI probe attempt {attempt}/{total} "
-                        f"failed transiently ({detail.splitlines()[-1] if detail else result.returncode}); "
-                        f"retrying in {delay:g}s"
-                    )
-                sleeper(delay)
-                continue
-            raise GithubCIProbeError(
-                f"{repository} {revision[:8]} CI state is unreadable: "
-                f"{detail.splitlines()[-1] if detail else f'exit {result.returncode}'}"
-            )
-        try:
-            payload = json.loads(result.stdout or "")
-        except json.JSONDecodeError as error:
-            raise GithubCIProbeError(
-                f"{repository} {revision[:8]} CI state is malformed JSON"
-            ) from error
-        runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
-        if not isinstance(runs, list):
-            raise GithubCIProbeError(
-                f"{repository} {revision[:8]} CI response has no workflow_runs list"
-            )
         if runs:
             return GithubCIProbe(repository, revision, tuple(runs), attempt)
         if index < len(delays):
@@ -208,8 +182,9 @@ def _gh_api_json(
                 capture_output=True,
                 check=False,
                 env=environment,
+                **({"timeout": 60} if runner is subprocess.run else {}),
             )
-        except OSError as error:
+        except (OSError, subprocess.TimeoutExpired) as error:
             detail = str(error)
             if index < len(delays) and _transient_error(detail):
                 sleeper(delays[index])
@@ -225,10 +200,60 @@ def _gh_api_json(
                 continue
             raise GithubCIProbeError(f"{route}: {last_line}")
         try:
-            return json.loads(stdout or "null")
+            return json.loads(stdout)
         except (json.JSONDecodeError, TypeError) as error:
             raise GithubCIProbeError(f"{route}: malformed JSON") from error
     raise AssertionError("unreachable gh api retry state")
+
+
+def _collect_pages(fetch, key: str, size: int) -> list[dict]:
+    """Keep API order. An advertised count must be met by distinct records.
+
+    Older responses without a count require a short final page. Bound the walk
+    even if a broken endpoint keeps returning new data without a terminator.
+    """
+    records = []
+    seen = {}
+    for page in range(1, 101):
+        payload = fetch(page)
+        if not isinstance(payload, dict) or not isinstance(payload.get(key), list):
+            raise GithubCIProbeError(f"page {page} has no {key} list")
+        batch = payload[key]
+        count = payload.get("total_count")
+        if "total_count" in payload and (type(count) is not int or count < 0):
+            raise GithubCIProbeError(f"invalid {key} total_count")
+        if page == 1:
+            expected = count
+        elif expected != count:
+            raise GithubCIProbeError(f"{key} total_count changed during pagination")
+        previous = len(records)
+        for record in batch:
+            if not isinstance(record, dict):
+                raise GithubCIProbeError(f"invalid {key} entry on page {page}")
+            identity = record.get("id")
+            if ("id" not in record and page == 1 and len(batch) < size
+                    and (count is None or key == "jobs" and count == len(batch))):
+                # Single-page summaries can omit IDs. Never guess across pages.
+                records.append(record)
+                continue
+            if type(identity) is not int or identity < 0:
+                raise GithubCIProbeError(f"invalid {key} ID on page {page}")
+            if identity in seen:
+                if seen[identity] != record:
+                    raise GithubCIProbeError(f"conflicting {key} entries for ID {identity}")
+                continue
+            seen[identity] = record
+            records.append(record)
+        if batch and len(records) == previous:
+            raise GithubCIProbeError(f"repeated {key} page {page}")
+        if expected is None:
+            if len(batch) < size:
+                return records
+        elif len(records) == expected:
+            return records
+        elif len(records) > expected or not batch:
+            raise GithubCIProbeError(f"incomplete {key}: received {len(records)} of {expected}")
+    raise GithubCIProbeError(f"incomplete {key}: page limit exceeded")
 
 
 def fetch_run_jobs(
@@ -256,27 +281,14 @@ def fetch_run_jobs(
     )
     last_error = GithubCIProbeError(f"{base}: no page size was asked for")
     for page_size in page_sizes:
-        collected: list[dict] = []
-        page = 1
+        def fetch(page):
+            extra = "filter=latest&" if attempt is None else ""
+            route = f"{base}?{extra}per_page={page_size}&page={page}"
+            return _gh_api_json(route, runner=runner, environment=environment,
+                                sleeper=sleeper, delays=delays)
+
         try:
-            while True:
-                sep = "?"
-                extra = "filter=latest&" if attempt is None else ""
-                route = f"{base}{sep}{extra}per_page={page_size}&page={page}"
-                payload = _gh_api_json(
-                    route, runner=runner, environment=environment,
-                    sleeper=sleeper, delays=delays,
-                )
-                if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
-                    raise GithubCIProbeError(f"{base}: response has no jobs list")
-                batch = [job for job in payload["jobs"] if isinstance(job, dict)]
-                collected.extend(batch)
-                total_count = payload.get("total_count")
-                if not batch or len(batch) < page_size:
-                    return collected
-                if isinstance(total_count, int) and len(collected) >= total_count:
-                    return collected
-                page += 1
+            return _collect_pages(fetch, "jobs", page_size)
         except GithubCIProbeError as error:
             last_error = error
             if not _transient_error(str(error)):
@@ -291,6 +303,7 @@ def newest_commit_status(repository: str, revision: str, context: str, *, runner
     runner = runner or subprocess.run
     ours: list[dict] = []
     page = 1
+    previous = []
     while page <= 10:
         route = (
             f"repos/metadatacenter/{repository}/commits/{revision}/statuses?per_page=100"
@@ -307,23 +320,77 @@ def newest_commit_status(repository: str, revision: str, context: str, *, runner
             if detail == "malformed JSON":
                 return None, f"the {context} status is malformed"
             return None, f"the {context} status is unreadable: {detail[:120]}"
-        if not isinstance(statuses, list):
+        if not isinstance(statuses, list) or not all(isinstance(row, dict) for row in statuses):
             return None, f"the {context} status is malformed"
+        if statuses and statuses == previous:
+            return None, f"the {context} status page repeated"
+        previous = statuses
         ours.extend(status for status in statuses
                     if isinstance(status, dict) and status.get("context") == context)
         if len(statuses) < 100:
             break
         page += 1
+    else:
+        return None, f"the {context} statuses are incomplete"
     if not ours:
         return None, f"no {context} status on {revision[:8]}"
     return max(ours, key=lambda status: status.get("updated_at") or status.get("created_at") or ""), ""
 
 
-_LOCAL_CI_REGISTRY_MARK = re.compile(r"\bregistry ([0-9a-f]{8})\b")
+_VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+_RELEASE_ATTESTATION = re.compile(
+    rf"mechanical {_VERSION}-SNAPSHOT advance; verified via local cedar-project"
+    rf"|mechanical dev advance {_VERSION}-dev; build & package verified locally"
+)
+_LOCAL_STATUS = re.compile(
+    r"[1-9][0-9]* job\(s\) (passed|failed) locally in [1-9][0-9]* min; "
+    r"registry ([0-9a-f]{8}); push (all|[0-9a-f]{40})"
+)
+
+
+def push_before(repository: str, revision: str, branch: str, environment=None) -> str | None:
+    """Only a matching push payload identifies a range. Local refs may span several pushes."""
+    env = os.environ if environment is None else environment
+    path = env.get("GITHUB_EVENT_PATH")
+    if not path or env.get("GITHUB_EVENT_NAME") != "push":
+        return None
+    try:
+        event = json.loads(Path(path).read_bytes())
+    except (ValueError, OSError):
+        return None
+    if (not isinstance(event, dict) or not isinstance(event.get("repository"), dict)
+            or event["repository"].get("full_name") != f"metadatacenter/{repository}"
+            or event.get("ref") != f"refs/heads/{branch}" or event.get("after") != revision):
+        return None
+    before = event.get("before")
+    if isinstance(before, str) and re.fullmatch("[0-9a-f]{40}", before) and before != revision:
+        return before
+    return None
+
+
+def release_attestation(revision: str, detail: str) -> str:
+    """Distinguish commit-bound checks from statuses issued by the old path-only classifier."""
+    return f"release-v2 {revision} {detail}"
+
+
+def status_matches(status: dict, digest: str | None, before: str | None, *, revision: str) -> bool:
+    """Ordinary pre-range statuses cannot prove which path-filtered jobs ran."""
+    if digest is None:
+        return True
+    text = status.get("description")
+    if not isinstance(text, str) or len(text) > 140:
+        return False
+    prefix = release_attestation(revision, "")
+    if text.startswith(prefix):
+        return bool(status.get("state") == "success" and re.fullmatch("[0-9a-f]{40}", revision)
+                    and _RELEASE_ATTESTATION.fullmatch(text[len(prefix):]))
+    mark = _LOCAL_STATUS.fullmatch(text)
+    return bool(mark and mark[2] == digest[:8] and mark[3] in ("all", before)
+                and (mark[1] == "passed") == (status.get("state") == "success"))
 
 
 def local_ci_passed(repository: str, revision: str, context: str = LOCAL_CI_STATUS_CONTEXT, *,
-                    registry_digest: str | None = None,
+                    registry_digest: str | None = None, before: str | None = None,
                     runner=None, environment=None) -> bool:
     """Whether a machine that ran local CI at the commit published a passing result.
 
@@ -336,11 +403,9 @@ def local_ci_passed(repository: str, revision: str, context: str = LOCAL_CI_STAT
                                            environment=environment)
     if newest is None or newest.get("state") != "success":
         return False
-    if registry_digest is not None:
-        named = _LOCAL_CI_REGISTRY_MARK.search(newest.get("description") or "")
-        if named and named[1] != registry_digest[:8]:
-            return False
-    return True
+    if before is None:
+        before = push_before(repository, revision, "develop", environment)
+    return status_matches(newest, registry_digest, before, revision=revision)
 
 
 def run_url(record: dict) -> str:

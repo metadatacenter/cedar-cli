@@ -5,12 +5,15 @@ import datetime as dt
 from org.metadatacenter.release_timings import timed_wait
 from pathlib import Path
 import fnmatch
+import hashlib
 import json
 import re
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 import yaml
 from org.metadatacenter.github_ci import (
+    release_attestation,
     probe_exact_commit, develop_runs, finished_runs, latest_runs_by_name, run_url, GithubCIProbeError,
     unanswered_workflows,
     LOCAL_CI_STATUS_CONTEXT,
@@ -19,7 +22,8 @@ from org.metadatacenter.release_support.errors import ReleaseError, RetryableRel
 from org.metadatacenter.release_support.acceptance import ReleaseAcceptance
 from org.metadatacenter.release_support.output import console
 from org.metadatacenter.release_support.policy import (
-    GENERATED_VERSION_FILE_GLOBS,
+    GENERATED_VERSION_FILE_GLOBS, GIT_SHA_RE, NEXT_VERSION_RE, NPM_VERSION_SURFACES,
+    LICENSE_COPYRIGHT_RE, exact_marker,
     _development_only_repositories,
 )
 from org.metadatacenter.util.InvocationContext import invocation_environment
@@ -30,140 +34,198 @@ AGGREGATORS = {'cedar-libraries': 'ci.yml', 'cedar-project': 'ci.yml'}
 # is more likely an outage worth a person's attention.
 OUTSIDE_FAULT_RERUNS = 2
 
-_MECHANICAL_FILENAMES = frozenset({
-    'pom.xml',
-    'package.json',
-    'package-lock.json',
-    'package-dist.json',
-    'license.txt',
-    'cedar-images-base.sh',
-    'frontend-train.json',
-    'version.json',
-})
+_VERSION = re.compile(rb'[0-9]+\.[0-9]+\.[0-9]+(?:-SNAPSHOT)?')
 
-_OPENAPI_VERSION_VALUE_RE = re.compile(r'^[0-9]+(?:\.[0-9]+)+(?:-SNAPSHOT)?$')
-_OPENAPI_JSON_VERSION_LINE_RE = re.compile(r'^[+-]\s*"version"\s*:\s*"[^"]+"\s*,?\s*$')
-_OPENAPI_YAML_VERSION_LINE_RE = re.compile(r'^[+-]\s*version:\s*[\'"]?[^\'"]+[\'"]?\s*$')
+
+def _version_change(old: bytes, new: bytes):
+    """Find the one version transition, allowing repeated references to the same version."""
+    left, right = _VERSION.findall(old), _VERSION.findall(new)
+    changes = {(a, b) for a, b in zip(left, right) if a != b}
+    if len(left) != len(right) or len(changes) != 1:
+        return None
+    source, target = changes.pop()
+    return source.decode(), target.decode()
+
+
+def _unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _npm_version_only(path, old, new, versions):
+    """Only the package version and the lock's root package version are stamped."""
+    package = json.loads(old, object_pairs_hook=_unique_keys)
+    updated = json.loads(new, object_pairs_hook=_unique_keys)
+    source, target = package['version'], updated['version']
+    if (not isinstance(source, str) or not isinstance(target, str) or source == target
+            or not _VERSION.fullmatch(source.encode()) or not _VERSION.fullmatch(target.encode())
+            or versions and versions != (source, target)):
+        return False
+    package['version'] = target
+    if path.endswith('package-lock.json'):
+        root = package['packages']['']
+        if root['version'] != source:
+            return False
+        root['version'] = target
+    # Compare serialized values to distinguish JSON booleans from numbers.
+    return json.dumps(package, sort_keys=True) == json.dumps(updated, sort_keys=True)
 
 
 class DevelopmentVerifier:
     @staticmethod
     def _is_mechanical_version_path(path: str) -> bool:
-        name = path.rsplit('/', 1)[-1]
-        if name in _MECHANICAL_FILENAMES:
-            return True
-        if any(part.endswith('-dist') for part in path.split('/')[:-1]):
-            return True
-        if name.startswith('cedar-version') or name.endswith('-version.properties'):
-            return True
-        return False
+        return Path(path).name in {'pom.xml', 'package.json', 'package-lock.json'}
 
     @staticmethod
     def _is_openapi_version_path(path: str) -> bool:
         return any(fnmatch.fnmatch(path, glob) for glob in GENERATED_VERSION_FILE_GLOBS)
 
     @classmethod
-    def _is_mechanical_openapi_diff(
-        cls, root: Path, base_sha: str, path: str, runner, environment,
-    ) -> bool:
-        """True only when an OpenAPI asset was modified in place with exclusively an info.version change."""
-        try:
-            diff = runner(
-                ['git', '-C', str(root), 'diff', '--unified=0', '--no-color', f'{base_sha}..HEAD', '--', path],
-                text=True, capture_output=True, check=False, env=environment,
-            )
-        except OSError:
+    def _version_only(cls, path, old, new, versions):
+        if not (cls._is_mechanical_version_path(path) or cls._is_openapi_version_path(path)):
             return False
-        if getattr(diff, 'returncode', 1) != 0:
+        if Path(path).name in ('package.json', 'package-lock.json'):
+            return _npm_version_only(path, old, new, versions)
+        source, target = versions or _version_change(old, new) or (None, None)
+        if not source or source == target:
             return False
-        lines = (getattr(diff, 'stdout', '') or '').splitlines()
-        changed = [
-            line for line in lines
-            if (line.startswith('+') or line.startswith('-'))
-            and not line.startswith('+++') and not line.startswith('---')
-        ]
-        removed = [line for line in changed if line.startswith('-')]
-        added = [line for line in changed if line.startswith('+')]
-        if len(removed) != 1 or len(added) != 1:
-            return False
-        line_re = _OPENAPI_JSON_VERSION_LINE_RE if path.endswith('.json') else _OPENAPI_YAML_VERSION_LINE_RE
-        if not line_re.match(removed[0]) or not line_re.match(added[0]):
-            return False
-        try:
-            old_show = runner(
-                ['git', '-C', str(root), 'show', f'{base_sha}:{path}'],
-                text=True, capture_output=True, check=False, env=environment,
-            )
-            new_show = runner(
-                ['git', '-C', str(root), 'show', f'HEAD:{path}'],
-                text=True, capture_output=True, check=False, env=environment,
-            )
-        except OSError:
-            return False
-        if getattr(old_show, 'returncode', 1) != 0 or getattr(new_show, 'returncode', 1) != 0:
-            return False
-        try:
-            loader = json.loads if path.endswith('.json') else yaml.safe_load
-            old_doc = loader(getattr(old_show, 'stdout', '') or '')
-            new_doc = loader(getattr(new_show, 'stdout', '') or '')
-        except (ValueError, yaml.YAMLError):
-            return False
-        if not isinstance(old_doc, dict) or not isinstance(new_doc, dict):
-            return False
-        old_info = old_doc.get('info')
-        new_info = new_doc.get('info')
-        if not isinstance(old_info, dict) or not isinstance(new_info, dict):
-            return False
-        old_ver = old_info.get('version')
-        new_ver = new_info.get('version')
-        if (
-            not isinstance(old_ver, str)
-            or not isinstance(new_ver, str)
-            or old_ver == new_ver
-            or not _OPENAPI_VERSION_VALUE_RE.fullmatch(old_ver)
-            or not _OPENAPI_VERSION_VALUE_RE.fullmatch(new_ver)
-        ):
-            return False
-        expected_doc = dict(old_doc)
-        expected_doc['info'] = {**old_info, 'version': new_ver}
-        return expected_doc == new_doc
+        if Path(path).name == 'pom.xml':
+            # Without the train source version, never infer it from an unrelated dependency.
+            if not versions:
+                pom = ET.fromstring(old)
+                if source not in (pom.findtext('{*}version'), pom.findtext('{*}parent/{*}version'),
+                                  pom.findtext('{*}properties/{*}cedar.version')):
+                    return False
+            # This is the exact replacement made by ReleaseVersionPreparer._stamp_maven.
+            return exact_marker(source).sub(target.encode(), old) == new and old != new
+        loader = json.loads if path.endswith('.json') else yaml.safe_load
+        return (loader(old)['info']['version'] == source and loader(new)['info']['version'] == target
+                and old.replace(source.encode(), target.encode(), 1) == new)
 
     @classmethod
-    def _repository_diff_is_mechanical(cls, workspace: Path, repo: str, base_sha: str, runner, environment) -> bool:
+    def _repository_diff_is_mechanical(cls, workspace: Path, repo: str, base_sha: str, runner,
+                                       environment, *, manifest=None, integrated=None) -> bool:
+        """Check committed bytes and modes, never a filename or a working-copy diff alone.
+
+        The release preparer records the exact generated files, including verified component
+        pins, Docker defaults and audit lock hashes. Without that inventory only a pure version
+        substitution can be recognized. The status writer always requires the inventory.
+        """
         root = workspace / repo
-        if not root.is_dir() or not base_sha:
+        if not root.is_dir() or not isinstance(base_sha, str) or not GIT_SHA_RE.fullmatch(base_sha):
             return False
+
+        def git(*args):
+            result = runner(['git', '-C', str(root), *args], capture_output=True, check=False,
+                            env=environment)
+            if result.returncode or not isinstance(result.stdout, bytes):
+                raise ValueError('cannot read exact release tree')
+            return result.stdout
+
         try:
-            diff = runner(
-                ['git', '-C', str(root), 'diff', '--name-status', f'{base_sha}..HEAD'],
-                text=True, capture_output=True, check=False, env=environment,
-            )
-        except OSError:
+            head = git('rev-parse', 'HEAD').decode().strip()
+            if not GIT_SHA_RE.fullmatch(head):
+                return False
+            versions = expected = None
+            if manifest is not None:
+                prepared = manifest['versionPreparation']['nextDevelopment']
+                source, target = manifest['sourceVersion'], manifest['nextDevelopmentVersion']
+                versions = source, target
+                record = prepared['repositories'][repo]
+                expected = record['fileSha256']
+                if (not NEXT_VERSION_RE.fullmatch(source) or not NEXT_VERSION_RE.fullmatch(target)
+                        or source == target or prepared['version'] != target
+                        or record['revision'] != base_sha or integrated['base'] != base_sha
+                        or integrated['commit'] != head or git('rev-parse', 'HEAD^1').decode().strip() != base_sha
+                        or integrated['tree'] != git('rev-parse', 'HEAD^{tree}').decode().strip()
+                        or not isinstance(expected, dict) or sorted(expected) != record['changedFiles']
+                        or git('status', '--porcelain', '--untracked-files=normal')):
+                    return False
+            raw = git('diff', '--raw', '--no-abbrev', '--no-renames', '-z', base_sha, head, '--')
+            entries = raw.split(b'\0')
+            if entries.pop() or len(entries) % 2:
+                return False
+            paths = [path.decode() for path in entries[1::2]]
+            if expected is not None and sorted(paths) != sorted(expected):
+                return False
+            for header, path in zip(entries[::2], paths):
+                mode, new_mode, before, after, status = header.decode().split()
+                if status != 'M' or mode != ':' + new_mode or new_mode not in ('100644', '100755'):
+                    return False
+                new = git('cat-file', 'blob', after)
+                if expected is not None and hashlib.sha256(new).hexdigest() != expected[path]:
+                    return False
+                old = git('cat-file', 'blob', before)
+                if cls._version_only(path, old, new, versions):
+                    continue
+                if manifest is None or not cls._prepared_change(manifest, repo, path, old, new):
+                    return False
+            return True
+        except (OSError, ValueError, KeyError, TypeError, ET.ParseError, yaml.YAMLError):
             return False
-        if getattr(diff, 'returncode', 1) != 0:
-            return False
-        entries: list[tuple[str, str]] = []
-        for raw in (getattr(diff, 'stdout', '') or '').splitlines():
-            line = raw.strip()
-            if not line:
+
+    @staticmethod
+    def _prepared_change(manifest, repo, path, old, new):
+        """Check the other generated edits in addition to the prepared file hashes."""
+        source, target = manifest['sourceVersion'], manifest['nextDevelopmentVersion']
+        if path == 'license.txt':
+            year = str(dt.datetime.fromisoformat(manifest['createdAt']).year)
+            text = old.decode()
+            match = LICENSE_COPYRIGHT_RE.search(text)
+            return bool(match and (text[:match.start(1)] + year + text[match.end(1):]).encode() == new)
+        if repo == 'cedar-development' and path in ('ops/build/frontend-train.json', 'ops/frontend-train.json'):
+            # Refreshing audit baselines can change only the lock hashes, in place.
+            previous, updated = json.loads(old), json.loads(new)
+            for a, b in zip(previous['auditBaselines'], updated['auditBaselines']):
+                if not re.fullmatch('[a-f0-9]{64}', b['sha256']):
+                    return False
+                a['sha256'] = b['sha256']
+            return (json.dumps(previous, indent=2) + '\n').encode() == new
+        assignments = []
+        if repo == 'cedar-development' and path == 'bin/util/set-env-generic.sh':
+            assignments = ['export CEDAR_VERSION']
+        elif repo == 'cedar-docker-deploy' and Path(path).name == '.env':
+            assignments = ['CEDAR_DOCKER_VERSION']
+        elif repo == 'cedar-docker-build' and Path(path).name == 'Dockerfile':
+            assignments = ['ENV CEDAR_VERSION']
+        elif repo == 'cedar-docker-build' and path == 'bin/cedar-images-base.sh':
+            assignments = ['export IMAGE_VERSION', 'export CEDAR_MAVEN_VERSION']
+            for name, value in (manifest.get('dockerFrontendDefaults') or {}).get('nextDevelopment', {}).items():
+                prefix = f'export {name}='.encode()
+                old = re.sub(rb'^' + re.escape(prefix) + rb'.*$', lambda _: prefix + value.encode(),
+                             old, flags=re.MULTILINE)
+        if assignments:
+            for key in assignments:
+                pattern = exact_marker(f'{key}={source}')
+                old, count = pattern.subn(f'{key}={target}'.encode(), old)
+                if not count:
+                    return False
+            return old == new
+        # Recover the exact, previously verified pinned package before version stamping.
+        frontend = manifest['frontendPreparation']
+        for entry in [*frontend.get('consumers', []), *frontend.get('components', [])]:
+            if entry['repository'] != repo:
                 continue
-            parts = line.split('\t', 1)
-            if len(parts) == 2:
-                entries.append((parts[0], parts[1]))
-            else:
-                # Compatibility with stubbed runners returning plain filenames.
-                entries.append(('M', parts[0]))
-        for status, path in entries:
-            if cls._is_mechanical_version_path(path):
-                continue
-            if (
-                status == 'M'
-                and cls._is_openapi_version_path(path)
-                and cls._is_mechanical_openapi_diff(root, base_sha, path, runner, environment)
-            ):
-                continue
-            return False
-        return True
+            for kind in ('manifest', 'lock'):
+                if entry[kind] != path:
+                    continue
+                content = new
+                if str(Path(path).parent) in NPM_VERSION_SURFACES.get(repo, ()):
+                    package = json.loads(new)
+                    if package['version'] != manifest['nextDevelopmentVersion']:
+                        return False
+                    package['version'] = manifest['sourceVersion']
+                    if kind == 'lock':
+                        lock_root = package['packages']['']
+                        if lock_root['version'] != manifest['nextDevelopmentVersion']:
+                            return False
+                        lock_root['version'] = manifest['sourceVersion']
+                    content = (json.dumps(package, indent=2) + '\n').encode()
+                return hashlib.sha256(content).hexdigest() == entry[kind + 'Sha256']
+        return False
+
     def __init__(self, state, *, acceptance=None, runner=None, probe=None, sleeper=time.sleep,
                  polls=90, delay=20, timeout=1800, clock=time.monotonic, environment=None,
                  local_ci=None):
@@ -175,6 +237,7 @@ class DevelopmentVerifier:
         self.sleeper, self.polls, self.delay = sleeper, polls, delay
         self.timeout, self.clock = timeout, clock
         self.local_ci = local_ci or self._run_local_ci
+        self.push_bases = {}
 
     @staticmethod
     def _command(*args, **kwargs):
@@ -186,6 +249,7 @@ class DevelopmentVerifier:
     def _run_local_ci(self, repo, revision):
         from org.metadatacenter.local_ci.gates import cedar_home_from, run_here
         return run_here(cedar_home_from(self.environment), repo, revision, environment=self.environment,
+                        before=self.push_bases.get((repo, revision)),
                         reporter=lambda line: console.print(f'  {line}', markup=False))
 
     def _answer_locally(self, evidence, repo, revision, reason):
@@ -259,9 +323,14 @@ class DevelopmentVerifier:
             rerun_failed_jobs)
         cedar_home = cedar_home_from(self.environment)
 
+        self.push_bases = {
+            (record['repository'], record['develop']['commit']): record['develop'].get('base')
+            for record in records.values()
+        }
+
         def check_local(item):
             repo, revision = item
-            return local_answer(cedar_home, repo, revision,
+            return local_answer(cedar_home, repo, revision, before=self.push_bases.get(item),
                                 environment=self.environment, runner=self.runner)
 
         complete = set()
@@ -485,11 +554,18 @@ class DevelopmentVerifier:
         """
         sources = manifest.get('sourceRepositories') or {}
         gated = [record for record in records.values() if record['repository'] not in development_only]
+        if not gated or not any(item['repository'] == 'cedar-project' for item in gated):
+            return None
+
+        def verified_tree(record):
+            repo = record['repository']
+            return self._repository_diff_is_mechanical(
+                workspace, repo, sources.get(repo, ''), self.runner, self.environment,
+                manifest=manifest, integrated=record['develop'])
+
         for record in gated:
             repo = record['repository']
-            if not self._repository_diff_is_mechanical(
-                workspace, repo, sources.get(repo, ''), self.runner, self.environment
-            ):
+            if not verified_tree(record):
                 console.print(
                     f'Development CI: {repo} has non-mechanical changes; using remote GitHub verification.',
                     markup=False,
@@ -502,7 +578,8 @@ class DevelopmentVerifier:
         attempt_dir = Path(manifest['frontendPreparation']['workspace']).parent
         local_m2 = attempt_dir / 'build-cache' / 'nextDevelopment' / 'm2' / 'repository'
         threads = manifest.get('buildConcurrency', {}).get('mavenThreads', 4)
-        if not evidence.get('localProjectPassed'):
+        trees = {record['repository']: record['develop']['tree'] for record in gated}
+        if not evidence.get('localProjectPassed') or evidence.get('localProjectTrees') != trees:
             console.print(
                 f'Development CI: all {len(gated)} gated repositories contain mechanical version/pin '
                 f'bumps; running local cedar-project verification (-T {threads}).',
@@ -519,6 +596,9 @@ class DevelopmentVerifier:
             if result.returncode:
                 tail = '\n'.join((result.stderr or result.stdout or '').splitlines()[-40:])
                 raise ReleaseError(f'Local next-development cedar-project verification failed:\n{tail}')
+            if not all(verified_tree(record) for record in gated):
+                return None
+            evidence['localProjectTrees'] = trees
             evidence['localProjectPassed'] = True
             self.save(evidence)
 
@@ -532,10 +612,10 @@ class DevelopmentVerifier:
                     'status': 'no-workflow',
                     'reason': 'No workflow in the prepared source; release build gates apply',
                 }
-            desc = (
-                f"mechanical {manifest.get('nextDevelopmentVersion', 'snapshot')} advance; "
+            desc = release_attestation(
+                revision, f"mechanical {manifest['nextDevelopmentVersion']} advance; "
                 "verified via local cedar-project"
-            )[:140]
+            )
             posted = self.runner(
                 [
                     'gh', 'api', '--method', 'POST',

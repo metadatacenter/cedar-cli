@@ -78,13 +78,18 @@ def workflows_at(repository, revision: str) -> list[Workflow]:
     return result
 
 
-def changed_files(repository, revision: str) -> list[str] | None:
-    """The files the push of `revision` changes against its first parent, or None for a root."""
-    parents = git(repository, "rev-list", "--parents", "-n", "1", revision).split()[1:]
-    if not parents:
+def changed_files(repository, revision: str, before: str | None = None) -> list[str] | None:
+    """GitHub compares the two push endpoints. Without a usable diff include all paths."""
+    if not before or before == "0" * 40:
         return None
-    # Without -z Git quotes and escapes a name outside ASCII, and no filter would match it.
-    output = git(repository, "diff", "--name-only", "--no-renames", "-z", parents[0], revision)
+    # New branches, missing objects and large pushes cannot safely narrow the job set.
+    try:
+        count = git(repository, "rev-list", "--count", "--max-count=1001", f"{before}..{revision}")
+        if int(count) > 1000:
+            return None
+        output = git(repository, "diff", "--name-only", "--no-renames", "-z", before, revision, "--")
+    except (LocalCIError, ValueError):
+        return None
     return [name for name in output.split("\0") if name]
 
 
@@ -176,6 +181,9 @@ def triggered_by_push(document: dict, branch: str, changed: list[str] | None) ->
     paths = trigger.get("paths")
     paths_ignored = trigger.get("paths-ignore")
     if changed is None:
+        # Conservatively run every potential job, but still report invalid filters.
+        for pattern in [*(paths or []), *(paths_ignored or [])]:
+            _glob_expression(str(pattern).removeprefix("!"))
         return True
     if paths is not None:
         return any(_filter([str(item) for item in paths], path) for path in changed)

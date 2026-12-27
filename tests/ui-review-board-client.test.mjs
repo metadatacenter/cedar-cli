@@ -420,3 +420,59 @@ test('stale run-evidence click cannot overwrite a later click and 409 triggers r
   assert.match(element('#test-run-detail').innerHTML,/repo-b/);
   assert.doesNotMatch(element('#test-run-detail').innerHTML,/repo-a/);
 });
+
+test('duplicate run links select the same evidence from history, suites and individual tests',async()=>{
+  const elements=new Map(),requests=[];
+  let links=[];
+  const element=selector=>{
+    if(!elements.has(selector))elements.set(selector,{innerHTML:'',scrollTop:0,scrollIntoView:()=>{},
+      querySelectorAll(query){
+        if(query!=='[data-test-run]')return [];
+        links=Array.from(this.innerHTML.matchAll(/data-test-run="([^"]+)"/g),m=>({dataset:{testRun:m[1]}}));
+        return links;
+      }});
+    return elements.get(selector);
+  };
+  const common={repository:'cedar-workspace',origin:'CLI',at:'2026-11-01',category:'Frontend'};
+  const runs=['failed','passed'].map((outcome,n)=>({...common,id:'same',runKey:'row:'+n,
+    outcome,counts:{[outcome]:1},diagnostic:'evidence-'+outcome}));
+  const data={version:'snapshot',categories:[],warnings:[],machines:[],
+    suites:[{...runs[1],run:'same',name:'Browser',known:true}],
+    tests:[{...common,id:'t',name:'edit',suite:'Browser',failures:1,attempts:2,recovered:0,
+      latest:{...common,status:'failed'},history:runs.map(r=>({...common,run:r.id,runKey:r.runKey,status:r.outcome}))}]};
+  const context={data,URLSearchParams,esc:String,document:{activeElement:null},setInterval:()=>{},$:element,
+    fetch:async url=>{
+      const {pathname,searchParams:q}=new URL(url,'http://board');
+      assert.equal(q.get('version'),'snapshot');
+      if(pathname==='/api/test-runs'){
+        assert.equal(q.get('category'),'Frontend');
+        const rows=runs.filter(r=>r.outcome.includes(q.get('q'))).map(({id,runKey,diagnostic,...r})=>({...r,id:runKey,runId:id}));
+        return {ok:true,json:async()=>({runs:rows})};
+      }
+      assert.equal(pathname,'/api/test-run');
+      requests.push(q.get('id'));
+      return {ok:true,json:async()=>runs.find(r=>r.runKey===q.get('id'))};
+    }};
+  runInNewContext(monitor,context);
+  runInNewContext("testMode=true;testData=data;testView='history';testCategory='Frontend';",context);
+  async function check(...outcomes){
+    await context.renderTests();
+    assert.equal(links.length,outcomes.length);
+    for(const [i,outcome] of outcomes.entries()){
+      links[i].onclick();
+      await settle();
+      assert.match(element('#test-run-detail').innerHTML,new RegExp('evidence-'+outcome));
+    }
+  }
+  await check('failed','passed');
+  runInNewContext("testSearch='passed';",context);
+  await check('passed');
+  runInNewContext("testSearch='';testView='suites';",context);
+  await check('passed');
+  runInNewContext("testView='all';",context);
+  await check('failed','passed');
+  assert.deepEqual(requests,['row:0','row:1'],'cache each row independently within the snapshot');
+  data.runs=runs;
+  runInNewContext("testView='history';",context);
+  await check('failed','passed');
+});

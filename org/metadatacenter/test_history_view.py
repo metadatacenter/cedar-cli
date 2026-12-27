@@ -89,9 +89,14 @@ def browser_row(test):
 
 def browser_run(run):
     """A run as the Run history table lists it, without the full evidence its detail view fetches."""
-    return {k: run[k] for k in (
+    row = {k: run[k] for k in (
         'id', 'repository', 'origin', 'retryOf', 'outcome', 'counts', 'at', 'machine', 'category', 'command',
     ) if k in run}
+    # The slim row's id is the lookup key. The evidence itself always carries the
+    # original run id, also available here when the two differ.
+    if 'runKey' in run:
+        row.update(id=run['runKey'], runId=run['id'])
+    return row
 
 
 def browser_index(report):
@@ -230,6 +235,8 @@ class HistoryView:
         self.home, self.reports = Path(home).resolve(), Path(reports).resolve()
         self.ci = (Path(ci_root) if ci_root is not None else Path.home() / '.cedar/local-ci').resolve()
         self.shared = self.reports == self.home / '.cedar/reports'
+        # Request and background threads may not inherit the invoking CLI profile.
+        self.secrets = sharing.known_secrets()
         self.inputs = None
         # The lock guards what requests read: the published generation and its snapshots. The
         # build lock admits one thread at a time to derive a new generation, which takes most of
@@ -270,7 +277,7 @@ class HistoryView:
                 host = sharing.machine(self.home)
             files = [(path, file_identity(path)) for folder in ('shared', 'outbox')
                      for path in sorted((root / folder).glob('v1/*/*.json.gz'))]
-        return host, files
+        return sharing.public_record(host, self.secrets), files
 
     def _restore(self):
         self.restore_attempted = True
@@ -371,22 +378,23 @@ class HistoryView:
             local = self._stored_local(host)
         if local is None:
             local = self._load_local()
-        if self.shared:
-            for position, run in enumerate(local):
-                local[position] = sharing.public_record(sharing.attributed(run, host))
+        scrub = sharing.record_scrubber(self.secrets)
+        for position, run in enumerate(local):
+            local[position] = scrub(sharing.attributed(run, host) if self.shared else run)
+        self.local_warnings = scrub(self.local_warnings)
         warnings = list(self.local_warnings)
-        shared, contents = self._shared_runs(bundles, {run['id'] for run in local}, warnings)
+        shared, contents = self._shared_runs(bundles, {run['id'] for run in local}, warnings, scrub)
         self._derive(host, local, shared, contents, warnings, self._key(host, bundles), archive)
         return True
 
-    def _shared_runs(self, bundles, local, warnings):
+    def _shared_runs(self, bundles, local, warnings, scrub):
         """The newest version of each run that only a bundle holds, by revision, and what each bundle holds."""
         latest, contents, names = {}, {}, {}
         for asset, (path, valid) in bundles.items():
             held, records = self.contents.get(asset) if valid else None, None
             if held is None:
                 try:
-                    records = sharing.decode_bundle(path.read_bytes(), asset)
+                    records = scrub(sharing.decode_bundle(path.read_bytes(), asset))
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError):
                     warnings.append('Unreadable shared history bundle: ' + path.name)
                     continue
@@ -405,7 +413,7 @@ class HistoryView:
                 runs[revision] = monitor.share_names(run, names)
         for asset, revisions in absent.items():
             try:
-                records = sharing.decode_bundle(bundles[asset][0].read_bytes(), asset)
+                records = scrub(sharing.decode_bundle(bundles[asset][0].read_bytes(), asset))
                 runs.update((record['revision'], record['run']) for record in records if record['revision'] in revisions)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError):
                 warnings.append('Unreadable shared history bundle: ' + bundles[asset][0].name)

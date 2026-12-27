@@ -142,15 +142,22 @@ def remove_containers():
         return 1
     output = Worker.execute_generic_shell_commands([
         f"""
-ids=$(
-docker ps -a --format '{{{{.ID}}}} {{{{.Image}}}}' |
-    awk -v prefix="{prefix}/cedar-" 'index($2, prefix) == 1 {{print $1}}'
-)
+set -o pipefail
+cedar_containers() {{
+    docker ps -a --format '{{{{.ID}}}} {{{{.Image}}}}' |
+        awk -v prefix="{prefix}/cedar-" 'index($2, prefix) == 1 {{print $1}}'
+}}
+ids=$(cedar_containers) || exit $?
 if [ -z "${{ids}}" ]; then
-echo 'No CEDAR containers found.'
-exit 0
+    echo 'No CEDAR containers found.'
+    exit 0
 fi
-docker rm -f ${{ids}}
+docker rm -f ${{ids}} || exit $?
+remaining=$(cedar_containers) || exit $?
+if [ -n "$remaining" ]; then
+    echo 'CEDAR containers remain after removal.' >&2
+    exit 1
+fi
 """
     ],
         title="Removing all CEDAR containers",
@@ -173,15 +180,16 @@ def remove_images():
     # Only an untagged image goes by its ID.
     output = Worker.execute_generic_shell_commands([
         f"""
+set -o pipefail
 images=$(
 docker images --format '{{{{.Repository}}}} {{{{.Tag}}}} {{{{.ID}}}}' |
     awk -v prefix="{prefix}/cedar-" -v base="{base_prefix}/cedar-" \
         'index($1, prefix) == 1 || index($1, base) == 1 {{print ($2 == "<none>" ? $3 : $1 ":" $2)}}' |
     sort -u
-)
+) || exit $?
 if [ -z "${{images}}" ]; then
-echo 'No CEDAR images found.'
-exit 0
+    echo 'No CEDAR images found.'
+    exit 0
 fi
 docker rmi ${{images}}
 """
@@ -194,11 +202,14 @@ docker rmi ${{images}}
 def remove_network():
     output = Worker.execute_generic_shell_commands([
         """
-if docker network inspect cedarnet > /dev/null 2>&1; then
-    docker network rm cedarnet
-else
-    echo 'CEDAR network is already absent.'
-fi
+networks=$(docker network ls --format '{{.Name}}') || exit $?
+for network in $networks; do
+    if [ "$network" = cedarnet ]; then
+        docker network rm cedarnet
+        exit $?
+    fi
+done
+echo 'CEDAR network is already absent.'
 """
     ],
         title="Removing CEDAR network",
@@ -209,6 +220,7 @@ fi
 def remove_volumes():
     output = Worker.execute_generic_shell_commands([
         """
+volumes=$(docker volume ls --format '{{.Name}}') || exit $?
 failed=0
 for volume in \
     cedar_ca cedar_cert \
@@ -225,11 +237,13 @@ for volume in \
     log_frontend_monitoring log_frontend_bridging log_frontend_workspace \
     log_frontend_template_designer
 do
-    if docker volume inspect "${volume}" > /dev/null 2>&1; then
-        docker volume rm "${volume}" || failed=1
-    else
-        echo "Already absent: ${volume}"
-    fi
+    for present in $volumes; do
+        if [ "$present" = "$volume" ]; then
+            docker volume rm "$volume" || failed=1
+            continue 2
+        fi
+    done
+    echo "Already absent: $volume"
 done
 exit ${failed}
 """

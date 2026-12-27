@@ -15,7 +15,7 @@ from org.metadatacenter.docker_support import policy as _policy_component
 
 
 def _train_image_names(stack, services=()):
-    selected = tuple(services) if services else _policy_component.STATUS_SERVICE_ORDER[stack]
+    selected = tuple(services) if services else _policy_component.STATUS_SERVICE_ORDER.get(stack, ())
     names = []
     for service in selected:
         if stack == 'infrastructure':
@@ -35,23 +35,30 @@ def _inspect_image(reference):
         inspected = json.loads(result.stdout)
     except json.JSONDecodeError as error:
         return None, f'Could not parse docker image inspect for {reference}: {error}'
-    if not isinstance(inspected, list) or len(inspected) != 1:
+    if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
         return None, f'docker image inspect returned an invalid result for {reference}'
     return inspected[0], None
 
 
 def _prepare_train_images(train, stack_names, pull, environment, services_by_stack=None):
     services_by_stack = services_by_stack or {}
+    required = []
+    for stack in stack_names:
+        names = _train_image_names(stack, services_by_stack.get(stack, ()))
+        if not names:
+            _output_component.console.print(
+                f'{stack} is outside the verified Docker train inventory.', markup=False)
+            return False
+        required.extend(names)
+    if not required:
+        _output_component.console.print('[red]No Docker train images selected.[/red]')
+        return False
     try:
         completion = DockerTrain.completion(train)
     except ValueError as error:
         _output_component.console.print(f'[red]❌ {escape(str(error))}[/red]')
         return False
     inventory = {entry['image']: entry for entry in completion['images']}
-    required = []
-    for stack in stack_names:
-        required.extend(_train_image_names(
-            stack, services_by_stack.get(stack, ())))
 
     for image in required:
         record = inventory.get(image)
@@ -60,7 +67,11 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
                 f'[red]❌ Docker completion record for {train} does not contain {image}.[/red]'
             )
             return False
-        expected_reference = DockerImages.reference(image, train, environment)
+        try:
+            expected_reference = DockerImages.reference(image, train, environment)
+        except ValueError as error:
+            _output_component.console.print(str(error), style='red', markup=False)
+            return False
         if record['reference'] != expected_reference:
             _output_component.console.print(
                 f'[red]❌ {image} is configured as {expected_reference}, but the completed '
@@ -74,19 +85,20 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
             result = _engine_component._docker_command(['pull', expected_reference])
             if result.returncode != 0:
                 _output_component.console.print(
-                    f'[red]❌ Could not pull {expected_reference}: '
-                    f'{result.stderr.strip() or result.stdout.strip()}[/red]'
+                    f'❌ Could not pull {expected_reference}: '
+                    f'{result.stderr.strip() or result.stdout.strip()}', style='red', markup=False
                 )
                 return False
             inspected, inspect_error = _inspect_image(expected_reference)
         if inspected is None:
-            _output_component.console.print(f'[red]❌ {inspect_error}[/red]')
+            _output_component.console.print(str(inspect_error), style='red', markup=False)
             return False
 
         repository = expected_reference.rsplit(':', 1)[0]
         expected_digest = f'{repository}@{record["digest"]}'
         # A locally built image has no registry digest, which Docker reports as null.
-        if expected_digest not in (inspected.get('RepoDigests') or []):
+        digests = inspected.get('RepoDigests')
+        if not isinstance(digests, list) or expected_digest not in digests:
             _output_component.console.print(
                 f'[red]❌ {expected_reference} is not the completed train image '
                 f'{expected_digest}. Refusing to start it.[/red]'
