@@ -524,8 +524,8 @@ def prepare_checks(repo, build_root, cedar_home, environment, commands):
         artifact = available[name]
         if hashlib.sha256(artifact.read_bytes()).hexdigest() != artifact.stem:
             raise ReactorError(f'Corrupt integration artifact: {artifact}')
-        # Keep test bundles outside the source tree: Tailwind scans local JavaScript
-        # and would otherwise compile sibling-only classes into the designer.
+        # Keep test bundles outside the source tree, so a sibling's bundle never
+        # becomes one of the designer's build inputs.
         target = Path(build_root).parent / '.reactor-checks' / (name + '.js')
         target.parent.mkdir(exist_ok=True)
         with tarfile.open(artifact) as archive:
