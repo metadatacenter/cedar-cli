@@ -930,6 +930,31 @@ def make_handler(reports):
                 if url.path == '/api/test-evidence':
                     result = history.evidence(query.get('version', [''])[0], query.get('id', [''])[0])
                     return self.history_response(json.dumps(result, separators=(',', ':')).encode())
+                if url.path == '/api/test-rows':
+                    try:
+                        page = int(query.get('page', ['0'])[0])
+                        page_size = int(query.get('pageSize', ['100'])[0])
+                    except ValueError as error:
+                        raise ValueError('Invalid page parameter') from error
+                    result = history.rows(
+                        query.get('version', [''])[0],
+                        view=query.get('view', ['attention'])[0],
+                        category=query.get('category', ['all'])[0],
+                        query=query.get('q', [''])[0],
+                        page=page,
+                        page_size=page_size,
+                    )
+                    return self.history_response(json.dumps(result, separators=(',', ':')).encode())
+                if url.path == '/api/test-runs':
+                    result = history.runs(
+                        query.get('version', [''])[0],
+                        category=query.get('category', ['all'])[0],
+                        query=query.get('q', [''])[0],
+                    )
+                    return self.history_response(json.dumps(result, separators=(',', ':')).encode())
+                if url.path == '/api/test-run':
+                    result = history.run_evidence(query.get('version', [''])[0], query.get('id', [''])[0])
+                    return self.history_response(json.dumps(result, separators=(',', ':')).encode())
                 if url.path == '/api/index':
                     captures = discover_captures(reports)
                     latest = latest_captures(reports, captures)

@@ -1,7 +1,8 @@
 """Cached, read-only browser projections of complete test evidence.
 
-The index is small; individual histories remain complete and are fetched against
-the exact snapshot that supplied the selected row. Nothing here prunes evidence.
+The index holds summary counts and suites; test rows, run rows, and individual
+histories remain complete and are fetched against the exact snapshot that
+supplied the selected view. Nothing here prunes evidence.
 """
 from collections import OrderedDict, defaultdict
 import hashlib
@@ -15,7 +16,7 @@ import uuid
 import zlib
 
 from org.metadatacenter import test_monitor as monitor, test_history_sync as sharing
-from org.metadatacenter.test_history_cache import DerivedCache, code_identity, encoded
+from org.metadatacenter.test_history_cache import DerivedCache, code_identity, encoded, safe_text
 
 
 def file_identity(path):
@@ -51,8 +52,29 @@ class EvidenceInputs:
         return all(file_identity(path) == identity for path, identity in self.paths.items())
 
 
+def _result_kind(test):
+    if test.get('supersededBy'):
+        return 'retired'
+    latest = test.get('latest') or {}
+    if latest.get('status') == 'failed':
+        return 'historical' if latest.get('origin') == 'Historical failure bundle' else 'failed'
+    return 'passing' if latest.get('status') == 'passed' else 'other'
+
+
+def _is_attention(test):
+    latest = test.get('latest') or {}
+    return not test.get('supersededBy') and (latest.get('status') == 'failed' or (test.get('failures') or 0) > 1)
+
+
+def _search_text(record):
+    return safe_text(' '.join(
+        '' if record.get(key) is None else str(record.get(key))
+        for key in ('name', 'repository', 'suite', 'command', 'origin')
+    ).lower())
+
+
 def browser_row(test):
-    """A test as the index lists it, without the history its evidence supplies."""
+    """A test as the paginated table lists it, without the history its evidence supplies."""
     recent = []
     for observation in test['history']:
         if not observation.get('retryOf'):
@@ -65,9 +87,20 @@ def browser_row(test):
             'recent': recent}
 
 
+def browser_run(run):
+    """A run as the Run history table lists it, without the full evidence its detail view fetches."""
+    return {k: run[k] for k in (
+        'id', 'repository', 'origin', 'retryOf', 'outcome', 'counts', 'at', 'machine', 'category', 'command',
+    ) if k in run}
+
+
 def browser_index(report):
-    return {**{k: v for k, v in report.items() if k not in ('tests', 'sync', 'warnings')},
-            'tests': [browser_row(test) for test in report['tests']]}
+    """The lightweight summary index returned by /api/test-history."""
+    tests = report['tests']
+    return {**{k: v for k, v in report.items() if k not in ('tests', 'runs', 'sync', 'warnings')},
+            'testCount': len(tests),
+            'attentionCount': sum(1 for test in tests if _is_attention(test)),
+            'runCount': len(report['runs'])}
 
 
 class SnapshotExpired(ValueError):
@@ -87,20 +120,109 @@ class Details:
                 'supersededBy': test['supersededBy']}
 
 
+class DiskRowStore:
+    def __init__(self, disk):
+        self.disk = disk
+
+    def query(self, machine, *, view='attention', category='all', query='', page=0, page_size=100):
+        return self.disk.query_test_rows(machine, view=view, category=category, query=query,
+                                         page=page, page_size=page_size)
+
+    def by_id(self, machine, identifier):
+        return self.disk.test_row_by_id(machine, identifier)
+
+
+class MemoryRowStore:
+    def __init__(self, rows_by_machine):
+        self.rows_by_machine = rows_by_machine
+        self._by_id = {}
+
+    def query(self, machine, *, view='attention', category='all', query='', page=0, page_size=100):
+        rows = self.rows_by_machine.get(machine, ())
+        needle = safe_text((query or '').lower())
+        matched = []
+        attention = {'historical': 0, 'failed': 0, 'passing': 0, 'other': 0} if view == 'attention' else None
+        for row in rows:
+            if view == 'attention' and not _is_attention(row):
+                continue
+            if category and category != 'all' and row.get('category') != category:
+                continue
+            if needle and needle not in _search_text(row):
+                continue
+            matched.append(row)
+            if attention is not None:
+                kind = _result_kind(row)
+                if kind in attention:
+                    attention[kind] += 1
+        total = len(matched)
+        clamped = min(max(0, page), max(0, (total - 1) // page_size)) if total else 0
+        start = clamped * page_size
+        result = {'total': total, 'page': clamped, 'pageSize': page_size, 'rows': matched[start:start + page_size]}
+        if attention is not None:
+            result['attention'] = attention
+        return result
+
+    def by_id(self, machine, identifier):
+        index = self._by_id.get(machine)
+        if index is None:
+            index = {row['id']: row for row in self.rows_by_machine.get(machine, ())}
+            self._by_id[machine] = index
+        return index.get(identifier)
+
+
+class DiskRunStore:
+    def __init__(self, disk):
+        self.disk = disk
+
+    def query(self, machine, *, category='all', query=''):
+        return self.disk.query_run_rows(machine, category=category, query=query)
+
+    def detail(self, machine, identifier):
+        position = self.disk.run_position(machine, identifier)
+        if position is None:
+            return None
+        return json.loads(self.disk.get('run_details', str(position)))
+
+
+class MemoryRunStore:
+    def __init__(self, run_rows_by_machine, run_details):
+        self.run_rows_by_machine = run_rows_by_machine
+        self.run_details = run_details
+
+    def query(self, machine, *, category='all', query=''):
+        rows = self.run_rows_by_machine.get(machine, ())
+        needle = safe_text((query or '').lower())
+        out = []
+        for _, run in rows:
+            if category and category != 'all' and run.get('category') != category:
+                continue
+            if needle and needle not in _search_text(run):
+                continue
+            out.append(run)
+        return out
+
+    def detail(self, machine, identifier):
+        for position, run in self.run_rows_by_machine.get(machine, ()):
+            if run.get('id') == identifier:
+                return self.run_details[position]
+        return None
+
+
 class MachineTests:
-    def __init__(self, tests, machine, index=b'{}'):
-        self.tests, self.machine, self.index, self.superseded = tests, machine, index, None
+    def __init__(self, tests, machine, rows):
+        self.tests, self.machine, self.rows = tests, machine, rows
 
     def __getitem__(self, identifier):
         test = self.tests[identifier]
         history = [h for h in test['history'] if (h.get('machine') or {}).get('id') == self.machine]
         if not history:
             raise KeyError(identifier)
-        if self.superseded is None:
-            # Supersession depends on the machine's other runs, which its projected index already weighed.
-            self.superseded = {t['id']: t.get('supersededBy') for t in json.loads(self.index).get('tests', [])}
+        # Supersession depends on the machine's other runs, which its projected row already weighed.
+        row = self.rows.by_id(self.machine, identifier)
+        if row is None:
+            raise KeyError(identifier)
         return {**monitor.summarize_test((test['repository'], test['suite'], test['name']), history),
-                'supersededBy': self.superseded.get(identifier)}
+                'supersededBy': row.get('supersededBy')}
 
 
 class HistoryView:
@@ -135,6 +257,8 @@ class HistoryView:
         self.restore_attempted = False
         self.indexes = None
         self.tests = None
+        self.row_store = None
+        self.run_store = None
         self.archive = None
 
     def _archive_state(self):
@@ -167,8 +291,8 @@ class HistoryView:
             inputs = EvidenceInputs()
             inputs.paths = {Path(path): tuple(identity) if identity is not None else None
                             for path, identity in state['inputs']}
-        # Validate every small index before adopting this generation. Complete
-        # histories are checksummed and decoded only when selected.
+        # Validate every small summary index before adopting this generation. Complete
+        # histories, paginated rows, and run details are checksummed and decoded on demand.
         indexes = {machine: disk.get('indexes', machine) for machine in state['filters']}
         tests = Details(disk, json.loads(disk.get('metadata', 'heads')))
         # The next update reads again any evidence that changed after this generation was
@@ -179,6 +303,7 @@ class HistoryView:
         self.key, self.archive, self.contents = state['key'], state['archive'], state['contents']
         self.warnings, self.machines = state['warnings'], state['machines']
         self.indexes, self.tests, self.disk = indexes, tests, disk
+        self.row_store, self.run_store = DiskRowStore(disk), DiskRunStore(disk)
 
     def _load_local(self):
         inputs = EvidenceInputs()
@@ -293,7 +418,7 @@ class HistoryView:
             return None
 
     def _derive(self, host, local, shared, contents, warnings, key, archive):
-        """Derive every index and history, writing the histories to the cache as they are produced."""
+        """Derive every index, row table, and history, streaming them to the cache as they are produced."""
         runs = sorted([*local, *shared.values()], key=lambda r: (r['at'], r['id']), reverse=True)
         machines = sorted({r['machine']['id']: r['machine'] for r in runs if r.get('machine')}.values(), key=lambda m: m['label'])
         evidence = monitor.Evidence(runs)
@@ -302,6 +427,9 @@ class HistoryView:
             positions[(run.get('machine') or {}).get('id')].append(position)
         projections = {'': monitor.Projection(evidence)}
         projections.update((machine['id'], monitor.Projection(evidence, positions[machine['id']])) for machine in machines if machine['id'])
+        full_runs = projections[''].runs
+        machine_positions = {'': list(range(len(full_runs)))}
+        machine_positions.update((machine['id'], positions[machine['id']]) for machine in machines if machine['id'])
         placed = {identifier: [] for identifier in projections}
         indexes = {}
 
@@ -319,11 +447,24 @@ class HistoryView:
                         placed[identifier].append((position, browser_row(projected)))
                 yield test['id'], {'key': test_key, 'entries': entries, 'supersededBy': test['supersededBy']}
 
-        def browser_indexes():
+        def test_rows():
             for identifier, projection in projections.items():
                 report = {**projection.report(placed.pop(identifier)), 'machines': machines}
-                indexes[identifier] = encoded({k: v for k, v in report.items() if k != 'warnings'})
-                yield identifier, indexes[identifier]
+                indexes[identifier] = encoded(browser_index(report))
+                for ord_, row in enumerate(report['tests']):
+                    yield (identifier, ord_, row['id'], row['category'], int(_is_attention(row)),
+                           _result_kind(row), _search_text(row), encoded(row))
+
+        def run_rows():
+            for identifier, pos_list in machine_positions.items():
+                for ord_, position in enumerate(pos_list):
+                    slim = browser_run(full_runs[position])
+                    yield (identifier, ord_, slim['id'], position, slim.get('category') or '',
+                           _search_text(slim), encoded(slim))
+
+        def browser_indexes():
+            for identifier, payload in indexes.items():
+                yield identifier, payload
 
         def metadata():
             inputs = None if self.inputs is None else [(str(path), identity) for path, identity in self.inputs.paths.items()]
@@ -332,10 +473,14 @@ class HistoryView:
                                     'key': key, 'archive': archive, 'warnings': warnings, 'machines': machines,
                                     'filters': list(indexes)})
             yield 'heads', encoded(evidence.heads)
+
         self.disk = None
         try:
             DerivedCache.write(self.cache_path, (
                 ('tests', ((identifier, encoded(test)) for identifier, test in tests())),
+                ('test_rows', test_rows()),
+                ('run_details', ((str(position), encoded(run)) for position, run in enumerate(full_runs))),
+                ('run_rows', run_rows()),
                 ('indexes', browser_indexes()),
                 ('local', ((str(position), encoded(run)) for position, run in enumerate(local))),
                 ('shared', ((revision, encoded(run)) for revision, run in shared.items())),
@@ -343,14 +488,27 @@ class HistoryView:
         except (OSError, sqlite3.Error):
             # A read-only or full disk must not make evidence unavailable, so memory holds it instead.
             placed = {identifier: [] for identifier in projections}
+            indexes = {}
             self.tests = Details(dict(tests()), evidence.heads)
-            self.indexes = dict(browser_indexes())
+            rows_by_machine = {}
+            for identifier, projection in projections.items():
+                report = {**projection.report(placed.pop(identifier)), 'machines': machines}
+                indexes[identifier] = encoded(browser_index(report))
+                rows_by_machine[identifier] = report['tests']
+            run_rows_by_machine = {
+                identifier: [(position, browser_run(full_runs[position])) for position in pos_list]
+                for identifier, pos_list in machine_positions.items()
+            }
+            self.indexes = indexes
+            self.row_store = MemoryRowStore(rows_by_machine)
+            self.run_store = MemoryRunStore(run_rows_by_machine, full_runs)
             self.contents, self.warnings, self.machines, self.key, self.archive = contents, warnings, machines, key, archive
         else:
             self.stored = True
 
     def _publish(self):
         generation = {'key': self.key, 'indexes': self.indexes, 'tests': self.tests,
+                      'row_store': self.row_store, 'run_store': self.run_store,
                       'machines': self.machines, 'warnings': list(self.warnings)}
         with self.lock:
             # A detail found damaged during the build discards the generation, and the next
@@ -392,16 +550,28 @@ class HistoryView:
             raise
 
     def _snapshot(self, generation, machine):
-        version = hashlib.sha256((str(generation['key']) + ':' + (machine or '')).encode()).hexdigest()
+        key_machine = machine or ''
+        version = hashlib.sha256((str(generation['key']) + ':' + key_machine).encode()).hexdigest()
         snapshot = self.snapshots.get(version)
         if snapshot is None:
             tests = generation['tests']
-            index = generation['indexes'].get(machine or '')
+            index = generation['indexes'].get(key_machine)
             if index is None:
                 index = json.dumps({**browser_index(monitor.summarize([])), 'machines': generation['machines']},
                                    separators=(',', ':')).encode()
-            snapshot = {'version': version, 'tests': MachineTests(tests, machine, index) if machine else tests,
-                        'index': index}
+                rows = MemoryRowStore({})
+                runs = MemoryRunStore({}, [])
+            else:
+                rows = generation['row_store']
+                runs = generation['run_store']
+            snapshot = {
+                'version': version,
+                'machine': key_machine,
+                'tests': MachineTests(tests, machine, rows) if machine else tests,
+                'rows': rows,
+                'runs': runs,
+                'index': index,
+            }
             snapshots = OrderedDict(self.snapshots)
             snapshots[version] = snapshot
             # Keep old row/detail pairs usable during a concurrent refresh. A
@@ -412,7 +582,7 @@ class HistoryView:
         return snapshot
 
     def index(self, machine=None, known_version=None, current=True):
-        """The index of one machine's tests, or of all machines' tests.
+        """The summary index of one machine's tests, or of all machines' tests.
 
         With current, the index matches the evidence as it stands, deriving it first when the
         evidence has changed. Without it, the request returns the last published index at once,
@@ -455,6 +625,59 @@ class HistoryView:
         finally:
             self.build_lock.release()
 
+    def _invalidate(self):
+        with self.lock:
+            self.invalidated = True
+            self.published = None
+            self.snapshots = OrderedDict()
+
+    def rows(self, version, *, view='attention', category='all', query='', page=0, page_size=100):
+        """One filtered, paginated page of test rows from a pinned snapshot."""
+        if view not in ('attention', 'all'):
+            raise ValueError('Unknown test view: ' + str(view))
+        if not isinstance(page, int) or isinstance(page, bool) or page < 0:
+            raise ValueError('Invalid page: ' + str(page))
+        if not isinstance(page_size, int) or isinstance(page_size, bool) or not 1 <= page_size <= 500:
+            raise ValueError('Invalid page size: ' + str(page_size))
+        snapshot = self.snapshots.get(version)
+        if snapshot is None:
+            raise SnapshotExpired('History snapshot changed; refresh records.')
+        try:
+            return snapshot['rows'].query(
+                snapshot['machine'], view=view, category=category or 'all',
+                query=query or '', page=page, page_size=page_size,
+            )
+        except (sqlite3.Error, KeyError, ValueError, zlib.error):
+            self._invalidate()
+            raise SnapshotExpired('History cache changed; refresh records.')
+
+    def runs(self, version, *, category='all', query=''):
+        """Slim run rows for the Run history table from a pinned snapshot."""
+        snapshot = self.snapshots.get(version)
+        if snapshot is None:
+            raise SnapshotExpired('History snapshot changed; refresh records.')
+        try:
+            return {'runs': snapshot['runs'].query(snapshot['machine'], category=category or 'all', query=query or '')}
+        except (sqlite3.Error, KeyError, ValueError, zlib.error):
+            self._invalidate()
+            raise SnapshotExpired('History cache changed; refresh records.')
+
+    def run_evidence(self, version, identifier):
+        """Complete evidence for one run from a pinned snapshot."""
+        snapshot = self.snapshots.get(version)
+        if snapshot is None:
+            raise SnapshotExpired('History snapshot changed; refresh records.')
+        if not identifier:
+            raise ValueError('Unknown run: ' + str(identifier))
+        try:
+            run = snapshot['runs'].detail(snapshot['machine'], identifier)
+        except (sqlite3.Error, KeyError, ValueError, zlib.error):
+            self._invalidate()
+            raise SnapshotExpired('History cache changed; refresh records.')
+        if run is None:
+            raise ValueError('Unknown run: ' + str(identifier))
+        return run
+
     def evidence(self, version, identifier):
         snapshot = self.snapshots.get(version)
         if snapshot is None:
@@ -462,13 +685,14 @@ class HistoryView:
         try:
             return snapshot['tests'][identifier]
         except (sqlite3.Error, KeyError, ValueError, zlib.error) as error:
-            if isinstance(error, KeyError) and not any(
-                    test['id'] == identifier for test in json.loads(snapshot['index'])['tests']):
-                raise ValueError('Unknown test: ' + str(identifier)) from error
+            if isinstance(error, KeyError):
+                try:
+                    present = snapshot['rows'].by_id(snapshot['machine'], identifier) is not None
+                except (sqlite3.Error, ValueError, zlib.error):
+                    present = True
+                if not present:
+                    raise ValueError('Unknown test: ' + str(identifier)) from error
             # Fail closed on a damaged derived detail. The next index request
             # rebuilds, while immutable source evidence is never touched.
-            with self.lock:
-                self.invalidated = True
-                self.published = None
-                self.snapshots = OrderedDict()
+            self._invalidate()
             raise SnapshotExpired('History cache changed; refresh records.')

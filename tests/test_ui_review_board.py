@@ -648,27 +648,39 @@ class BoardServerTest(unittest.TestCase):
 
     def test_test_history_machine_filter_applies_to_counts_and_observations(self):
         from org.metadatacenter.test_monitor import inventory, make_run
+        from org.metadatacenter.test_history_view import browser_index, browser_row, browser_run
         directory = self.reports/'test-monitor/runs'
         directory.mkdir(parents=True)
         for identifier, label, status, day in [('a','Laptop','failed','01'),('b','Desk','passed','02')]:
             run = make_run(identifier,'cedar-workspace','2026-11-'+day,
                            [{'name':'edit','suite':'Vitest','status':status}],
-                           machine={'id':identifier,'label':label},origin='CLI',outcome=status)
+                           machine={'id':identifier,'label':label},origin='CLI',outcome=status,
+                           diagnostic='diagnostic-' + identifier)
             (directory/(identifier+'.json')).write_text(json.dumps(run))
         home = self.reports.parent.parent
-        combined = json.loads(self.get('/api/test-history?current=1')[2])['data']
-        self.assertEqual(2, len(combined['runs']))
-        self.assertEqual(1, combined['categories'][0]['known'])
+        combined = json.loads(self.get('/api/test-history?current=1')[2])
+        self.assertNotIn('tests', combined['data'])
+        self.assertNotIn('runs', combined['data'])
+        self.assertEqual(2, combined['data']['runCount'])
+        self.assertEqual(1, combined['data']['categories'][0]['known'])
         filtered = json.loads(json.dumps(inventory(home, self.reports, self.reports/'local-ci', 'a')))
         self.assertEqual(1, len(filtered['runs']))
         self.assertEqual({'failed':1}, filtered['categories'][0]['counts'])
         self.assertEqual('Laptop', filtered['tests'][0]['latest']['machine']['label'])
         self.assertEqual(2, len(filtered['machines']))
         index = json.loads(self.get('/api/test-history?machine=a')[2])
-        self.assertEqual(filtered['categories'], index['data']['categories'])
-        self.assertEqual(filtered['runs'], index['data']['runs'])
-        self.assertNotIn('history', index['data']['tests'][0])
-        identifier = index['data']['tests'][0]['id']
+        self.assertEqual(browser_index(filtered), index['data'])
+        rows = json.loads(self.get('/api/test-rows?version=' + index['version'] + '&view=attention')[2])
+        self.assertEqual([browser_row(filtered['tests'][0])], rows['rows'])
+        self.assertEqual({'historical': 0, 'failed': 1, 'passing': 0, 'other': 0}, rows['attention'])
+        self.assertNotIn('history', rows['rows'][0])
+        runs = json.loads(self.get('/api/test-runs?version=' + index['version'])[2])
+        self.assertEqual([browser_run(filtered['runs'][0])], runs['runs'])
+        self.assertNotIn('diagnostic', runs['runs'][0])
+        run_detail = json.loads(self.get('/api/test-run?version=' + index['version'] + '&id=a')[2])
+        self.assertEqual(filtered['runs'][0], run_detail)
+        self.assertEqual('diagnostic-a', run_detail['diagnostic'])
+        identifier = rows['rows'][0]['id']
         detail = json.loads(self.get('/api/test-evidence?version=' + index['version'] + '&id=' + identifier)[2])
         self.assertEqual(filtered['tests'][0], detail)
         unchanged = json.loads(self.get('/api/test-history?machine=a&version=' + index['version'])[2])
@@ -676,6 +688,13 @@ class BoardServerTest(unittest.TestCase):
         self.assertNotIn('data', unchanged)
         self.assertEqual(index, json.loads(self.get('/api/test-history?machine=a&current=1')[2]))
         self.assertEqual(409, self.status(lambda: self.get('/api/test-evidence?version=expired&id=' + identifier)))
+        self.assertEqual(409, self.status(lambda: self.get('/api/test-rows?version=expired')))
+        self.assertEqual(409, self.status(lambda: self.get('/api/test-runs?version=expired')))
+        self.assertEqual(409, self.status(lambda: self.get('/api/test-run?version=expired&id=a')))
+        self.assertEqual(400, self.status(lambda: self.get('/api/test-rows?version=' + index['version'] + '&view=bogus')))
+        self.assertEqual(400, self.status(lambda: self.get('/api/test-rows?version=' + index['version'] + '&page=-1')))
+        self.assertEqual(400, self.status(lambda: self.get('/api/test-run?version=' + index['version'] + '&id=absent')))
+        self.assertEqual(index['version'], json.loads(self.get('/api/test-history?machine=a')[2])['version'])
         import gzip
         request = Request(self.base + '/api/test-history?machine=a', headers={'Accept-Encoding': 'gzip'})
         with urlopen(request) as response:

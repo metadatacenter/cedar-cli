@@ -352,3 +352,71 @@ test('a completed save does not replace newer unsaved text',async()=>{
   field.value='Still typing';release({status:null,note:'Saved text'});await pending;
   assert.equal(detailCalls,0);assert.equal(field.value,'Still typing');assert.match(status.textContent,/not yet saved/);
 });
+
+test('server-paged test rows, run rows, and on-demand run evidence fetch only what is shown',async()=>{
+  const urls=[],elements=new Map(),runButton={dataset:{testRun:'r1'}},missingButton={dataset:{testRun:'gone'}};
+  const element=selector=>{
+    if(!elements.has(selector))elements.set(selector,{hidden:false,innerHTML:'',textContent:'',scrollTop:0,
+      querySelectorAll:query=>query==='[data-test-run]'?[runButton,missingButton]:[],
+      scrollIntoView:()=>{},focus:()=>{},scrollTo:()=>{}});
+    return elements.get(selector);
+  };
+  const row={id:'t1',name:'works',repository:'cedar-workspace',suite:'Vitest',category:'Frontend',
+    failures:2,attempts:2,recovered:0,recent:[{status:'failed'}],latest:{status:'failed',at:'2026-12-01T10:00:00Z',origin:'CLI'}};
+  const slimRun={id:'r1',repository:'cedar-workspace',origin:'CLI',outcome:'failed',counts:{failed:1},at:'2026-12-01T10:00:00Z',category:'Frontend'};
+  const fullRun={...slimRun,diagnostic:'full run diagnostic'};
+  const context={URLSearchParams,esc:String,document:{hidden:false,activeElement:null},setInterval:()=>{},$:element,
+    api:async url=>{urls.push(url);return {version:'v1',sync:null,warnings:[],data:{
+      categories:[{name:'Frontend',known:1,counts:{failed:1},unavailable:0,reused:0}],suites:[],machines:[],
+      testCount:1,attentionCount:1,runCount:1}};},
+    fetch:async url=>{
+      urls.push(url);
+      if(url.startsWith('/api/test-rows?'))return {ok:true,status:200,json:async()=>({total:1,page:0,pageSize:100,rows:[row],attention:{historical:0,failed:1,passing:0,other:0}})};
+      if(url.startsWith('/api/test-evidence?'))return {ok:true,status:200,json:async()=>({...row,history:[{at:'2026-12-01T10:00:00Z',status:'failed',message:'boom',run:'r1'}]})};
+      if(url.startsWith('/api/test-runs?'))return {ok:true,status:200,json:async()=>({runs:[slimRun]})};
+      if(url.includes('id=r1'))return {ok:true,status:200,json:async()=>fullRun};
+      return {ok:false,status:400,json:async()=>({error:'Unknown run: gone'})};
+    }};
+  runInNewContext(monitor,context);
+  await context.openTests();
+  assert.match(element('#test-monitor').innerHTML,/1 test failing in the latest run/);
+  assert.match(element('#test-monitor').innerHTML,/works/);
+  assert.ok(urls.some(u=>u.startsWith('/api/test-rows?version=v1&view=attention')));
+  runButton.onclick();await settle();
+  assert.match(element('#test-run-detail').innerHTML,/full run diagnostic/);
+  missingButton.onclick();await settle();
+  assert.match(element('#test-run-detail').innerHTML,/do not include this run/);
+  runInNewContext("testView='history';",context);
+  await context.renderTests();
+  assert.ok(urls.some(u=>u.startsWith('/api/test-runs?version=v1')));
+  assert.match(element('#test-monitor').innerHTML,/cedar-workspace/);
+});
+
+test('stale run-evidence click cannot overwrite a later click and 409 triggers refresh',async()=>{
+  const first=deferred(),second=deferred(),elements=new Map();
+  const btnA={dataset:{testRun:'a'}},btnB={dataset:{testRun:'b'}};
+  const element=selector=>{
+    if(!elements.has(selector))elements.set(selector,{hidden:false,innerHTML:'',textContent:'',scrollTop:0,
+      querySelectorAll:query=>query==='[data-test-run]'?[btnA,btnB]:[],scrollIntoView:()=>{},focus:()=>{}});
+    return elements.get(selector);
+  };
+  let historyCalls=0;
+  const context={URLSearchParams,esc:String,document:{hidden:false,activeElement:null},setInterval:()=>{},$:element,
+    api:async()=>{historyCalls++;return {version:'v'+historyCalls,sync:null,warnings:[],data:{categories:[],suites:[],machines:[],testCount:0,attentionCount:0,runCount:0}};},
+    fetch:async url=>{
+      if(url.startsWith('/api/test-runs?'))return {ok:true,status:200,json:async()=>({runs:[]})};
+      if(url.includes('id=a'))return first.promise;
+      if(url.includes('id=b'))return second.promise;
+      return {ok:false,status:409,json:async()=>({error:'expired'})};
+    }};
+  runInNewContext(monitor,context);
+  runInNewContext("testMode=true;testView='history';testData={version:'v1',categories:[],suites:[],machines:[],warnings:[]};",context);
+  await context.renderTests();
+  btnA.onclick();btnB.onclick();
+  second.resolve({ok:true,status:200,json:async()=>({id:'b',repository:'repo-b',origin:'CLI',at:'2026-12-02',counts:{}})});
+  await settle();
+  first.resolve({ok:true,status:200,json:async()=>({id:'a',repository:'repo-a',origin:'CLI',at:'2026-12-01',counts:{}})});
+  await settle();
+  assert.match(element('#test-run-detail').innerHTML,/repo-b/);
+  assert.doesNotMatch(element('#test-run-detail').innerHTML,/repo-a/);
+});

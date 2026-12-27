@@ -9,7 +9,17 @@ from unittest.mock import patch
 import pytest
 
 from org.metadatacenter import test_monitor as m, test_history_sync as s
-from org.metadatacenter.test_history_view import HistoryView, SnapshotExpired, browser_index
+from org.metadatacenter.test_history_view import HistoryView, SnapshotExpired, browser_index, browser_row, browser_run
+
+
+def all_rows(view, result):
+    rows, page = [], 0
+    while True:
+        chunk = view.rows(result['version'], view='all', page=page)
+        rows.extend(chunk['rows'])
+        if len(rows) >= chunk['total'] or not chunk['rows']:
+            return rows
+        page += 1
 
 
 def retain(reports, identifier='one', status='failed', name='edit', machine='a', day='01'):
@@ -36,7 +46,12 @@ def test_index_and_complete_details_equal_original_inventory(tmp_path):
         expected = m.inventory(tmp_path, reports, ci, machine)
         result = json.loads(view.index(machine))
         assert result['data'] == browser_index(expected)
+        assert 'tests' not in result['data'] and 'runs' not in result['data']
         assert result['warnings'] == expected['warnings']
+        assert all_rows(view, result) == [browser_row(test) for test in expected['tests']]
+        assert view.runs(result['version'])['runs'] == [browser_run(run) for run in expected['runs']]
+        for run in expected['runs']:
+            assert view.run_evidence(result['version'], run['id']) == run
         for test in expected['tests']:
             assert view.evidence(result['version'], test['id']) == test
         if machine is None:
@@ -56,7 +71,8 @@ def test_index_retains_latest_date_and_origin_after_restart_and_machine_filter(t
         ('b', 'passed', '2026-11-30', 'CLI'),
         (None, 'passed', '2026-11-30', 'CLI'),
     ]:
-        latest = json.loads(restarted.index(machine))['data']['tests'][0]['latest']
+        index = json.loads(restarted.index(machine))
+        latest = all_rows(restarted, index)[0]['latest']
         assert (latest['status'], latest['at'], latest['origin']) == (status, date, origin)
 
 
@@ -92,13 +108,13 @@ def test_same_size_edit_atomic_replacement_addition_and_deletion_invalidate(tmp_
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     changed = json.loads(view.index())
     assert changed['version'] != first['version']
-    assert changed['data']['tests'][0]['latest']['status'] == 'failed'
+    assert all_rows(view, changed)[0]['latest']['status'] == 'failed'
     retain(reports, status='passed')  # atomic rename, same path
-    assert json.loads(view.index())['data']['tests'][0]['latest']['status'] == 'passed'
+    assert all_rows(view, json.loads(view.index()))[0]['latest']['status'] == 'passed'
     retain(reports, 'two', name='another')
-    assert len(json.loads(view.index())['data']['tests']) == 2
+    assert len(all_rows(view, json.loads(view.index()))) == 2
     path.unlink()
-    assert len(json.loads(view.index())['data']['tests']) == 1
+    assert len(all_rows(view, json.loads(view.index()))) == 1
 
 
 def test_referenced_job_log_change_is_seen_without_metadata_change(tmp_path):
@@ -110,9 +126,9 @@ def test_referenced_job_log_change_is_seen_without_metadata_change(tmp_path):
     s.save(directory / 'test-monitor-record.json', {'runDirectory': str(directory), 'repository': 'cedar-workspace',
            'startedAt': '2026-11-01', 'revision': 'same', 'jobs': [{'log': str(log)}]})
     first = json.loads(view.index())
-    assert first['data']['tests'][0]['latest']['status'] == 'passed'
+    assert all_rows(view, first)[0]['latest']['status'] == 'passed'
     log.write_text('✘ 1 [chromium] › first (1s)\n')
-    assert json.loads(view.index())['data']['tests'][0]['latest']['status'] == 'failed'
+    assert all_rows(view, json.loads(view.index()))[0]['latest']['status'] == 'failed'
 
 
 def test_new_nested_reports_and_retargeted_job_logs_invalidate(tmp_path):
@@ -126,18 +142,18 @@ def test_new_nested_reports_and_retargeted_job_logs_invalidate(tmp_path):
     link.symlink_to('first.txt')
     s.save(directory / 'test-monitor-record.json', {'runDirectory': str(directory), 'repository': 'cedar-workspace',
            'startedAt': '2026-11-01', 'revision': 'same', 'jobs': [{'log': str(link)}]})
-    assert json.loads(view.index())['data']['tests'][0]['latest']['status'] == 'passed'
+    assert all_rows(view, json.loads(view.index()))[0]['latest']['status'] == 'passed'
     link.unlink()
     link.symlink_to('second.txt')
-    assert json.loads(view.index())['data']['tests'][0]['latest']['status'] == 'failed'
+    assert all_rows(view, json.loads(view.index()))[0]['latest']['status'] == 'failed'
     nested = directory / 'artifacts/structured-tests/job/step'
     nested.mkdir(parents=True)
     report = nested / 'TEST-vitest.xml'
     report.write_text('<testsuite><testcase name="new report"/></testsuite>')
     result = json.loads(view.index())
-    assert any(t['name'].endswith('new report') for t in result['data']['tests'])
+    assert any(t['name'].endswith('new report') for t in all_rows(view, result))
     report.unlink()
-    assert not any(t['name'].endswith('new report') for t in json.loads(view.index())['data']['tests'])
+    assert not any(t['name'].endswith('new report') for t in all_rows(view, json.loads(view.index())))
 
 
 def publish(home, run, host, observed):
@@ -160,7 +176,7 @@ def test_new_bundles_reuse_local_evidence_and_keep_old_details_consistent(tmp_pa
     view = HistoryView(tmp_path, reports, tmp_path / 'ci')
     with patch.object(m, 'load_runs', wraps=m.load_runs) as load, patch.object(s, 'decode_bundle', wraps=s.decode_bundle) as decode:
         first = json.loads(view.index())
-        identifier = first['data']['tests'][0]['id']
+        identifier = all_rows(view, first)[0]['id']
         original = view.evidence(first['version'], identifier)
         revised = {**run, 'tests': [{**run['tests'][0], 'status': 'passed'}]}
         publish(tmp_path, revised, remote, '2026-11-03')
@@ -241,7 +257,7 @@ def test_a_failed_background_update_is_reported_by_the_next_request(tmp_path):
             pass
         with pytest.raises(OSError):
             restarted.index(current=False)
-    assert len(json.loads(restarted.index(current=False))['data']['tests']) == 2
+    assert restarted.index(current=False) and json.loads(restarted.index(current=False))['data']['testCount'] == 2
 
 
 def test_sync_status_changes_without_rebuilding_content_and_expired_snapshots_fail(tmp_path):
@@ -249,6 +265,7 @@ def test_sync_status_changes_without_rebuilding_content_and_expired_snapshots_fa
     retain(reports)
     view = HistoryView(tmp_path, reports, tmp_path / 'ci')
     first = json.loads(view.index())
+    first_id = all_rows(view, first)[0]['id']
     s.save(tmp_path / s.RELATIVE_ROOT / 'sync.json', {'error': 'offline', 'pending': 1})
     changed = json.loads(view.index(known_version=first['version']))
     assert changed['unchanged'] and changed['sync']['pending'] == 1 and 'offline' in changed['warnings']
@@ -256,7 +273,13 @@ def test_sync_status_changes_without_rebuilding_content_and_expired_snapshots_fa
         retain(reports, str(n), name=str(n))
         view.index()
     with pytest.raises(SnapshotExpired):
-        view.evidence(first['version'], first['data']['tests'][0]['id'])
+        view.evidence(first['version'], first_id)
+    with pytest.raises(SnapshotExpired):
+        view.rows(first['version'])
+    with pytest.raises(SnapshotExpired):
+        view.runs(first['version'])
+    with pytest.raises(SnapshotExpired):
+        view.run_evidence(first['version'], 'one')
 
 
 def test_restart_and_first_machine_selection_do_not_parse_sources(tmp_path):
@@ -316,7 +339,7 @@ def test_archive_change_after_restart_reuses_local_cache_and_keeps_old_details(t
     HistoryView(tmp_path, reports, ci).index()
     restarted = HistoryView(tmp_path, reports, ci)
     old = json.loads(restarted.index(remote['id']))
-    identifier = old['data']['tests'][0]['id']
+    identifier = all_rows(restarted, old)[0]['id']
     detail = restarted.evidence(old['version'], identifier)
     revised = {**run, 'tests': [{**run['tests'][0], 'status': 'passed'}]}
     publish(tmp_path, revised, remote, '2026-11-03')
@@ -332,7 +355,7 @@ def test_corrupt_detail_rebuilds_without_touching_evidence(tmp_path):
     reports, ci, view = fixture(tmp_path)
     retain(reports)
     first = json.loads(view.index())
-    identifier = first['data']['tests'][0]['id']
+    identifier = all_rows(view, first)[0]['id']
     original = view.evidence(first['version'], identifier)
     with sqlite3.connect(view.cache_path) as db:
         db.execute('UPDATE tests SET body=? WHERE id=?', (b'corrupted', identifier))
@@ -353,6 +376,9 @@ def test_cache_write_failure_keeps_complete_evidence(tmp_path):
         result = json.loads(view.index('a'))
     expected = m.inventory(tmp_path, reports, ci, 'a')
     assert result['data'] == browser_index(expected)
+    assert all_rows(view, result) == [browser_row(test) for test in expected['tests']]
+    assert view.runs(result['version'])['runs'] == [browser_run(run) for run in expected['runs']]
+    assert view.run_evidence(result['version'], 'one') == expected['runs'][0]
     assert view.evidence(result['version'], expected['tests'][0]['id']) == expected['tests'][0]
 
 
@@ -365,14 +391,15 @@ def test_different_runs_with_the_same_id_are_not_merged():
     assert [r['counts'] for r in report['runs']] == [{'failed': 1}, {'passed': 1}]
 
 
-@pytest.mark.parametrize('table', ['metadata', 'indexes', 'local', 'tests'])
+@pytest.mark.parametrize('table', ['metadata', 'indexes', 'local', 'tests', 'test_rows', 'run_rows', 'run_details'])
 def test_damaged_derived_rows_recover_from_sources(tmp_path, table):
     import sqlite3
     reports, ci, view = fixture(tmp_path)
     retain(reports)
     original = json.loads(view.index())
-    [test] = original['data']['tests']
+    [test] = all_rows(view, original)
     history = view.evidence(original['version'], test['id'])
+    full_run = view.run_evidence(original['version'], 'one')
     with sqlite3.connect(view.cache_path) as db:
         db.execute(f'UPDATE {table} SET body=?', (b'invalid checksum',))
     restarted = HistoryView(tmp_path, reports, ci)
@@ -382,13 +409,26 @@ def test_damaged_derived_rows_recover_from_sources(tmp_path, table):
         restarted.archive = 'different archive'
         restarted.key = None
     result = json.loads(restarted.index())
-    identifier = result['data']['tests'][0]['id']
     if table == 'tests':
         with pytest.raises(SnapshotExpired):
-            restarted.evidence(result['version'], identifier)
+            restarted.evidence(result['version'], test['id'])
+        result = json.loads(restarted.index())
+    elif table == 'test_rows':
+        with pytest.raises(SnapshotExpired):
+            restarted.rows(result['version'], view='all')
+        result = json.loads(restarted.index())
+    elif table == 'run_rows':
+        with pytest.raises(SnapshotExpired):
+            restarted.runs(result['version'])
+        result = json.loads(restarted.index())
+    elif table == 'run_details':
+        with pytest.raises(SnapshotExpired):
+            restarted.run_evidence(result['version'], 'one')
         result = json.loads(restarted.index())
     assert result['data'] == original['data']
-    assert restarted.evidence(result['version'], identifier) == history
+    assert all_rows(restarted, result) == [test]
+    assert restarted.evidence(result['version'], test['id']) == history
+    assert restarted.run_evidence(result['version'], 'one') == full_run
 
 
 def test_failed_atomic_replacement_leaves_previous_generation_readable(tmp_path):
@@ -459,7 +499,7 @@ def test_the_parsed_runs_are_released_once_the_index_is_written(tmp_path):
         result = json.loads(view.index())
     gc.collect()
     assert references and not any(reference() for reference in references)
-    [test] = result['data']['tests']
+    [test] = all_rows(view, result)
     assert view.evidence(result['version'], test['id']) == m.inventory(tmp_path, reports, ci)['tests'][0]
 
 
@@ -531,7 +571,7 @@ def test_a_request_during_the_first_derivation_shows_the_restored_index(tmp_path
             assert json.loads(shown.result()) == before
         finally:
             release.set()
-        assert len(json.loads(current.result(10))['data']['tests']) == 2
+        assert json.loads(current.result(10))['data']['testCount'] == 2
 
 
 def test_shared_runs_are_reread_from_the_cache_only_when_they_are_needed(tmp_path):
@@ -548,11 +588,11 @@ def test_shared_runs_are_reread_from_the_cache_only_when_they_are_needed(tmp_pat
     with patch.object(s, 'decode_bundle', wraps=s.decode_bundle) as decode:
         shown = json.loads(view.index())
         assert decode.call_count == 1  # Only the new bundle.
-        assert {t['name'] for t in shown['data']['tests']} == {'one', 'two', 'three'}
+        assert {t['name'] for t in all_rows(view, shown)} == {'one', 'two', 'three'}
         assert shown['data'] == browser_index(m.inventory(tmp_path, reports, tmp_path / 'ci'))
         damaged.write_bytes(b'damaged')
         shown = json.loads(view.index())
-    assert {t['name'] for t in shown['data']['tests']} == {'one', 'three'}
+    assert {t['name'] for t in all_rows(view, shown)} == {'one', 'three'}
     assert shown['warnings'] == ['Unreadable shared history bundle: ' + damaged.name]
 
 
@@ -568,7 +608,7 @@ def test_a_renamed_machine_is_shown_without_reading_its_reports_again(tmp_path):
     with patch.object(m, 'load_runs', side_effect=AssertionError('reparsed sources')):
         result = json.loads(view.index())
     assert [machine['label'] for machine in result['data']['machines']] == ['New']
-    [test] = result['data']['tests']
+    [test] = all_rows(view, result)
     assert view.evidence(result['version'], test['id'])['latest']['machine']['label'] == 'New'
 
 
@@ -578,6 +618,42 @@ def test_a_credential_in_a_local_run_never_reaches_the_cache(tmp_path):
                      origin='CLI', outcome='passed', source={'access_token': 'hunter2'})
     s.save(reports / 'test-monitor/runs/one.json', run)
     view = HistoryView(tmp_path, reports, tmp_path / 'ci')
-    assert b'hunter2' not in view.index()
+    raw = view.index()
+    assert b'hunter2' not in raw
+    version = json.loads(raw)['version']
     [stored] = view.disk.local_runs()
     assert stored['source'] == {'access_token': '[redacted]'}
+    [slim] = view.runs(version)['runs']
+    assert view.run_evidence(version, slim['id'])['source'] == {'access_token': '[redacted]'}
+
+
+def test_rows_filter_paginate_and_preserve_surrogate_names(tmp_path):
+    reports, ci, view = fixture(tmp_path)
+    cases = [
+        {'name': 'surrogate \ud800 test', 'suite': 'Vitest', 'status': 'failed'},
+        {'name': 'alpha passes', 'suite': 'Vitest', 'status': 'passed'},
+        {'name': 'beta passes', 'suite': 'Vitest', 'status': 'passed'},
+    ]
+    run = m.make_run('r1', 'cedar-workspace', '2026-11-01', cases,
+                     machine={'id': 'a', 'label': 'A'}, outcome='failed', origin='CLI',
+                     diagnostic='verbose diagnostic')
+    s.save(reports / 'test-monitor/runs/r1.json', run)
+    index = json.loads(view.index())
+    version = index['version']
+    assert index['data']['testCount'] == 3 and index['data']['attentionCount'] == 1
+    attention = view.rows(version, view='attention')
+    assert attention['total'] == 1
+    assert attention['attention'] == {'historical': 0, 'failed': 1, 'passing': 0, 'other': 0}
+    assert attention['rows'][0]['name'] == 'surrogate \ud800 test'
+    page0 = view.rows(version, view='all', page=0, page_size=2)
+    page1 = view.rows(version, view='all', page=1, page_size=2)
+    clamped = view.rows(version, view='all', page=99, page_size=2)
+    assert (page0['total'], len(page0['rows']), len(page1['rows']), clamped['page']) == (3, 2, 1, 1)
+    searched = view.rows(version, view='all', query='ALPHA')
+    assert [row['name'] for row in searched['rows']] == ['alpha passes']
+    assert view.runs(version, query='cedar-workspace')['runs'][0]['id'] == 'r1'
+    assert 'diagnostic' not in view.runs(version)['runs'][0]
+    assert view.run_evidence(version, 'r1')['diagnostic'] == 'verbose diagnostic'
+    with pytest.raises(ValueError, match='Unknown run: absent'):
+        view.run_evidence(version, 'absent')
+    assert json.loads(view.index())['version'] == version
