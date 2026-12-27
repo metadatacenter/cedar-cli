@@ -69,6 +69,16 @@ class ConcordanceCheckTest(unittest.TestCase):
         self.assertIn('regex-policy: ' + recorded[:7] + ' current with cedar-model-validation-library', output)
         self.assertIn('java-rule-matrix: ', output)
 
+    def test_working_tree_provenance_fails_even_at_the_current_commit(self):
+        path = self.home / concordance_check.TYPESCRIPT_LIBRARY / concordance_check.LOCKS / 'instance-verdicts-lock.json'
+        for marker in [{'javaWorkingTree': True}, {'javaSourceSha256': '0' * 64}]:
+            with self.subTest(marker=marker):
+                self.lock('instance-verdicts', git(self.validation, 'rev-parse', 'HEAD'))
+                path.write_text(json.dumps({**json.loads(path.read_text()), **marker}))
+                code, output = self.run_check()
+                self.assertEqual(1, code)
+                self.assertIn('instance-verdicts-lock.json was recorded from uncommitted Java sources', output)
+
     def test_a_lock_older_than_a_production_change_on_develop_fails(self):
         recorded = git(self.artifact, 'rev-parse', 'HEAD')
         self.lock('java-rule-matrix', recorded)
