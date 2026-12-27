@@ -158,6 +158,32 @@ class CommitStatusTest(unittest.TestCase):
         self.assertIn("unreadable: HTTP 403", reason)
         self.assertFalse(local_ci_passed("repo", "a" * 40, runner=refused))
 
+    def test_registry_digest_refuses_stale_local_ci_status_and_allows_attestations(self):
+        current = "12345678" + "a" * 56
+        stale = "deadbeef" + "b" * 56
+        matching = self._statuses({
+            "context": "cedar/local-ci",
+            "state": "success",
+            "description": f"3 job(s) passed locally in 2 min; registry {current[:8]}",
+            "updated_at": "2026-11-10T10:00:00Z",
+        })
+        mismatched = self._statuses({
+            "context": "cedar/local-ci",
+            "state": "success",
+            "description": f"3 job(s) passed locally in 2 min; registry {stale[:8]}",
+            "updated_at": "2026-11-10T10:00:00Z",
+        })
+        attestation = self._statuses({
+            "context": "cedar/local-ci",
+            "state": "success",
+            "description": "release version bump on verified tree",
+            "updated_at": "2026-11-10T10:00:00Z",
+        })
+
+        self.assertTrue(local_ci_passed("repo", "a" * 40, registry_digest=current, runner=matching))
+        self.assertFalse(local_ci_passed("repo", "a" * 40, registry_digest=current, runner=mismatched))
+        self.assertTrue(local_ci_passed("repo", "a" * 40, registry_digest=current, runner=attestation))
+
 
 if __name__ == "__main__":
     unittest.main()

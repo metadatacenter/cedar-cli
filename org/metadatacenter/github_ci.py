@@ -319,16 +319,28 @@ def newest_commit_status(repository: str, revision: str, context: str, *, runner
     return max(ours, key=lambda status: status.get("updated_at") or status.get("created_at") or ""), ""
 
 
+_LOCAL_CI_REGISTRY_MARK = re.compile(r"\bregistry ([0-9a-f]{8})\b")
+
+
 def local_ci_passed(repository: str, revision: str, context: str = LOCAL_CI_STATUS_CONTEXT, *,
+                    registry_digest: str | None = None,
                     runner=None, environment=None) -> bool:
     """Whether a machine that ran local CI at the commit published a passing result.
 
     A local CI run is recorded on the machine that made it. The commit status it posts is the only
-    form of that evidence another machine can read, the train's runner among them.
+    form of that evidence another machine can read, the train's runner among them. With
+    ``registry_digest``, a status that names another registry entry does not answer, while a
+    release attestation with no registry mark rests on its verified tree.
     """
     newest, _reason = newest_commit_status(repository, revision, context, runner=runner,
                                            environment=environment)
-    return newest is not None and newest.get("state") == "success"
+    if newest is None or newest.get("state") != "success":
+        return False
+    if registry_digest is not None:
+        named = _LOCAL_CI_REGISTRY_MARK.search(newest.get("description") or "")
+        if named and named[1] != registry_digest[:8]:
+            return False
+    return True
 
 
 def run_url(record: dict) -> str:
