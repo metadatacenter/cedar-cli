@@ -73,6 +73,10 @@ CI_SHA_LENGTH = 7
 # The name every CEE consumer knows the editor by, public or development.
 CEE_DEPENDENCY = "cedar-embeddable-editor"
 
+# The standalone term picker was retired. Its element ships with the constraint designer.
+STANDALONE_PICKER = "cedar-embeddable-term-picker"
+PICKER_PRODUCER = "cedar-embeddable-value-constraint-designer"
+
 # A release's aftermath settles in two passes. More than this means something keeps moving.
 MAX_PASSES = 4
 

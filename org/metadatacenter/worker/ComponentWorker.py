@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Column, Table
 
-from org.metadatacenter.component_pins import workspace_consumers
+from org.metadatacenter.component_pins import PICKER_PRODUCER, STANDALONE_PICKER, workspace_consumers
 from org.metadatacenter.util.ComponentFreshness import (
     ComponentFinding,
     ComponentState,
@@ -82,9 +82,33 @@ class ComponentWorker:
                 "no component packages were found in the workspace; check CEDAR_HOME")
         findings = []
         for name, directory in sorted(components.items()):
+            if name == STANDALONE_PICKER and ComponentWorker._picker_retired(workspace, components):
+                continue
             findings.extend(ComponentWorker._evaluate_host(name, directory, components))
         findings.extend(ComponentWorker._undeclared_consumers(workspace, components))
         return findings
+
+    @staticmethod
+    def _picker_retired(workspace, components):
+        """An archived standalone checkout is not a host when its successor is active.
+
+        Keep checking an older train or any local consumer that still installs the picker.
+        """
+        if STANDALONE_PICKER not in components or PICKER_PRODUCER not in components:
+            return False
+        standalone = components[STANDALONE_PICKER]
+        if standalone.name != STANDALONE_PICKER or components[PICKER_PRODUCER].name != PICKER_PRODUCER:
+            return False
+        train = ComponentWorker._read_json(Path(workspace) / TRAIN_CONFIGURATION.with_name("build-train.json"))
+        repos = train.get("repositories") if isinstance(train, dict) else None
+        if not isinstance(repos, list) or PICKER_PRODUCER not in repos or STANDALONE_PICKER in repos:
+            return False
+        for directory in components.values():
+            package = ComponentWorker._read_json(directory / "package.json")
+            if not isinstance(package, dict) or any(unscoped(pin) == STANDALONE_PICKER
+                                                   for pin in dependency_pins(package)):
+                return False
+        return True
 
     @staticmethod
     def _declared_consumers(workspace):

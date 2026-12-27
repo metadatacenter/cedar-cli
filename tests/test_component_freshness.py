@@ -431,6 +431,29 @@ class ComponentWorkerTest(unittest.TestCase):
 
         self.assertEqual([], [f for f in findings if f.state == ComponentState.UNDECLARED])
 
+    def test_standalone_picker_pins_retire_only_when_the_successor_takes_over(self):
+        picker = "cedar-embeddable-term-picker"
+        owner = "cedar-embeddable-value-constraint-designer"
+        tokens = "cedar-design-tokens"
+        self._repo(tokens, {"name": tokens})
+        self._repo(picker, {"name": picker, "dependencies": {tokens: "0.1.0"}})
+        self._train_configuration({"components": []})
+        train = self.root / "cedar-development" / "ops" / "build" / "build-train.json"
+
+        def pins():
+            return {(r.host, r.component) for r in ComponentWorker.findings(self.root) if r.surface == Surface.PIN}
+
+        train.write_text(json.dumps({"repositories": [owner, tokens]}))
+        self.assertIn((picker, tokens), pins())
+        self._repo(owner, {"name": owner, "dependencies": {tokens: "0.1.0"}})
+        self.assertEqual({(owner, tokens)}, pins())
+        train.write_text(json.dumps({"repositories": [owner, tokens, picker]}))
+        self.assertIn((picker, tokens), pins())
+        train.write_text(json.dumps({"repositories": [owner, tokens]}))
+        self._repo("cedar-host", {"name": "cedar-host", "dependencies": {"alias": f"npm:{picker}@0.1.0"}})
+        self.assertIn(("cedar-host", picker), pins())
+        self.assertIn((picker, tokens), pins())
+
     def test_retired_repository_outside_build_train_is_ignored_as_undeclared_consumer(self):
         tokens = self._repo("cedar-design-tokens", {"name": "@org.metadatacenter/cedar-design-tokens", "version": "0.1.0"})
         retired = self._repo("cedar-retired-component", {
