@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import io
 import os
 import errno
@@ -146,6 +147,35 @@ class ProcessRunnerTest(unittest.TestCase):
             run_shell(['echo', 'ambiguous'], shell='/bin/bash')
 
 
+@contextmanager
+def _terminal_job(*command):
+    """Give the driver its own controlling terminal without calling forkpty in pytest.
+
+    The test runner may have background threads. Acquire the terminal inside
+    a fresh interpreter after starting a new session.
+    """
+    acquire = (
+        "import fcntl,os,sys,termios; "
+        "fcntl.ioctl(0,termios.TIOCSCTTY,0); "
+        "os.execv(sys.executable,[sys.executable,'-c',*sys.argv[1:]])"
+    )
+    master, slave = pty.openpty()
+    process = None
+    try:
+        try:
+            process = subprocess.Popen(
+                [sys.executable, '-c', acquire, *command], start_new_session=True,
+                stdin=slave, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        yield master
+    finally:
+        os.close(master)
+        if process is not None:
+            process.kill()
+            process.wait()
+
+
 class ProcessTerminalTest(unittest.TestCase):
     force_python310 = False
 
@@ -158,12 +188,9 @@ class ProcessTerminalTest(unittest.TestCase):
         )
         if self.force_python310:
             driver = 'import sys; sys.version_info=(3,10); ' + driver
-        pid, master = pty.fork()
-        if pid == 0:
-            os.execv(sys.executable, [sys.executable, '-c', driver, child])
         output = b''
         sent = False
-        try:
+        with _terminal_job(driver, child) as master:
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 readable, _, _ = select.select([master], [], [], 0.2)
@@ -185,15 +212,6 @@ class ProcessTerminalTest(unittest.TestCase):
                     break
             self.assertIn(b'RESTORED=True', output)
             self.assertIn(b'terminal-input', output)
-        finally:
-            os.close(master)
-            # The child owns a private session; closing its terminal ends a stuck
-            # driver too. Reap explicitly so a failed test cannot leave it behind.
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            os.waitpid(pid, 0)
 
     def test_ctrl_z_stops_the_cli_and_resume_continues_the_child(self):
         # Ctrl-Z reaches only the child's group, which holds the terminal. The CLI must stop too,
@@ -229,12 +247,9 @@ class ProcessTerminalTest(unittest.TestCase):
             "os.kill(pid, signal.SIGCONT)\n"
             "os.waitpid(pid, 0)\n"
         )
-        pid, master = pty.fork()
-        if pid == 0:
-            os.execv(sys.executable, [sys.executable, '-c', shell, driver, child])
         output = b''
         state = 'start'
-        try:
+        with _terminal_job(shell, driver, child) as master:
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline and b'RESTORED=' not in output:
                 readable, _, _ = select.select([master], [], [], 0.1)
@@ -258,13 +273,6 @@ class ProcessTerminalTest(unittest.TestCase):
             self.assertIn(b'STOPPED owner-is-cli=True', output)
             self.assertIn(b'GOT=after-resume', output)
             self.assertIn(b'RESTORED=True', output)
-        finally:
-            os.close(master)
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            os.waitpid(pid, 0)
 
     def test_pty_on_stdin_in_a_session_without_controlling_terminal(self):
         # The shape of `sudo su - cedar -c '<script>'` from `ssh -t`: a new session that never

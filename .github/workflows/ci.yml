@@ -20,7 +20,8 @@ jobs:
   test:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # Allow for slower subprocess and Git operations on the hosted macOS runners.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
     strategy:
       fail-fast: false
       matrix:
