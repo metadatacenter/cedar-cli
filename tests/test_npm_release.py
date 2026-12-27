@@ -1,6 +1,7 @@
 """The npm release route, against real Git remotes and a stand-in npm registry and GitHub."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
@@ -436,6 +437,18 @@ def _run(world, state, packages, *, defer=True):
 # The route -----------------------------------------------------------------------------------
 
 
+def _expected_development_version(origin, base):
+    # The advance names its parent. Numeric semver identifiers lose leading zeros,
+    # while a hexadecimal abbreviation with letters retains every character.
+    parent = "develop^"
+    short = git(origin, "rev-parse", "--short", parent)
+    seconds = int(git(origin, "show", "-s", "--format=%ct", parent))
+    date = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y%m%d")
+    if short.isdecimal():
+        short = short.lstrip("0") or "0"
+    return f"{base}-dev.{date}.{short}"
+
+
 def test_the_model_release_publishes_the_gated_bytes_tags_main_and_advances_develop(world, tmp_path):
     checkout = _make_repository(world.home, world.origins, PACKAGES["model"], _model_files())
     state = NpmReleaseState(tmp_path / "state")
@@ -454,7 +467,7 @@ def test_the_model_release_publishes_the_gated_bytes_tags_main_and_advances_deve
     assert git(origin, "rev-parse", "main") == merge
     advanced = json.loads(git(origin, "show", "develop:package-dist.json"))
     assert advanced["name"] == "@org.metadatacenter/cedar-model-typescript-library"
-    assert re.fullmatch(r"1\.0\.29-dev\.\d{8}\.[0-9a-f]{7,}", advanced["version"])
+    assert advanced["version"] == _expected_development_version(origin, "1.0.29")
     assert git(origin, "merge-base", "--is-ancestor", merge, "develop") == ""
     released = json.loads(git(origin, "show", f"{merge}:package-dist.json"))
     assert released == {"name": "cedar-model-typescript-library", "version": "1.0.28"}
@@ -1046,7 +1059,7 @@ def test_a_ced_release_publishes_the_public_package_and_returns_develop_to_its_p
     released = json.loads(git(origin, "show", f"{merge}:package.json"))
     assert released["dependencies"]["cedar-model-typescript-library"] == "1.0.28"
     advanced = json.loads(git(origin, "show", "develop:package.json"))
-    assert re.fullmatch(r"0\.1\.1-dev\.\d{8}\.[0-9a-f]{7,}", advanced["version"])
+    assert advanced["version"] == _expected_development_version(origin, "0.1.1")
     assert advanced["dependencies"]["cedar-model-typescript-library"].startswith(
         "npm:@org.metadatacenter/cedar-model-typescript-library@1.0.28-dev.")
     changelog = git(origin, "show", f"{merge}:CHANGELOG.md")
