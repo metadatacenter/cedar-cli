@@ -44,14 +44,22 @@ def default_local_ci_parallel(*, cpus: int | None = None, memory_gib: int | None
 
 
 def default_build_workers():
-    # The shared host pool bounds the sum; 16-core workstations use the measured 3/12 recipe.
-    if (os.cpu_count() or 2) >= 16:
+    # The shared host pool bounds the sum. On 16 cores, 12 workers leaves 4 slots (< ceil(12/2)) so
+    # two heavy Playwright suites never split into an asymmetric tail; on 18+ cores, 16 workers keeps
+    # that same property (leaving >=2 slots for installs/builds/packaging while avoiding a 12+6 split).
+    cores = os.cpu_count() or 2
+    if cores >= 18:
+        return 16
+    if cores >= 16:
         return 12
-    return max(1, min(8, (os.cpu_count() or 2) // 2))
+    return max(1, min(8, cores // 2))
 
 
 def default_build_jobs():
-    return 3 if (os.cpu_count() or 2) >= 16 else 2
+    cores = os.cpu_count() or 2
+    if cores >= 18:
+        return 4
+    return 3 if cores >= 16 else 2
 
 
 def default_maven_threads():

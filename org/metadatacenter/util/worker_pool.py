@@ -204,13 +204,33 @@ def runs_gate(command, cwd):
     return 'scripts/test-gate.mjs' in str(scripts.get(script, ''))
 
 
+_SINGLE_WORKER_SCRIPTS = frozenset({
+    'configure', 'bundle', 'lint', 'typecheck', 'format', 'format:check',
+})
+_SINGLE_WORKER_PREFIXES = (
+    'copy:', 'prepare:', 'package:', 'check:', 'types:', 'format:',
+)
+_BUILD_SCRIPTS = frozenset({'build', 'build:production', 'build:app', 'dist'})
+
+
 def wanted(command, budget):
     """How many workers a command asks the pool for.
 
-    Only an npm script starts the build and test tools that read the worker budget. An install or a
-    browser download takes one worker, so it never waits for a share of the pool it would not use.
+    Test suites use the full worker budget. Lightweight packaging, configuration and lint scripts
+    take one worker, and single-package builds take at most two, so they can run in the spare slots
+    beside an active browser suite instead of queuing behind it for the whole budget.
     """
-    return budget if _npm_script(command) else 1
+    invocation = _npm_script(command)
+    if not invocation:
+        return 1
+    script, _prefix, compound = invocation
+    if compound:
+        return budget
+    if script in _SINGLE_WORKER_SCRIPTS or script.startswith(_SINGLE_WORKER_PREFIXES):
+        return 1
+    if script in _BUILD_SCRIPTS:
+        return min(2, budget)
+    return budget
 
 
 @lru_cache(maxsize=1)

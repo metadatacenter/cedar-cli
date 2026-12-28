@@ -56,6 +56,14 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual([0], seen)
         self.assertEqual(125, results[1])
 
+    def test_critical_path_runs_deeper_producers_before_independent_leaves(self):
+        seen = []
+        # Node 0 is a leaf; node 1 feeds 2 which feeds 3. With jobs=1, node 1 launches first.
+        results = run_graph([0, 1, 2, 3], {0: set(), 1: set(), 2: {1}, 3: {2}},
+                            lambda i: seen.append(i) or 0, 1)
+        self.assertEqual({0: 0, 1: 0, 2: 0, 3: 0}, results)
+        self.assertEqual(1, seen[0])
+
     def test_a_consumer_starts_once_its_producer_has_packaged(self):
         consumer_started = threading.Event()
         def run(i):

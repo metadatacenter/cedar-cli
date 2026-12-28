@@ -49,6 +49,13 @@ class FrontendFeedbackTest(unittest.TestCase):
             self.assertEqual(3, current_context().settings.build_jobs)
             self.assertEqual(12, current_context().settings.build_workers)
             run.assert_called_once_with(dry_run=False, dump_plan=False, reuse=False, deploy=False)
+        with use_context(InvocationContext()),                 patch('org.metadatacenter.util.InvocationContext.os.cpu_count', return_value=18),                 patch.object(build, 'run_frontends') as run:
+            result = CliRunner().invoke(test_processes.app, ['frontends', '--no-reuse'])
+            self.assertEqual(0, result.exit_code, result.output)
+            from org.metadatacenter.util.InvocationContext import current_context
+            self.assertEqual(4, current_context().settings.build_jobs)
+            self.assertEqual(16, current_context().settings.build_workers)
+            run.assert_called_once_with(dry_run=False, dump_plan=False, reuse=False, deploy=False)
 
     def test_checks_include_consumers_but_cannot_activate_restart_or_smoke(self):
         with tempfile.TemporaryDirectory() as home, ExitStack() as stack:

@@ -25,7 +25,7 @@ def internal_dependencies(task):
                         names.add(name)
         except (OSError, ValueError, TypeError, AttributeError) as error:
             raise reactor.ReactorError(f'Cannot resolve local SNAPSHOT inputs from {manifest}: {error}') from error
-    if 'npm run test:ci' in task.command_list:
+    if any(cmd in task.command_list for cmd in ('npm run test:ci', 'npm run test:ci:prebuilt')):
         from org.metadatacenter.frontend_inventory import integration_inputs
         names.update(item['repository'] for item in integration_inputs(task.repo.name))
     return names

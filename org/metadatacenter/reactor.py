@@ -512,7 +512,7 @@ def prepare_checks(repo, build_root, cedar_home, environment, commands):
             path.write_bytes(content)
         return [{'kind': 'java-defaults-source', 'repository': 'cedar-artifact-library',
                  'path': JAVA_DEFAULTS_CORE, 'sha256': digest}]
-    if repo.name != 'cedar-embeddable-designer' or 'npm run test:ci' not in commands:
+    if repo.name != 'cedar-embeddable-designer' or not any(cmd in commands for cmd in ('npm run test:ci', 'npm run test:ci:prebuilt')):
         return []
     available, pending = _state(cedar_home)
     inputs = []

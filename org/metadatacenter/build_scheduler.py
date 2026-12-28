@@ -114,7 +114,7 @@ def dependencies(tasks):
                     producer = producers.get(reactor.dependency_name(name, spec))
                     if producer is not None and producer != i:
                         edges[i].add(producer)
-        if 'npm run test:ci' in task.command_list:
+        if any(cmd in task.command_list for cmd in ('npm run test:ci', 'npm run test:ci:prebuilt')):
             from org.metadatacenter.frontend_inventory import integration_inputs
             for item in integration_inputs(task.repo.name):
                 producer = producers.get(item['repository'])
@@ -131,6 +131,55 @@ def dependencies(tasks):
     return edges
 
 
+# Heavier frontend verification surfaces launch before short leaf apps when DAG depth ties so
+# long browser suites start as soon as their producers package rather than tailing at the end.
+_SURFACE_PRIORITY = {
+    'cedar-embeddable-designer': 60,
+    'cedar-embeddable-editor': 50,
+    'cedar-workspace': 40,
+    'cedar-embeddable-value-constraint-designer': 30,
+    'cedar-monitoring-src': 20,
+    'cedar-openview-src': 15,
+    'cedar-bridging-src': 10,
+    'cedar-template-designer': 10,
+}
+
+
+def _critical_path_order(nodes, edges):
+    """Rank nodes so producers on deeper chains and heavier suites launch first."""
+    consumers = {i: set() for i in range(len(nodes))}
+    for consumer, deps in edges.items():
+        for producer in deps:
+            if producer in consumers:
+                consumers[producer].add(consumer)
+    depths = {}
+    descendants = {}
+
+    def walk(i):
+        if i in depths:
+            return depths[i], descendants[i]
+        best = 0
+        reach = set()
+        for child in consumers[i]:
+            d, sub = walk(child)
+            best = max(best, d + 1)
+            reach.add(child)
+            reach.update(sub)
+        depths[i] = best
+        descendants[i] = reach
+        return best, reach
+
+    for i in range(len(nodes)):
+        walk(i)
+
+    def key(i):
+        repo = getattr(nodes[i], 'repo', None)
+        name = getattr(repo, 'name', '')
+        return (-depths[i], -len(descendants[i]), -_SURFACE_PRIORITY.get(name, 0), i)
+
+    return {i: rank for rank, i in enumerate(sorted(range(len(nodes)), key=key))}
+
+
 def run_graph(nodes, edges, run, jobs, *, fail_fast=True, on_status=lambda *_: None, results=None):
     """Drain running jobs on failure; never launch a failed producer's consumers.
 
@@ -144,6 +193,7 @@ def run_graph(nodes, edges, run, jobs, *, fail_fast=True, on_status=lambda *_: N
     results = {} if results is None else results
     remaining, running, packaged = set(range(len(nodes))), {}, set()
     events = queue.SimpleQueue()
+    order = _critical_path_order(nodes, edges)
 
     def satisfied(producer):
         return results.get(producer) == 0 or (producer in packaged and producer not in results)
@@ -163,7 +213,7 @@ def run_graph(nodes, edges, run, jobs, *, fail_fast=True, on_status=lambda *_: N
                         on_status(i, 'blocked')
                 failed = any(code != 0 for code in results.values())
                 if not (failed and fail_fast):
-                    for i in sorted(remaining.copy()):
+                    for i in sorted(remaining.copy(), key=order.__getitem__):
                         if len(running) >= jobs:
                             break
                         if not all(satisfied(producer) for producer in edges[i]):

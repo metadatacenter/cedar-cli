@@ -248,9 +248,14 @@ class GateDetectionTest(unittest.TestCase):
         self.assertFalse(runs_gate('npm run test:ci', Path(self.root.name, 'absent')))
 
     def test_only_an_npm_script_asks_for_the_budget(self):
-        for command in ('npm run build', 'npm test -- --watch=false', 'npm --prefix visual run bundle'):
+        for command in ('npm test -- --watch=false', 'npm run test:visual', 'npm --prefix ../browser test'):
             self.assertEqual(12, wanted(command, 12), command)
+        for command in ('npm run build', 'npm run build:production', 'npm run dist'):
+            self.assertEqual(2, wanted(command, 12), command)
+            self.assertEqual(1, wanted(command, 1), command)
         for command in ('npm ci', 'npm --prefix browser install', 'npm testing',
+                        'npm --prefix visual run bundle', 'npm run package:npm:prebuilt',
+                        'npm run configure', 'npm run copy:cee', 'npm run prepare:components',
                         './browser/node_modules/.bin/playwright install --with-deps chromium'):
             self.assertEqual(1, wanted(command, 12), command)
 

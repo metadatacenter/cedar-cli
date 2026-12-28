@@ -96,7 +96,7 @@ class BuildPolicyTest(unittest.TestCase):
     @patch.dict(os.environ, CEDAR_MAVEN_BUILD_SETTINGS="")
     def test_maven_threads_follow_the_host_unless_jobs_is_given(self, execute):
         for cpus, args, threads, jobs in (
-                (16, [], 16, 3), (4, [], 4, 2), (32, [], 16, 3), (1, [], 1, 2), (None, [], 2, 2),
+                (16, [], 16, 3), (18, [], 16, 4), (4, [], 4, 2), (32, [], 16, 4), (1, [], 1, 2), (None, [], 2, 2),
                 (16, ["--jobs", "3"], 3, 3), (16, ["--jobs", "1"], 1, 1)):
             with patch("org.metadatacenter.util.InvocationContext.os.cpu_count", return_value=cpus):
                 result = self.runner.invoke(build.app, args + ["java", "--dry-run"])
@@ -263,8 +263,12 @@ class BuildPolicyTest(unittest.TestCase):
         self.assertLess(workspace.index('npm test'), workspace.index('npm run build'))
         self.assertLess(workspace.index('npm run build'), workspace.index('npm run test:visual'))
         designer = self.commands(plan, 'cedar-embeddable-designer')
+        gate_index = next(
+            i for i, command in enumerate(designer)
+            if command in ('npm run test:ci', 'npm run test:ci:prebuilt')
+        )
         self.assertLess(designer.index('./browser/node_modules/.bin/playwright install --with-deps chromium firefox webkit'),
-                        designer.index('npm run test:ci'))
+                        gate_index)
 
     def test_retired_typescript_roundtrip_is_not_registered(self):
         repos = ReposFactory.build_repos()

@@ -44,6 +44,7 @@ def definitions(repo):
         }
     if name == 'cedar-embeddable-designer':
         return {
+            'npm run dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'unit': task('unit'), 'lint': task('all'), 'format': task('all'), 'types': task('all'),
             'boundaries': task('all'), 'packaging': task('all'), 'conformance': task('all'),
@@ -60,6 +61,7 @@ def definitions(repo):
         }
     if name == 'cedar-embeddable-value-constraint-designer':
         return {
+            'npm run dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'unit': task('unit'), 'lint': task('all'), 'format': task('all'), 'types': task('all'),
             'packaging': task('all'),
