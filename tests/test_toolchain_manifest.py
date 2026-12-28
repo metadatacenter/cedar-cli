@@ -182,6 +182,91 @@ def test_workstation_commands_resolve_every_provisioned_tool():
     assert WORKSTATION_TOOLS == ("java", "node", "python", "maven", "npm-tools", "chrome", "playwright-image")
 
 
+def test_macos_docker_candidate_is_appended_to_path_when_shell_omits_it(tmp_path):
+    docker_bin = tmp_path / ".docker" / "bin"
+    docker_binary = str(docker_bin / "docker")
+    provisioned = []
+
+    def run(args, env, **_kwargs):
+        if args[0] == "docker":
+            return subprocess.CompletedProcess(args, 127, "", "docker: not found")
+        if args[0] == docker_binary:
+            return subprocess.CompletedProcess(args, 0, "29.10.2\n", "")
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+    environment = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    notes = ToolchainResolver(
+        environment,
+        command_runner=run,
+        system="Darwin",
+        exists=lambda path: path == docker_binary,
+        provision_playwright_image=lambda env: provisioned.append(env["PATH"]),
+    )._resolve_playwright_image()
+
+    assert environment["PATH"] == f"/usr/bin:/bin{os.pathsep}{docker_bin}"
+    assert notes == [f"Docker from {docker_bin}; the shell offered no docker on PATH"]
+    assert provisioned == [environment["PATH"]]
+
+
+def test_macos_docker_falls_back_to_docker_app_when_home_symlink_is_absent(tmp_path):
+    app_bin = "/Applications/Docker.app/Contents/Resources/bin"
+    app_binary = f"{app_bin}/docker"
+    provisioned = []
+
+    def run(args, env, **_kwargs):
+        if args[0] == app_binary:
+            return subprocess.CompletedProcess(args, 0, "29.10.2\n", "")
+        return subprocess.CompletedProcess(args, 127, "", "not found")
+
+    environment = {"PATH": "/usr/bin", "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    notes = ToolchainResolver(
+        environment,
+        command_runner=run,
+        system="Darwin",
+        exists=lambda path: path == app_binary,
+        provision_playwright_image=lambda env: provisioned.append(env["PATH"]),
+    )._resolve_playwright_image()
+
+    assert environment["PATH"] == f"/usr/bin{os.pathsep}{app_bin}"
+    assert notes == [f"Docker from {app_bin}; the shell offered no docker on PATH"]
+    assert provisioned == [environment["PATH"]]
+
+
+def test_linux_does_not_probe_macos_docker_directories(tmp_path):
+    called = []
+
+    def run(args, env, **_kwargs):
+        called.append(args[0])
+        return subprocess.CompletedProcess(args, 127, "", "not found")
+
+    environment = {"PATH": "/usr/bin", "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    notes = ToolchainResolver(
+        environment,
+        command_runner=run,
+        system="Linux",
+        exists=lambda _path: True,
+        provision_playwright_image=lambda _env: (_ for _ in ()).throw(AssertionError("should not provision")),
+    )._resolve_playwright_image()
+
+    assert called == ["docker"]
+    assert environment["PATH"] == "/usr/bin"
+    assert notes == []
+
+
+def test_ensure_docker_on_path_appends_macos_candidate_only_when_missing(tmp_path):
+    from org.metadatacenter.release_support.toolchain import ensure_docker_on_path
+
+    docker_bin = tmp_path / ".docker" / "bin"
+    docker_binary = str(docker_bin / "docker")
+    env = {"PATH": "/usr/bin", "HOME": str(tmp_path)}
+    assert ensure_docker_on_path(env, system="Darwin", exists=lambda p: p == docker_binary) == str(docker_bin)
+    assert env["PATH"] == f"/usr/bin{os.pathsep}{docker_bin}"
+
+    linux_env = {"PATH": "/usr/bin", "HOME": str(tmp_path)}
+    assert ensure_docker_on_path(linux_env, system="Linux", exists=lambda _p: True) is None
+    assert linux_env["PATH"] == "/usr/bin"
+
+
 # Provisioning checks what it downloads before anything is used.
 
 def maven_archive(path: Path, version: str) -> bytes:

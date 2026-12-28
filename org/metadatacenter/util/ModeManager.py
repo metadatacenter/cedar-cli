@@ -6,6 +6,7 @@ from pathlib import Path
 
 from org.metadatacenter.model.CedarMode import CedarMode
 from org.metadatacenter.model.CedarProfile import CedarProfile
+from org.metadatacenter.release_support.toolchain import ensure_docker_on_path
 from org.metadatacenter.release_support.toolchain_manifest import TOOLCHAIN
 from org.metadatacenter.util import atomic_file
 
@@ -251,6 +252,7 @@ class ModeManager:
             environment["CEDAR_DOCKER_MODE"] = (
                 "hybrid" if mode is CedarMode.HYBRID else "full"
             )
+            ensure_docker_on_path(environment)
         return environment
 
     @classmethod
