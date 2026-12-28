@@ -214,6 +214,31 @@ class WorkerPoolTest(unittest.TestCase):
         with pool.lease(12) as count:
             self.assertEqual(2, count)
 
+    def test_small_tasks_backfill_spare_slots_without_starving_a_large_head(self):
+        with tempfile.TemporaryDirectory() as other:
+            big_pool = WorkerPool.shared(other, 18)
+            busy = big_pool.take(16, 16)
+            order = []
+            large_count = []
+            def lease_large():
+                with big_pool.lease(16, poll=0.01) as count:
+                    large_count.append(count)
+                    order.append('large')
+            def lease_small():
+                with big_pool.lease(1, poll=0.01) as count:
+                    order.append(f'small:{count}')
+            t_large = threading.Thread(target=lease_large)
+            t_large.start()
+            time.sleep(0.05)
+            t_small = threading.Thread(target=lease_small)
+            t_small.start()
+            t_small.join(timeout=2)
+            self.assertEqual(['small:1'], order, 'small task should backfill spare slot while large waits')
+            big_pool.give(busy)
+            t_large.join(timeout=2)
+            self.assertEqual(['small:1', 'large'], order)
+            self.assertEqual([16], large_count)
+
     def test_a_cancelled_build_stops_waiting(self):
         pool = self.pool(1)
         pool.take(1, 1)

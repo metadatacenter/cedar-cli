@@ -146,13 +146,19 @@ class WorkerPool:
         Yields the number held. A cancelled build stops waiting.
         """
         want = max(1, min(want, self.size))
+        minimum = (want + 1) // 2
         name = f'{time.time_ns():020d}-{os.getpid()}-{boot_time()}-{uuid.uuid4().hex[:8]}'
         ticket = self.directory / 'queue' / name
         slots = []
         try:
             try:
-                ticket.touch()
-                while not (self.first() == name and self._take(slots, want, (want + 1) // 2)):
+                ticket.write_text(f'{want} {minimum}\n')
+                while True:
+                    head = self.first()
+                    if head == name and self._take(slots, want, minimum):
+                        break
+                    if head != name and self._can_backfill(head, want) and self._take(slots, want, want):
+                        break
                     if cancellation_requested() or (cancelled is not None and cancelled()):
                         raise InterruptedError('Build cancelled')
                     time.sleep(poll)
@@ -162,6 +168,34 @@ class WorkerPool:
         finally:
             # Also when the interrupt arrives while the slots are being taken.
             self.give(slots)
+
+    def _can_backfill(self, head, want):
+        """Allow lightweight (<=2 worker) tasks to use spare slots while a larger head waits.
+
+        Backfill runs only when the pool has spare capacity beyond what `head` requests
+        (`want <= self.size - head_want`) and fewer than `head_min` slots are currently free
+        (so `head` cannot start yet). Once running large work finishes, `free >= head_min`
+        stops new backfills and at least `head_want` slots are immediately free for `head`.
+        """
+        if not head or want > 2:
+            return False
+        try:
+            parts = (self.directory / 'queue' / head).read_text().split()
+            head_want, head_min = int(parts[0]), int(parts[1])
+        except (OSError, IndexError, ValueError):
+            return False
+        if want > self.size - head_want:
+            return False
+        free = self._free_slots()
+        return want <= free < head_min
+
+    def _free_slots(self):
+        free = 0
+        for index in range(self.size):
+            slot = self.directory / f'slot-{index}'
+            if not slot.exists() or _abandoned(slot):
+                free += 1
+        return free
 
     def first(self):
         """The oldest request still waiting, dropping those whose holder is gone."""
