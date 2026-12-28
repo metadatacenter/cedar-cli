@@ -183,6 +183,7 @@ def test_workstation_commands_resolve_every_provisioned_tool():
 
 
 def test_macos_docker_candidate_is_appended_to_path_when_shell_omits_it(tmp_path):
+    empty_bin = str(tmp_path / "empty-bin")
     docker_bin = tmp_path / ".docker" / "bin"
     docker_binary = str(docker_bin / "docker")
     provisioned = []
@@ -194,7 +195,7 @@ def test_macos_docker_candidate_is_appended_to_path_when_shell_omits_it(tmp_path
             return subprocess.CompletedProcess(args, 0, "29.10.2\n", "")
         return subprocess.CompletedProcess(args, 1, "", "")
 
-    environment = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    environment = {"PATH": empty_bin, "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
     notes = ToolchainResolver(
         environment,
         command_runner=run,
@@ -203,12 +204,13 @@ def test_macos_docker_candidate_is_appended_to_path_when_shell_omits_it(tmp_path
         provision_playwright_image=lambda env: provisioned.append(env["PATH"]),
     )._resolve_playwright_image()
 
-    assert environment["PATH"] == f"/usr/bin:/bin{os.pathsep}{docker_bin}"
+    assert environment["PATH"] == f"{empty_bin}{os.pathsep}{docker_bin}"
     assert notes == [f"Docker from {docker_bin}; the shell offered no docker on PATH"]
     assert provisioned == [environment["PATH"]]
 
 
 def test_macos_docker_falls_back_to_docker_app_when_home_symlink_is_absent(tmp_path):
+    empty_bin = str(tmp_path / "empty-bin")
     app_bin = "/Applications/Docker.app/Contents/Resources/bin"
     app_binary = f"{app_bin}/docker"
     provisioned = []
@@ -218,7 +220,7 @@ def test_macos_docker_falls_back_to_docker_app_when_home_symlink_is_absent(tmp_p
             return subprocess.CompletedProcess(args, 0, "29.10.2\n", "")
         return subprocess.CompletedProcess(args, 127, "", "not found")
 
-    environment = {"PATH": "/usr/bin", "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    environment = {"PATH": empty_bin, "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
     notes = ToolchainResolver(
         environment,
         command_runner=run,
@@ -227,19 +229,20 @@ def test_macos_docker_falls_back_to_docker_app_when_home_symlink_is_absent(tmp_p
         provision_playwright_image=lambda env: provisioned.append(env["PATH"]),
     )._resolve_playwright_image()
 
-    assert environment["PATH"] == f"/usr/bin{os.pathsep}{app_bin}"
+    assert environment["PATH"] == f"{empty_bin}{os.pathsep}{app_bin}"
     assert notes == [f"Docker from {app_bin}; the shell offered no docker on PATH"]
     assert provisioned == [environment["PATH"]]
 
 
 def test_linux_does_not_probe_macos_docker_directories(tmp_path):
+    empty_bin = str(tmp_path / "empty-bin")
     called = []
 
     def run(args, env, **_kwargs):
         called.append(args[0])
         return subprocess.CompletedProcess(args, 127, "", "not found")
 
-    environment = {"PATH": "/usr/bin", "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    environment = {"PATH": empty_bin, "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
     notes = ToolchainResolver(
         environment,
         command_runner=run,
@@ -249,22 +252,23 @@ def test_linux_does_not_probe_macos_docker_directories(tmp_path):
     )._resolve_playwright_image()
 
     assert called == ["docker"]
-    assert environment["PATH"] == "/usr/bin"
+    assert environment["PATH"] == empty_bin
     assert notes == []
 
 
 def test_ensure_docker_on_path_appends_macos_candidate_only_when_missing(tmp_path):
     from org.metadatacenter.release_support.toolchain import ensure_docker_on_path
 
+    empty_bin = str(tmp_path / "empty-bin")
     docker_bin = tmp_path / ".docker" / "bin"
     docker_binary = str(docker_bin / "docker")
-    env = {"PATH": "/usr/bin", "HOME": str(tmp_path)}
+    env = {"PATH": empty_bin, "HOME": str(tmp_path)}
     assert ensure_docker_on_path(env, system="Darwin", exists=lambda p: p == docker_binary) == str(docker_bin)
-    assert env["PATH"] == f"/usr/bin{os.pathsep}{docker_bin}"
+    assert env["PATH"] == f"{empty_bin}{os.pathsep}{docker_bin}"
 
-    linux_env = {"PATH": "/usr/bin", "HOME": str(tmp_path)}
+    linux_env = {"PATH": empty_bin, "HOME": str(tmp_path)}
     assert ensure_docker_on_path(linux_env, system="Linux", exists=lambda _p: True) is None
-    assert linux_env["PATH"] == "/usr/bin"
+    assert linux_env["PATH"] == empty_bin
 
 
 # Provisioning checks what it downloads before anything is used.
