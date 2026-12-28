@@ -958,7 +958,8 @@ class CiPublishedComponentTest(unittest.TestCase):
         """What CEE's CI names the package it publishes, by its own commands."""
         date = self._git("show", "-s", "--format=%cd", "--date=format:%Y%m%d", "develop",
                          environment={"TZ": "UTC"})
-        return f"2.0.20-dev.{date}.{self._git('rev-parse', '--short=7', 'develop')}"
+        sha = component_pins.commit_identifier(self._git("rev-parse", "--short=7", "develop"))
+        return f"2.0.20-dev.{date}.{sha}"
 
     def _cee(self):
         return plan(str(self.root), only="cee")[0]
@@ -972,6 +973,20 @@ class CiPublishedComponentTest(unittest.TestCase):
         self.assertIsNone(item.blocked)
         self.registry.assert_called_once_with(
             CI_PUBLISHED["registry"], "@org.metadatacenter/cedar-embeddable-editor", item.target)
+
+    def test_all_digit_short_sha_strips_leading_zero_to_match_npm_semver(self):
+        self.assertEqual("436873", component_pins.commit_identifier("0436873"))
+        self.assertEqual("0", component_pins.commit_identifier("0000000"))
+        self.assertEqual("043687a", component_pins.commit_identifier("043687a"))
+        real_git_checked = component_pins._git_checked
+        with patch.object(component_pins, "_git_checked",
+                          side_effect=lambda directory, args, **kwargs: (
+                              "0436873" if args[:2] == ["rev-parse", "--short=7"]
+                              else real_git_checked(directory, args, **kwargs))):
+            item = self._cee()
+        date = self._git("show", "-s", "--format=%cd", "--date=format:%Y%m%d", "develop",
+                         environment={"TZ": "UTC"})
+        self.assertEqual(f"2.0.20-dev.{date}.436873", item.target)
 
     def test_its_consumers_are_the_release_inventory_known_by_the_public_name(self):
         """Each frontend's ceeConsumer and the additional ones; a frontend with none is not one."""
