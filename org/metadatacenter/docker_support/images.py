@@ -84,6 +84,18 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
         if should_pull:
             result = _engine_component._docker_command(['pull', expected_reference])
             if result.returncode != 0:
+                error_output = f'{result.stderr}\n{result.stdout}'.lower()
+                fallback_platform = record.get('platform') or 'linux/amd64'
+                if 'no matching manifest for' in error_output and fallback_platform:
+                    _output_component.console.print(
+                        f'WARNING  {expected_reference} has no native manifest for this '
+                        f'architecture; pulling {fallback_platform} for emulation.',
+                        style='yellow', markup=False,
+                    )
+                    result = _engine_component._docker_command([
+                        'pull', '--platform', fallback_platform, expected_reference,
+                    ])
+            if result.returncode != 0:
                 _output_component.console.print(
                     f'❌ Could not pull {expected_reference}: '
                     f'{result.stderr.strip() or result.stdout.strip()}', style='red', markup=False
@@ -112,17 +124,27 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
 
 def _prepare_microservice_volumes(reference):
     return _prepare_writable_volumes(
-        reference, _policy_component.MICROSERVICE_WRITABLE_VOLUMES, '10001:10001')
+        reference, _policy_component.MICROSERVICE_WRITABLE_VOLUMES, '10001:10001',
+        compose_project=_policy_component.STACKS['microservices'][0])
 
 
 def _prepare_frontend_volumes(reference):
-    return _prepare_writable_volumes(reference, _policy_component.FRONTEND_LOG_VOLUMES, '101:101')
+    return _prepare_writable_volumes(
+        reference, _policy_component.FRONTEND_LOG_VOLUMES, '101:101',
+        compose_project=_policy_component.STACKS['frontends'][0])
 
 
-def _prepare_writable_volumes(reference, volumes, owner):
+def _prepare_writable_volumes(reference, volumes, owner, compose_project=None):
     sentinel = f".cedar-owner-{owner.split(':', 1)[0]}"
     for volume in volumes:
-        create = _engine_component._docker_command(['volume', 'create', volume])
+        create_args = ['volume', 'create']
+        if compose_project:
+            create_args.extend([
+                '--label', f'com.docker.compose.project={compose_project}',
+                '--label', f'com.docker.compose.volume={volume}',
+            ])
+        create_args.append(volume)
+        create = _engine_component._docker_command(create_args)
         if create.returncode != 0:
             _output_component.console.print(
                 f'[red]❌ Could not create or inspect volume {volume}: '

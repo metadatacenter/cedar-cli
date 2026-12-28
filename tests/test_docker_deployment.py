@@ -325,6 +325,58 @@ class DockerDeploymentTest(unittest.TestCase):
 
     @patch("org.metadatacenter.docker_support.engine._docker_command")
     @patch.object(DockerTrain, 'completion')
+    def test_train_image_gate_falls_back_to_recorded_platform_for_single_arch_trains(
+            self, completion, command):
+        version = '2.9.3-dev.20260824.1847'
+        environment = {'CEDAR_IMAGE_PREFIX': 'registry.example/cedar'}
+        reference = f'registry.example/cedar/cedar-server-artifact:{version}'
+        digest = 'sha256:' + 'a' * 64
+        completion.return_value = {'version': version, 'images': [{
+            'image': 'cedar-server-artifact',
+            'reference': reference,
+            'digest': digest,
+            'platform': 'linux/amd64',
+        }]}
+        missing = type('Result', (), {'returncode': 1, 'stdout': '', 'stderr': 'missing'})()
+        no_arm64 = type('Result', (), {
+            'returncode': 1,
+            'stdout': '',
+            'stderr': 'no matching manifest for linux/arm64/v8 in the manifest list entries',
+        })()
+        pulled_amd64 = type('Result', (), {'returncode': 0, 'stdout': 'pulled', 'stderr': ''})()
+        inspected = type('Result', (), {
+            'returncode': 0,
+            'stdout': json.dumps([{'RepoDigests': [
+                f'registry.example/cedar/cedar-server-artifact@{digest}',
+            ]}]),
+            'stderr': '',
+        })()
+        command.side_effect = [missing, no_arm64, pulled_amd64, inspected]
+
+        self.assertTrue(DockerWorker._prepare_train_images(
+            version, ['microservices'], 'missing', environment,
+            {'microservices': ('server-artifact',)},
+        ))
+        self.assertEqual([
+            call(['image', 'inspect', reference]),
+            call(['pull', reference]),
+            call(['pull', '--platform', 'linux/amd64', reference]),
+            call(['image', 'inspect', reference]),
+        ], command.call_args_list)
+
+    @patch("org.metadatacenter.docker_support.engine._docker_command")
+    def test_volume_preparation_labels_volumes_for_compose(self, command):
+        command.return_value = type('Result', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+        self.assertTrue(DockerWorker._prepare_microservice_volumes('registry.example/cedar-server-artifact:train'))
+        self.assertIn(call([
+            'volume', 'create',
+            '--label', 'com.docker.compose.project=cedar-microservices',
+            '--label', 'com.docker.compose.volume=resource_state',
+            'resource_state',
+        ]), command.call_args_list)
+
+    @patch("org.metadatacenter.docker_support.engine._docker_command")
+    @patch.object(DockerTrain, 'completion')
     def test_train_image_gate_rejects_a_preexisting_wrong_digest(
             self, completion, command):
         version = '2.9.3-dev.20260824.1847'
