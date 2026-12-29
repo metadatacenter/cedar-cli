@@ -9,6 +9,8 @@ from org.metadatacenter.version_documents import InventoryError, read_documents
 
 FLAGS = ('isLatestVersion', 'isLatestDraftVersion', 'isLatestPublishedVersion')
 SCHEMA_TYPES = tuple(COLLECTIONS)
+# Extending the read-only inventory must not extend the operator's write scope.
+FLAG_REPAIR_TYPES = ('template', 'element', 'field')
 
 
 class VersioningCheckError(RuntimeError):
@@ -213,12 +215,15 @@ def check_versioning(apply=False):
 
         stage = 'queues'
         pending = queues()
+        repair_types = {}
+        if apply and comparison.complete:
+            repair_types = {row['node']['@id']: row['node']['resourceType'] for row in rows
+                            if row['node']['resourceType'] in FLAG_REPAIR_TYPES}
         repair_ids = {f['id'] for f in findings if f['issue'] == 'incorrect-latest-flags'
-                      and f['id'] not in comparison.unsafe}
-        if apply and comparison.complete and repair_ids:
+                      and f['id'] in repair_types and f['id'] not in comparison.unsafe}
+        if repair_ids:
             stage = 'repair'
-            types = {row['node']['@id']: row['node']['resourceType'] for row in rows}
-            updates = [{'id': key, 'resourceType': types[key], **expected[key]} for key in sorted(repair_ids)]
+            updates = [{'id': key, 'resourceType': repair_types[key], **expected[key]} for key in sorted(repair_ids)]
             [changed] = run(REPAIR, {'updates': updates})
             if changed['row'] != [len(repair_ids)]:
                 raise VersioningCheckError('Unexpected flag update count. Recheck artifact identities.')

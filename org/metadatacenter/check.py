@@ -207,7 +207,9 @@ def design_tokens(
 
 @app.command("artifact-versioning")
 def artifact_versioning(
-        apply: bool = typer.Option(False, "--apply", help="Repair only unambiguous Neo4j latest flags and enqueue reindexing. Skip conflicting histories.")):
+        apply: bool = typer.Option(
+            False, "--apply", help="Repair unambiguous Neo4j latest flags on templates, elements and fields "
+                                   "and enqueue reindexing. Standalone value constraints are read-only.")):
     """Compare MongoDB and Neo4j versions, statuses and predecessors in the selected profile.
 
     Read-only by default. Check templates, elements, fields and standalone value constraints,

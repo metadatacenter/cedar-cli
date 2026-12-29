@@ -242,8 +242,9 @@ Populated links compare exactly.
   settle before investigating it against backups and the version history.
 
 `cedarcli check artifact-versioning --apply` takes the lifecycle lock and repairs only derived
-Neo4j latest flags, queuing reindexing in the same transaction. It skips histories implicated
-by either store in a disagreement or ambiguous link. An incomplete audit commits no repairs.
+Neo4j latest flags on templates, elements and fields, queuing reindexing in the same transaction.
+Standalone value constraints are report-only. The command skips histories implicated by either
+store in a disagreement or ambiguous link. An incomplete audit commits no repairs.
 It never writes MongoDB or changes the three lifecycle fields. Newly queued projections can
 keep the exit code nonzero. Run the read-only command again after the queue drains.
 

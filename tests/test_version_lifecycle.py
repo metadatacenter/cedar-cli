@@ -237,6 +237,32 @@ class CheckVersioningTests(unittest.TestCase):
             self.assertTrue(db.deleted)
             self.assertNotIn('UNWIND', str(db.posts))
 
+    def test_value_constraint_flags_are_reported_but_never_repaired(self):
+        item = row('urn:constraint')
+        item['node']['resourceType'] = 'value-constraint'
+        db = Neo4j([item])
+        code, output = self.check(db, apply=True)
+        report = json.loads(output)
+        self.assertEqual((1, 0, 1), (code, report['repaired'], report['scope']['matched']))
+        [finding] = report['findings']
+        self.assertEqual(('urn:constraint', 'incorrect-latest-flags'), (finding['id'], finding['issue']))
+        self.assertFalse(any(stmt['statement'].startswith('UNWIND') for _, stmt in db.posts))
+        self.assertTrue(db.deleted)
+
+    def test_repair_keeps_the_original_write_scope_in_a_mixed_inventory(self):
+        rows = []
+        for kind in COLLECTIONS:
+            item = row('urn:' + kind)
+            item['node']['resourceType'] = kind
+            rows.append(item)
+        db = Neo4j(rows)
+        code, output = self.check(db, apply=True)
+        report = json.loads(output)
+        self.assertEqual((1, 3), (code, report['repaired']))
+        self.assertEqual(['urn:value-constraint'], [f['id'] for f in report['findings']])
+        [updates] = [stmt['parameters']['updates'] for _, stmt in db.posts if stmt['statement'].startswith('UNWIND')]
+        self.assertEqual({'urn:template', 'urn:element', 'urn:field'}, {u['id'] for u in updates})
+
     def test_value_constraint_and_all_queues_in_scope(self):
         item = row('a', latest=True, published=True)
         item['node']['resourceType'] = 'value-constraint'
