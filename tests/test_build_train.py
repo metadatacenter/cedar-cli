@@ -546,13 +546,55 @@ class BuildTrainTest(unittest.TestCase):
         version = '2.9.3-dev.20260824.1847'
         with patch.object(
                 BuildTrain, '_read', side_effect=TrainStateNotFound()), \
-                patch("org.metadatacenter.train_support.workflow._workflow_run", return_value=None):
+                patch("org.metadatacenter.train_support.workflow._workflow_run", return_value={'databaseId': 1}), \
+                patch.object(train_workflow, '_workflow_progress',
+                             return_value={'status': 'completed', 'conclusion': 'failure'}):
             result = self.runner.invoke(publish.app, ['train-status', version])
 
-        self.assertEqual(0, result.exit_code, result.output)
+        self.assertEqual(1, result.exit_code, result.output)
         self.assertIn('no source state was recorded; use a new train ID', result.output)
         self.assertIn('Publication: none can have started', result.output)
         self.assertIn('Recommended command: cedarcli publish train', result.output)
+
+    def test_matrix_counts_images_once_and_requires_both_platforms(self):
+        def job(i, arch, outcome):
+            return {'name': f'microservices (cedar-{i}, {arch}, ubuntu-latest)', 'conclusion': outcome}
+
+        jobs = [job(i, arch, 'success') for i in range(27) for arch in ('amd64', 'arm64')]
+        self.assertIn('images 27/27 done', train_status._workflow_summary({'jobs': jobs}))
+        self.assertEqual('26/27 done, 1 running', train_status._image_summary(jobs[:-1]))
+        jobs[-1]['conclusion'] = 'failure'
+        self.assertEqual('26/27 done, 1 failed', train_status._image_summary(jobs))
+
+    def test_watch_waits_for_dispatch_to_appear(self):
+        version = '2.9.3-dev.20260824.1847'
+        with (
+            patch.object(train_workflow, '_workflow_run', side_effect=[None, {'databaseId': 12}]),
+            patch.object(train_workflow, '_workflow_progress',
+                         return_value={'status': 'completed', 'conclusion': 'success'}),
+            patch.object(train_workflow, '_read_stage', side_effect=TrainStateNotFound()),
+            patch.object(train_workflow, '_stage_records', return_value=[('Docker', 'done', 'verified', None)]),
+            patch.object(train_status, '_render_releasability'),
+            patch.object(train_status.time, 'sleep') as sleep,
+        ):
+            result = self.runner.invoke(publish.app, ['train-status', version, '--watch'])
+        sleep.assert_called_once_with(10)
+        self.assertEqual(0, result.exit_code, result.output)
+        self.assertIn('Decision: complete', result.output)
+
+    def test_unindexed_train_never_recommends_another_dispatch(self):
+        for watch in (False, True):
+            with (
+                patch.object(train_workflow, '_workflow_run', return_value=None),
+                patch.object(BuildTrain, '_read', side_effect=TrainStateNotFound()),
+                patch.object(train_status.time, 'sleep') as sleep,
+            ):
+                args = ['train-status', '2.9.3-dev.20260824.1847']
+                result = self.runner.invoke(publish.app, args + (['--watch'] if watch else []))
+            self.assertEqual(int(watch), result.exit_code, result.output)
+            self.assertIn('indexing', result.output)
+            self.assertNotIn('new train ID', result.output)
+            self.assertEqual(9 if watch else 0, sleep.call_count)
 
     def test_watch_reports_compact_matrix_counts_then_completion(self):
         version = '2.9.3-dev.20260824.1847'

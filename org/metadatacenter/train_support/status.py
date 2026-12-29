@@ -2,7 +2,7 @@
 from __future__ import annotations
 from rich.markup import escape
 from org.metadatacenter.docker_support.policy import CORE_IMAGE_COUNT
-from org.metadatacenter.util.BuildTrain import BuildTrain
+from org.metadatacenter.util.BuildTrain import BuildTrain, TrainStateNotFound
 import datetime as dt
 import re
 import time
@@ -25,11 +25,11 @@ def _job_state(job):
     return 'queued'
 
 
-def _group_summary(jobs, total):
+def _group_summary(states, total):
     counts = {state: 0 for state in ('done', 'running', 'queued', 'failed', 'skipped')}
-    for job in jobs:
-        counts[_job_state(job)] += 1
-    unseen = max(0, total - len(jobs))
+    for state in states:
+        counts[state] += 1
+    unseen = max(0, total - len(states))
     counts['queued'] += unseen
     pieces = [f"{counts['done']}/{total} done"]
     pieces.extend(
@@ -38,6 +38,34 @@ def _group_summary(jobs, total):
         if counts[state]
     )
     return ', '.join(pieces)
+
+
+def _image_summary(jobs):
+    """Count one image only when both architecture jobs have succeeded."""
+    grouped = {}
+    images = []
+    for job in jobs:
+        # GitHub includes the runner as a third matrix value on recent builds.
+        match = re.search(r'\(([^,]+),\s*(amd64|arm64)(?:,|\))', job.get('name', ''))
+        if not match:
+            images.append(_job_state(job))
+            continue
+        image, arch = match.groups()
+        grouped.setdefault(image, {})[arch] = _job_state(job)
+
+    for platforms in grouped.values():
+        states = {platforms.get(arch, 'queued') for arch in ('amd64', 'arm64')}
+        if 'failed' in states:
+            images.append('failed')
+        elif 'skipped' in states:
+            images.append('skipped')
+        elif states == {'done'}:
+            images.append('done')
+        elif 'running' in states or 'done' in states:
+            images.append('running')
+        else:
+            images.append('queued')
+    return _group_summary(images, CORE_IMAGE_COUNT)
 
 
 def _workflow_summary(payload):
@@ -64,8 +92,8 @@ def _workflow_summary(payload):
     workflow_state = payload.get('conclusion') or payload.get('status') or 'unknown'
     return (
         f'Workflow {workflow_state} | Maven {one(maven)} | '
-        f'npm {_group_summary(npm, 3)} | Docker plan {one(docker_plan)} | '
-        f'images {_group_summary(docker, CORE_IMAGE_COUNT)} | verify {one(verify)}'
+        f'npm {_group_summary([_job_state(job) for job in npm], 3)} | Docker plan {one(docker_plan)} | '
+        f'images {_image_summary(docker)} | verify {one(verify)}'
     )
 
 
@@ -155,6 +183,12 @@ def _render_recovery(version, records, workflow, *, workflow_unavailable=False):
             '[yellow]Decision: completing; the workflow succeeded and the completion record is '
             'not written yet. Read this status again in a few seconds.[/yellow]')
         return False
+    if workflow is None and state.get('source') == 'pending':
+        _output_component.console.print(
+            '[yellow]Decision: no workflow or source is visible yet. GitHub may still be indexing '
+            'the dispatch. Recheck this ID before starting another train.[/yellow]')
+        _output_component.console.print(f'Check: cedarcli publish train-status {version} --watch', soft_wrap=True)
+        return False
     if state.get('source') != 'recorded':
         _output_component.console.print('[yellow]Decision: no source state was recorded; use a new train ID.[/yellow]')
         _output_component.console.print('Publication: none can have started before source state is recorded.')
@@ -229,6 +263,20 @@ def status(version=None, watch=False):
     workflow_unavailable = False
     try:
         workflow = _workflow_component._workflow_run(selected)
+        if watch and workflow is None:
+            # A successful dispatch can precede its appearance in the workflow list.
+            # Old trains with a persisted source can already be reported immediately.
+            try:
+                _workflow_component._read_stage(selected, 'source', f'trains/{selected}.json')
+            except TrainStateNotFound:
+                _output_component.console.print(f'Waiting up to 90s for GitHub to list train {selected}…')
+                for _ in range(9):
+                    time.sleep(10)
+                    workflow = _workflow_component._workflow_run(selected)
+                    if workflow is not None:
+                        break
+    except KeyboardInterrupt:
+        return 130
     except ValueError as error:
         workflow = None
         workflow_unavailable = True
@@ -298,6 +346,8 @@ def status(version=None, watch=False):
     if _render_recovery(selected, records, progress or workflow, workflow_unavailable=workflow_unavailable):
         _render_releasability(selected)
         return 0
+    if watch and workflow is None and any(label == 'source' and state == 'pending' for label, _, state, _ in records):
+        return 1
     if workflow_unavailable or any(state == 'unavailable' for _, _, state, _ in records):
         return 1
     return int(bool(progress and progress.get('conclusion') in _policy_component.FAILED_CONCLUSIONS))

@@ -147,9 +147,14 @@ def test_error_text_is_never_proof_of_absence(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize('answer', ['', '{}', '[false]', '[]'])
-def test_only_valid_empty_workflow_listing_allows_new_train(monkeypatch, capsys, answer):
+def test_missing_or_invalid_workflow_listing_never_recommends_redispatch(monkeypatch, capsys, answer):
     result = Mock(returncode=0, stdout=answer)
     monkeypatch.setattr(workflow.subprocess, 'run', Mock(return_value=result))
     monkeypatch.setattr(BuildTrain, '_read', Mock(side_effect=TrainStateNotFound()))
     assert status.status(VERSION) == (0 if answer == '[]' else 1)
-    assert ('Recommended command' in capsys.readouterr().out) == (answer == '[]')
+    output = capsys.readouterr().out
+    assert 'Recommended command' not in output
+    if answer == '[]':
+        assert f'cedarcli publish train-status {VERSION} --watch' in output
+    else:
+        assert 'train state is unconfirmed' in output
