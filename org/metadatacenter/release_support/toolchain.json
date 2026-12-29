@@ -16,9 +16,9 @@
     "version": "3.14"
   },
   "maven": {
-    "version": "3.9.14",
-    "url": "https://archive.apache.org/dist/maven/maven-3/3.9.14/binaries/apache-maven-3.9.14-bin.tar.gz",
-    "sha512": "d50af8ab5e6005b46a07f0ce9d3719e67cfdf898da988a84871304cd59fb1af0fef2f99dea709e6e66f21f732f905979b5c2dce6b6860406f60a70e84d9cf0b8"
+    "version": "3.9.16",
+    "url": "https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz",
+    "sha512": "831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6"
   },
   "npmTools": {
     "gulp": "5.0.0"
@@ -35,9 +35,9 @@
     }
   },
   "playwright": {
-    "version": "1.66.0",
-    "image": "mcr.microsoft.com/playwright:v1.66.0-noble",
-    "imageDigest": "sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe"
+    "version": "1.66.1",
+    "image": "mcr.microsoft.com/playwright:v1.66.1-noble",
+    "imageDigest": "sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199"
   },
   "docker": {
     "minimumDesktop": "4.93.0"
