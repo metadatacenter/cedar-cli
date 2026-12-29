@@ -189,6 +189,36 @@ class CliWrapperTest(unittest.TestCase):
                 env={**os.environ, 'CEDAR_HOME': str(home)}, capture_output=True, text=True)
             self.assertIn(str(home / 'next'), result.stdout)
 
+    def shells(self):
+        """bash, and zsh where it is installed: macOS starts it by default and Ubuntu lacks it."""
+        return [['bash'], *([['zsh', '-f']] if shutil.which('zsh') else [])]
+
+    def test_an_unset_home_is_refused_with_the_estate_the_wrapper_sits_in(self):
+        """zsh has no BASH_SOURCE, and used to name the parent of the caller's own directory."""
+        with tempfile.TemporaryDirectory(prefix='cedar space ') as directory:
+            home, script = self.make_fixture(directory, 0)
+            elsewhere = home / 'caller' / 'nested'
+            elsewhere.mkdir(parents=True)
+            environment = {name: value for name, value in os.environ.items() if name != 'CEDAR_HOME'}
+            for shell in self.shells():
+                with self.subTest(shell=shell):
+                    result = subprocess.run(
+                        [*shell, '-c', 'source "$1" status', 'test', str(script)], cwd=elsewhere,
+                        env=environment, capture_output=True, text=True)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f'export CEDAR_HOME={home}\n', result.stderr.replace('/private', ''))
+
+    def test_a_next_repository_that_is_gone_fails_once(self):
+        for shell in self.shells():
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as directory:
+                home, script = self.make_fixture(directory, 0, with_next_git=True)
+                (home / 'next').rmdir()
+                command = [*shell, '-c', 'source "$1" git next', 'test', str(script)]
+                environment = {**os.environ, 'CEDAR_HOME': str(home)}
+                codes = [subprocess.run(command, env=environment, capture_output=True).returncode
+                         for _ in range(2)]
+                self.assertEqual([1, 0], codes)
+
     def test_only_one_wrapper_exists(self):
         """
         The duplicate is what let the exit-status fix land in one file and not the

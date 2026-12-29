@@ -17,6 +17,16 @@ class NpmPackageError(RuntimeError):
     """An npm package could not be packed or inspected."""
 
 
+def commit_identifier(sha: str) -> str:
+    """An abbreviated commit as npm writes it in a prerelease version.
+
+    One that is all digits is a numeric semver identifier, which may not start with a zero, so npm
+    publishes `0900316` as `900316`. A version is derived the way npm writes it, or no registry
+    ever answers for it.
+    """
+    return str(int(sha)) if sha.isdigit() else sha
+
+
 @dataclass(frozen=True)
 class PackageInspection:
     package: dict

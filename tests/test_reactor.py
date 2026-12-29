@@ -120,6 +120,30 @@ class PublishTest(unittest.TestCase):
                 reactor.publish(self._repo(), self.build, self.home, source=source)
         self.assertFalse((self.home / reactor.STORE / "refs" / "cedar-embeddable-designer.json").exists())
 
+    def test_a_package_published_from_its_root_leaves_its_installed_dependencies_out_of_the_copy(self):
+        package = {"name": self._repo().name, "version": "0.1.0"}
+        installed = self.build / "node_modules" / "dependency"
+        installed.mkdir(parents=True)
+        (installed / "package.json").write_text(json.dumps({"name": "dependency", "version": "1.0.0"}))
+        (self.build / "fixtures/node_modules").mkdir(parents=True)
+        source = {"revision": "a" * 40, "dirty": False, "sourceSha256": "b" * 64}
+        copied = []
+        pack = reactor.pack_and_inspect
+
+        def spy(output, *arguments, **options):
+            copied.append(sorted(path.name for path in output.iterdir()))
+            return pack(output, *arguments, **options)
+        for bundled in (None, ["dependency"]):
+            (self.build / "package.json").write_text(json.dumps(
+                {**package, **({"bundleDependencies": bundled, "dependencies": {"dependency": "1.0.0"}}
+                               if bundled else {})}))
+            with patch.object(reactor, "pack_and_inspect", side_effect=spy):
+                reactor.publish(self._repo(path="."), self.build, self.home, source=source)
+        self.assertEqual([["dist-npm", "fixtures", "package.json"],
+                          ["dist-npm", "fixtures", "node_modules", "package.json"]], copied)
+        with tarfile.open(reactor._available(self.home)[self._repo().name]) as archive:
+            self.assertIn("package/node_modules/dependency/package.json", archive.getnames())
+
     def test_a_repository_that_publishes_nothing_stores_nothing(self):
         self.assertIsNone(reactor.publish(self._repo(path=None), self.build, self.home))
         self.assertFalse((self.home / reactor.STORE).exists())
@@ -248,6 +272,14 @@ class ProvisionalPublishTest(unittest.TestCase):
             reactor.publish(self.producer, self.producer_root, self.home)
             self.assertTrue(self.ref(self.producer.name).exists())
             self.assertIn(self.producer.name, reactor.runtime_selection(self.home))
+
+    def test_what_a_task_has_read_does_not_change_as_other_tasks_publish(self):
+        with reactor.session(self.home, [self.producer.name], source_only=True):
+            available, pending = reactor._state(self.home)
+            reactor.publish(self.producer, self.producer_root, self.home, provisional=True)
+            self.assertEqual(({}, {self.producer.name}), (available, pending))
+            available, pending = reactor._state(self.home)
+            self.assertEqual(({self.producer.name}, set()), (set(available), pending))
 
     def test_a_package_that_changes_while_its_checks_run_fails(self):
         with reactor.session(self.home, [self.producer.name]):
@@ -450,6 +482,13 @@ class ResolveTest(unittest.TestCase):
             reactor.resolve(self.build, self.home)
             self.assertEqual("0.1.0", json.loads(manifest.read_text())
                              ["dependencies"]["cedar-design-tokens"], str(parts))
+
+    def test_a_workspace_beneath_a_directory_named_like_build_output_is_still_resolved(self):
+        self._store("cedar-design-tokens")
+        self.build = self.build / "dist" / "copy"
+        manifest = self._manifest({"dependencies": {"cedar-design-tokens": "0.1.0"}}, "package.json")
+        self.assertEqual(1, len(reactor.resolve(self.build, self.home)))
+        self.assertTrue(json.loads(manifest.read_text())["dependencies"]["cedar-design-tokens"].startswith("file:"))
 
 
 if __name__ == "__main__":

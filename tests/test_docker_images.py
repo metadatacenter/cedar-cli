@@ -114,6 +114,19 @@ class DockerImagesTest(unittest.TestCase):
             DockerImages.resolve('artifact-server'),
         )
 
+    def test_bases_come_first_and_a_cycle_is_named(self):
+        bases = {'cedar-server-a': ['cedar-microservice'], 'cedar-microservice': ['cedar-java'], 'cedar-java': []}
+        with patch.object(DockerImages, 'base_images_of', side_effect=lambda image: bases[image]):
+            self.assertEqual(['cedar-java', 'cedar-microservice', 'cedar-server-a'],
+                             DockerImages.with_dependencies(['cedar-server-a', 'cedar-java']))
+            bases['cedar-java'] = ['cedar-microservice']
+            with self.assertRaisesRegex(ValueError, 'cedar-microservice -> cedar-java -> cedar-microservice'):
+                DockerImages.with_dependencies(['cedar-server-a'])
+
+    def test_a_short_name_shortens_only_a_cedar_image(self):
+        self.assertEqual('java', DockerImages.short_name('cedar-java'))
+        self.assertEqual('mongo', DockerImages.short_name('mongo'))
+
     def test_valid_image_prefixes(self):
         for prefix in (
                 'metadatacenter',

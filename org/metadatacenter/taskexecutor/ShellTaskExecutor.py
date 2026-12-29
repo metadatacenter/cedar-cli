@@ -5,11 +5,12 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress
 from rich.style import Style
 
-from org.metadatacenter import npm_install, reactor, reactor_evidence, reactor_results, reactor_stages, reactor_tasks, task_cache
+from org.metadatacenter import npm_install, reactor, reactor_evidence, reactor_results, reactor_tasks, task_cache
 from org.metadatacenter.build_diagnostics import failure_diagnostics, COMMAND_LOG
 from org.metadatacenter.npm_policy import STRICT_INSTALL_ENVIRONMENT
 from org.metadatacenter.build_scheduler import (
@@ -76,9 +77,9 @@ class ShellTaskExecutor(TaskExecutor):
         cwd = Util.get_wd(repo)
         job_progress.print(Panel(
             "[green]" +
-            " 📂️ Location  : " + cwd + "\n" +
+            " 📂️ Location  : " + escape(cwd) + "\n" +
             " 🏷️️  Repo type : " + repo.repo_type + "\n" +
-            " 🖥️  Commands  :\n" + "\n".join(commands_to_execute),
+            " 🖥️  Commands  :\n" + escape("\n".join(commands_to_execute)),
             title="Execute shell command list #" + str(task.node_id),
             title_align="left"),
             style=Style(color="green"))
@@ -150,7 +151,6 @@ class ShellTaskExecutor(TaskExecutor):
                                                         environment, commands_to_execute)
                         if checks != prepared_checks:
                             raise reactor.ReactorError('Verification inputs changed while preparing the frontend build')
-                        reactor_stages.configure(environment, repo, result, cedar_home)
                         task_config = reactor_tasks.configure(environment, repo, result, cedar_home, cwd, isolated_cwd)
                         code = self._execute_packaged_commands(
                             task, repo, commands_to_execute, isolated_cwd, job_progress,
@@ -265,7 +265,7 @@ class ShellTaskExecutor(TaskExecutor):
                              if is_maven_command(command) else nullcontext((None, command_environment)))
                 with workspace as (scratch, child_environment):
                     if npm_logs and npm_install.is_install(command):
-                        return_code = self._execute_npm_install(
+                        output, return_code = self._execute_npm_install(
                             task, repo, command, cwd, job_progress, child_environment, npm_logs)
                     else:
                         output, return_code = self.execute_shell_command(
@@ -303,20 +303,32 @@ class ShellTaskExecutor(TaskExecutor):
     def _execute_npm_install(self, task, repo, command, cwd, job_progress, environment, npm_logs):
         """Install once more if npm dropped an optional dependency, and fail if it does so again.
 
+        Returns the output of every attempt and the exit code.
+
         npm_install explains why such an install cannot be trusted whatever its exit code. A second
         run needs no cleanup. An isolated build starts without node_modules, a failed install
         removes what it added, and running a successful one again adds just the package it dropped.
         """
+        output = []
         for attempt in (1, 2):
             before = npm_install.debug_logs(npm_logs)
-            _, return_code = self.execute_shell_command(
+            lines, return_code = self.execute_shell_command(
                 task, repo, command, cwd, job_progress, environment=environment)
+            output.extend(lines)
             dropped = npm_install.dropped_optional_dependencies(npm_logs, before)
             if not dropped:
-                return return_code
+                return output, return_code
             record_dropped_optional_dependencies(repo.name, command, dropped)
             self._note(job_progress, environment, npm_install.dropped_message(dropped, attempt == 2))
-        return return_code or 1
+        return output, return_code or 1
+
+    @staticmethod
+    def _advance(job_progress):
+        """Move the plan's second level on by one line of output, for a display that has one."""
+        try:
+            job_progress.update(1, advance=1)
+        except KeyError:
+            pass
 
     @staticmethod
     def _note(job_progress, environment, message):
@@ -331,9 +343,9 @@ class ShellTaskExecutor(TaskExecutor):
     ):
         job_progress.print(Panel(
             "[bright_cyan]" +
-            " 📂️ Location  : " + cwd + "\n" +
+            " 📂️ Location  : " + escape(cwd) + "\n" +
             " 🏷️️  Repo type : " + repo.repo_type + "\n" +
-            " 🖥️  Command   : " + command,
+            " 🖥️  Command   : " + escape(command),
             title="Shell subprocess #" + str(task.node_id),
             title_align="left"),
             style=Style(color="bright_cyan"))
@@ -359,7 +371,7 @@ class ShellTaskExecutor(TaskExecutor):
                     and re.search(r'\b[1-9]\d* flaky\b', re.sub(r'\x1b\[[0-9;]*m', '', line))):
                 reactor_tasks.unstable_marker(environment).touch()
             job_progress.print(line, markup=False)
-            job_progress.update(1, advance=1)
+            self._advance(job_progress)
 
         started = time.monotonic()
         test_started = time.time()

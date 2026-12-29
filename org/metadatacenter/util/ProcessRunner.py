@@ -4,7 +4,7 @@ from org.metadatacenter.util.InvocationContext import (
 )
 import os
 import signal
-import select
+import selectors
 import threading
 import subprocess
 import sys
@@ -75,6 +75,14 @@ def _set_foreground(group):
         signal.signal(signal.SIGTTOU, previous)
 
 
+def _foreground_group():
+    """The process group holding the terminal, or None once the terminal is gone."""
+    try:
+        return os.tcgetpgrp(0)
+    except OSError:
+        return None
+
+
 def _child_stopped(process):
     """Report a stop of the child since the last look.
 
@@ -124,7 +132,7 @@ class _TerminalHandoff:
         self.lent = False
         os.kill(os.getpid(), signal.SIGTSTP)
         # Execution continues here once the shell resumes the CLI.
-        if os.tcgetpgrp(0) == self.shell_group:
+        if _foreground_group() == self.shell_group:
             _set_foreground(self.child_group)
             self.lent = True
         self._continue_child()
@@ -132,8 +140,13 @@ class _TerminalHandoff:
     def restore(self):
         # Take the terminal back only from the child. After `bg` the shell owns it.
         if self.lent:
-            _set_foreground(self.shell_group)
             self.lent = False
+            try:
+                _set_foreground(self.shell_group)
+            except OSError:
+                # A closed terminal has no foreground to return, and saying so here would replace
+                # the command's own outcome.
+                pass
 
     def _continue_child(self):
         try:
@@ -149,23 +162,25 @@ def _output_lines(process, tick=None):
         yield from iter(process.stdout.readline, b'')
         return
     pending = b''
-    while True:
-        if cancellation_requested():
-            raise InterruptedError('Build cancelled')
-        if tick is not None:
-            tick()
-        ready, _, _ = select.select([process.stdout], [], [], 0.2)
-        if not ready:
-            continue
-        chunk = os.read(process.stdout.fileno(), 65536)
-        if not chunk:
-            if pending:
-                yield pending
-            return
-        pending += chunk
-        while b'\n' in pending:
-            line, pending = pending.split(b'\n', 1)
-            yield line
+    # select() refuses a descriptor above 1023, which a CLI holding many files can reach.
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while True:
+            if cancellation_requested():
+                raise InterruptedError('Build cancelled')
+            if tick is not None:
+                tick()
+            if not selector.select(0.2):
+                continue
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                if pending:
+                    yield pending
+                return
+            pending += chunk
+            while b'\n' in pending:
+                line, pending = pending.split(b'\n', 1)
+                yield line
 
 
 def _terminal_owner_group():
@@ -227,7 +242,9 @@ def run_process(argv, *, cwd=None, env=None, on_line=None):
         # reaping. Do not let a shell's child keep writing to an abandoned pipe.
         try:
             os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # macOS refuses to signal a group whose leader is a zombie. The wait below reaps it and
+            # the kill that follows reports what it could not reach.
             pass
         try:
             process.wait(timeout=5)

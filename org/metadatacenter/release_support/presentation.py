@@ -1,7 +1,8 @@
 """CEDAR release presentation."""
 from __future__ import annotations
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from rich import box
+from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 import json
@@ -13,7 +14,6 @@ from org.metadatacenter.release_support.errors import (
     ReleaseError,
 )
 from org.metadatacenter.release_support.lifecycle import (
-    RELEASE_STAGES,
     release_stages,
     RELEASE_TERMINAL_PHASE,
     _next_release_stage,
@@ -157,9 +157,9 @@ def _render_release_status(manifest: dict, path: Path) -> None:
         console.print(heading)
         console.print(f"Ledger: {manifest.get('phase')}")
         console.print(f"Previous phase: {abandonment.get('previousPhase', 'unknown')}")
-        console.print(f"Reason: {abandonment.get('reason', 'not recorded')}")
+        console.print(f"Reason: {escape(abandonment.get('reason', 'not recorded'))}")
         if manifest.get("failure"):
-            console.print(f"[red]Last failure: {manifest['failure']}[/red]")
+            console.print(f"[red]Last failure: {escape(manifest['failure'])}[/red]")
         console.print(f"State: {path}")
         return
     complete = manifest.get("phase") == RELEASE_TERMINAL_PHASE
@@ -205,7 +205,7 @@ def _render_release_status(manifest: dict, path: Path) -> None:
             markup=False,
         )
     if manifest.get("failure"):
-        console.print(f"[red]Failure: {manifest['failure']}[/red]")
+        console.print(f"[red]Failure: {escape(manifest['failure'])}[/red]")
     next_stage = _next_release_stage(manifest)
     if next_stage:
         console.print(f"Next: {next_stage}")
@@ -321,6 +321,9 @@ def _watch_release(
     last_report = started - heartbeat
     previous = None
     while True:
+        # Asked before the ledger is read: a controller writes its last phase before it lets go of
+        # the lock, so what a free lock is followed by is where the release stopped.
+        running = state.controller_running()
         manifest, path = state.read_current_manifest()
         now = time.monotonic()
         summary = _release_watch_summary(manifest, now - started)
@@ -347,6 +350,10 @@ def _watch_release(
             return manifest, path, 0
         if phase == "abandoned" or (manifest.get("failure") and not manifest.get("retry")):
             return manifest, path, 1
+        if not running:
+            console.print("The controller stopped without recording a failure; "
+                          "cedarcli release resume continues from this phase.")
+            return manifest, path, 1
         sleeper(interval)
 
 
@@ -359,11 +366,11 @@ def _render_preflight_findings(findings: list[PreflightFinding]) -> None:
         console.print(
             f"Release checks:      {len(failures)} blocking, {len(warnings)} advisory")
     for finding in warnings:
-        console.print(f"  [yellow]{finding.check}: {finding.message}[/yellow]")
+        console.print(f"  [yellow]{finding.check}: {escape(finding.message)}[/yellow]")
     for finding in failures:
-        console.print(f"  [red]{finding.check}: {finding.message}[/red]")
+        console.print(f"  [red]{finding.check}: {escape(finding.message)}[/red]")
         if finding.remedy:
-            console.print(f"    {finding.remedy}")
+            console.print(f"    {escape(finding.remedy)}")
     if failures:
         console.print(
             f"[red]{len(failures)} precondition(s) block this release. Nothing was changed."

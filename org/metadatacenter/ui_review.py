@@ -9,6 +9,7 @@ import time
 import uuid
 
 from org.metadatacenter.reactor_evidence import source_identity
+from org.metadatacenter.util import process_group
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.Util import Util
 from org.metadatacenter.util.local_stack_lock import local_stack
@@ -75,7 +76,7 @@ def _invoke(command, *, cwd, env):
         try:
             process.wait(timeout=60)
         except subprocess.TimeoutExpired:
-            process.kill()
+            process_group.signal_group(process, signal.SIGKILL)
             process.wait()
             print("UI review cleanup did not finish; inspect the run's session.json and account lock.")
         return 130

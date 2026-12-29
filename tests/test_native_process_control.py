@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 from org.metadatacenter import (native, start, start_frontend, start_microservice, stop,
                                 stop_frontend)
 from org.metadatacenter.model.CedarMode import CedarMode
+from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
 from org.metadatacenter.util.ModeManager import ModeManager
 from org.metadatacenter.worker.NativeWorker import NativeWorker
 from org.metadatacenter.worker.StartFrontendWorker import StartFrontendWorker
@@ -733,8 +734,9 @@ class RefreshStaleDependenciesTest(unittest.TestCase):
     """
 
     def setUp(self):
-        NativeWorker.refresh_stale_dependencies = False
-        self.addCleanup(setattr, NativeWorker, "refresh_stale_dependencies", False)
+        scope = use_context(InvocationContext())
+        self.context = scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
         self.runner = CliRunner()
 
     def _command(self, invoke):
@@ -750,8 +752,8 @@ class RefreshStaleDependenciesTest(unittest.TestCase):
 
         self.assertNotIn("CEDAR_REFRESH_STALE_DEPENDENCIES", command)
 
-    def test_the_worker_flag_reaches_the_controller(self):
-        NativeWorker.refresh_stale_dependencies = True
+    def test_the_invocation_setting_reaches_the_controller(self):
+        self.context.settings.refresh_stale_dependencies = True
 
         command = self._command(lambda: NativeWorker.start(("ui-content",)))
 
@@ -768,14 +770,16 @@ class RefreshStaleDependenciesTest(unittest.TestCase):
 
         self.assertIn("CEDAR_REFRESH_STALE_DEPENDENCIES=1", command)
 
-    def test_the_start_option_sets_the_worker_flag(self):
+    def test_the_start_option_holds_for_its_own_invocation_only(self):
+        asked = []
         with patch.object(ModeManager, "require_surface", return_value=CedarMode.NATIVE), \
-             patch.object(StartFrontendWorker, "all",
-                          return_value=subprocess.CompletedProcess([], 0)):
-            result = self.runner.invoke(start.app, ["--refresh-dependencies", "frontends"])
-
-        self.assertEqual(0, result.exit_code, result.output)
-        self.assertTrue(NativeWorker.refresh_stale_dependencies)
+             patch.object(StartFrontendWorker, "all", side_effect=lambda: asked.append(
+                 NativeWorker.refresh_stale_dependencies) or subprocess.CompletedProcess([], 0)):
+            for arguments in (["--refresh-dependencies", "frontends"], ["frontends"]):
+                with use_context(InvocationContext()):
+                    result = self.runner.invoke(start.app, arguments)
+                self.assertEqual(0, result.exit_code, result.output)
+        self.assertEqual([True, False], asked)
 
     def test_the_controller_offers_the_option_in_its_refusal(self):
         self.assertIn("--refresh-dependencies", NATIVE_CONTROLLER.read_text(encoding="utf-8"))

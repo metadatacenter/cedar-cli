@@ -14,6 +14,8 @@ from org.metadatacenter import reactor, reactor_evidence, task_cache
 from org.metadatacenter.util.BuildSafety import build_state_root
 
 CONFIG = 'CEDAR_TASK_CACHE_CONFIG'
+# The module a repository's gate script imports to reach the cache.
+GATE_MODULE = 'CEDAR_STAGE_CACHE_MODULE'
 
 
 def unstable_marker(environment):
@@ -42,6 +44,7 @@ def definitions(repo):
         }
     if name == 'cedar-embeddable-designer':
         return {
+            'npm run dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'unit': task('unit'), 'lint': task('all'), 'format': task('all'), 'types': task('all'),
             'boundaries': task('all'), 'packaging': task('all'), 'conformance': task('all'),
@@ -58,6 +61,7 @@ def definitions(repo):
         }
     if name == 'cedar-embeddable-value-constraint-designer':
         return {
+            'npm run dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'dist': task('package', ['dist', 'dist-bundle', 'dist-types', 'dist-npm']),
             'unit': task('unit'), 'lint': task('all'), 'format': task('all'), 'types': task('all'),
             'packaging': task('all'),
@@ -108,7 +112,13 @@ def includes(path, kind, repository):
 
 
 def configure(environment, repo, result, home, source, build_root):
+    """Tell this build's gates which of their stages may be taken from an earlier passing build.
+
+    Without a result to key them by, as under --no-reuse, no stage may be, including by a cache
+    that a surrounding invocation left in the environment.
+    """
     environment.pop(CONFIG, None)
+    environment.pop(GATE_MODULE, None)
     tasks = definitions(repo)
     if result is None or not tasks:
         return None
@@ -135,7 +145,7 @@ def configure(environment, repo, result, home, source, build_root):
     path = state / 'task-cache.json'
     path.write_text(json.dumps(config))
     environment[CONFIG] = str(path)
-    environment['CEDAR_STAGE_CACHE_MODULE'] = (
+    environment[GATE_MODULE] = (
         Path(__file__).resolve().parents[2] / 'scripts/javascript/reactor-stage-cache.mjs').as_uri()
     return config
 

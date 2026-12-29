@@ -1,12 +1,14 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment, process_environment
 import json
-import os
+import re
 import subprocess
 from pathlib import Path
 
 from org.metadatacenter.model.CedarMode import CedarMode
 from org.metadatacenter.model.CedarProfile import CedarProfile
+from org.metadatacenter.release_support.toolchain import ensure_docker_on_path
 from org.metadatacenter.release_support.toolchain_manifest import TOOLCHAIN
+from org.metadatacenter.util import atomic_file
 
 
 class ModeError(ValueError):
@@ -99,21 +101,17 @@ class ModeManager:
             )
         path = cls.state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        with temporary.open("w", encoding="utf-8") as state_file:
-            state = {"mode": mode.value}
-            if profile is not None:
-                state["profile"] = profile.value
-            persisted = {
-                name: environment[name]
-                for name in cls.PERSISTED_ENVIRONMENT
-                if environment is not None and name in environment
-            }
-            if persisted:
-                state["environment"] = persisted
-            json.dump(state, state_file, indent=2)
-            state_file.write("\n")
-        os.replace(temporary, path)
+        state = {"mode": mode.value}
+        if profile is not None:
+            state["profile"] = profile.value
+        persisted = {
+            name: environment[name]
+            for name in cls.PERSISTED_ENVIRONMENT
+            if environment is not None and name in environment
+        }
+        if persisted:
+            state["environment"] = persisted
+        atomic_file.write_json(path, state, indent=2)
 
     @classmethod
     def clear(cls, force=False):
@@ -254,6 +252,7 @@ class ModeManager:
             environment["CEDAR_DOCKER_MODE"] = (
                 "hybrid" if mode is CedarMode.HYBRID else "full"
             )
+            ensure_docker_on_path(environment)
         return environment
 
     @classmethod
@@ -261,15 +260,15 @@ class ModeManager:
         """Where the JDK toolchain.json declares lives on this host. Every native CEDAR process is
         built and run on it.
 
-        macOS answers through java_home. Elsewhere the host's own login environment is the
-        authority, and a JDK is looked for only when it said nothing, so a deliberate choice is
-        never overridden by a guess.
+        macOS answers through java_home, which without --failfast offers another installed JDK when
+        it has none of the declared version. Elsewhere the host's own login environment is the
+        authority, and a JDK is looked for only when it named none or one of another version.
         """
         major = TOOLCHAIN.java_major
         java_home_tool = Path("/usr/libexec/java_home")
         if java_home_tool.is_file():
             java = subprocess.run(
-                [str(java_home_tool), "-v", str(major)],
+                [str(java_home_tool), "--failfast", "-v", str(major)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -280,15 +279,32 @@ class ModeManager:
             return java.stdout.strip()
 
         configured = environment.get("JAVA_HOME")
+        offered = None
         if configured and Path(configured, "bin", "java").is_file():
-            return configured
-        for candidate in sorted(Path("/usr/lib/jvm").glob(f"java-{major}-*")):
+            offered = cls.java_major(configured)
+            if offered in (None, major):
+                return configured
+        for candidate in sorted(Path(cls.LINUX_JVM_ROOT).glob(f"java-{major}-*")):
             if Path(candidate, "bin", "java").is_file():
                 return str(candidate)
+        found = f"; JAVA_HOME names Java {offered}" if offered else ""
         raise ModeError(
-            f"Java {major} is required for CEDAR native mode, and no JDK {major} was found; export "
-            "JAVA_HOME for it before running cedarcli"
+            f"Java {major} is required for CEDAR native mode, and no JDK {major} was found{found}; "
+            "export JAVA_HOME for it before running cedarcli"
         )
+
+    LINUX_JVM_ROOT = "/usr/lib/jvm"
+
+    @staticmethod
+    def java_major(java_home):
+        """The major version of the JDK at `java_home`, or None when its release file names none."""
+        try:
+            release = Path(java_home, "release").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        # A Java 8 JDK writes 1.8.0_402, and every later one leads with its major version.
+        match = re.search(r'^JAVA_VERSION="?(?:1\.)?(\d+)', release, re.MULTILINE)
+        return int(match.group(1)) if match else None
 
     @classmethod
     def apply_profile(cls, surface: str, check_runtime=True):
@@ -580,19 +596,17 @@ class ModeManager:
         """
         state = cls.state()
         cls.validate_mode(state["mode"], profile)
-        path = cls.state_path()
-        temporary = path.with_suffix(path.suffix + ".tmp")
         recorded = {"mode": state["mode"].value, "profile": profile.value}
         if state.get("environment"):
             recorded["environment"] = state["environment"]
-        with temporary.open("w", encoding="utf-8") as state_file:
-            json.dump(recorded, state_file, indent=2)
-            state_file.write("\n")
-        os.replace(temporary, path)
+        atomic_file.write_json(cls.state_path(), recorded, indent=2)
         return profile
 
     @classmethod
     def configure(cls, mode: CedarMode, profile: CedarProfile = None):
+        native = mode in (CedarMode.NATIVE, CedarMode.HYBRID)
+        if not native and profile is not None:
+            raise ModeError("CEDAR mode docker runs no native applications; --profile is not used")
         existing = cls.current()
         if existing is mode and profile is not None and cls.current_profile() is None:
             return cls.adopt_profile(profile)
@@ -601,14 +615,11 @@ class ModeManager:
                 f"CEDAR mode is already set to {existing.value}; "
                 "run cedarcli mode --clear before selecting another mode"
             )
-        native = mode in (CedarMode.NATIVE, CedarMode.HYBRID)
         if native and profile is None:
             raise ModeError(
                 f"CEDAR mode {mode.value} runs native applications; name the environment with "
                 "--profile develop|server"
             )
-        if not native and profile is not None:
-            raise ModeError("CEDAR mode docker runs no native applications; --profile is not used")
         cls.require_runtime_compatible(mode)
         if mode in (CedarMode.HYBRID, CedarMode.DOCKER):
             cls.require_docker_start_compatible(mode)
@@ -622,6 +633,10 @@ class ModeManager:
         persisted_environment.update(requested_environment)
         cls.record(mode, persisted_environment, profile)
 
+    # The docker commands that take a deployment apart, which a mode in conflict with the recorded
+    # deployment must not block.
+    DOCKER_CLEANUP = ("stop", "remove")
+
     @classmethod
     def bootstrap(cls, arguments):
         cls.cedar_home()
@@ -634,7 +649,8 @@ class ModeManager:
         if surface == "docker" and len(arguments) > 1 and arguments[1] == "build":
             return
         if surface in ("native", "docker"):
-            cleanup = len(arguments) > 1 and arguments[1] == "stop"
+            cleanup = len(arguments) > 1 and arguments[1] in (
+                cls.DOCKER_CLEANUP if surface == "docker" else ("stop",))
             cls.apply_profile(surface, check_runtime=not cleanup)
             return
         # Remote deployment uses the target server's profile, never the caller's.

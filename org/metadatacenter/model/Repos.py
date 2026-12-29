@@ -1,4 +1,3 @@
-import os
 from typing import List
 
 from rich.console import Console
@@ -29,7 +28,7 @@ class Repos:
         """Register a checkout the git commands keep in step but nothing builds or releases."""
         self.companions.append(repo)
 
-    def get_companions(self) -> [Repo]:
+    def get_companions(self) -> List[Repo]:
         return list(self.companions)
 
     def add_relation(self, relation: RepoRelation):
@@ -42,15 +41,10 @@ class Repos:
                 rels.append(rel)
         return rels
 
-    def get_list_top(self) -> [Repo]:
+    def get_list_top(self) -> List[Repo]:
         return list(self.map.values())
 
-    def get_list_top_for_release(self) -> [Repo]:
-        repos = list(self.map.values())
-        repos = [repo for repo in repos if not repo.skip_from_release]
-        return repos
-
-    def get_list_all(self) -> [Repo]:
+    def get_list_all(self) -> List[Repo]:
         repos = []
         for name, repo in self.map.items():
             repos.append(repo)
@@ -59,44 +53,44 @@ class Repos:
                     repos.append(sub_repo)
         return repos
 
-    def get_for_docker_list(self) -> [Repo]:
+    def get_for_docker_list(self) -> List[Repo]:
         return [repo for repo in list(self.map.values()) if repo.for_docker is True]
 
-    def get_parent(self) -> [Repo]:
+    def get_parent(self) -> List[Repo]:
         for name, repo in self.map.items():
             if repo.repo_type == RepoType.JAVA_WRAPPER and "parent" in repo.name:
                 return [repo]
         return []
 
-    def get_libraries(self) -> [Repo]:
+    def get_libraries(self) -> List[Repo]:
         for name, repo in self.map.items():
             if repo.repo_type == RepoType.JAVA_WRAPPER and "libraries" in repo.name:
                 return [repo]
         return []
 
-    def get_project(self) -> [Repo]:
+    def get_project(self) -> List[Repo]:
         for name, repo in self.map.items():
             if repo.repo_type == RepoType.JAVA_WRAPPER and "project" in repo.name:
                 return [repo]
         return []
 
-    def get_clients(self) -> [Repo]:
+    def get_clients(self) -> List[Repo]:
         for name, repo in self.map.items():
             if repo.repo_type == RepoType.JAVA_WRAPPER and "clients" in repo.name:
                 return [repo]
         return []
 
-    def get_frontends(self) -> [Repo]:
+    def get_frontends(self) -> List[Repo]:
         repos = []
         for name, repo in self.map.items():
             if repo.is_frontend:
                 repos.append(repo)
         return repos
 
-    def get_split_frontends(self) -> [Repo]:
+    def get_split_frontends(self) -> List[Repo]:
         return [self.map[name] for name in ("cedar-workspace", "cedar-template-designer")]
 
-    def get_server_frontends(self) -> [Repo]:
+    def get_server_frontends(self) -> List[Repo]:
         """Every frontend whose served tree a native host generates from its own checkout.
 
         The monolith belongs with the two split applications here. It was left out while its build
@@ -106,14 +100,15 @@ class Repos:
         return [self.map[name] for name in
                 ("cedar-template-editor", "cedar-workspace", "cedar-template-designer")]
 
-    def get_release_all(self) -> [Repo]:
+    def get_release_all(self) -> List[Repo]:
         repos = []
         repos = repos + Util.get_flat_repo_list_pre_post(self.get_parent())
         repos = repos + Util.get_flat_repo_list_pre_post(self.get_libraries())
         repos = repos + Util.get_flat_repo_list_pre_post(self.get_project())
         repos = repos + Util.get_flat_repo_list_pre_post(self.get_clients())
         repos = repos + Util.get_flat_repo_list_pre_post(self.get_frontends())
-        remainder = list(set(self.get_list_all()) - set(repos))
+        placed = set(repos)
+        remainder = [repo for repo in self.get_list_all() if repo not in placed]
         repos = repos + remainder
         repos = [repo for repo in repos if not repo.skip_from_release]
         return repos

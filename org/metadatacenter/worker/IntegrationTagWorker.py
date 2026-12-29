@@ -26,7 +26,7 @@ class IntegrationTagWorker(Worker):
         """One report per Java repository that holds test classes."""
         seen = set()
         reports = []
-        for repo in Worker.get_flat_repo_list(GlobalContext.repos.get_list_all()):
+        for repo in GlobalContext.repos.get_list_all():
             if repo.repo_type not in JAVA_TYPES or repo.get_fqn() in seen:
                 continue
             seen.add(repo.get_fqn())

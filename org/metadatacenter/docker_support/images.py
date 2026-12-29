@@ -1,12 +1,12 @@
 """CEDAR docker images."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.BuildTrain import DockerTrain
 from org.metadatacenter.util.DockerImages import DockerImages
 from org.metadatacenter.worker.Worker import Worker
 from pathlib import Path
 import json
-import os
 import re
 import time
 from org.metadatacenter.docker_support import engine as _engine_component
@@ -15,7 +15,7 @@ from org.metadatacenter.docker_support import policy as _policy_component
 
 
 def _train_image_names(stack, services=()):
-    selected = tuple(services) if services else _policy_component.STATUS_SERVICE_ORDER[stack]
+    selected = tuple(services) if services else _policy_component.STATUS_SERVICE_ORDER.get(stack, ())
     names = []
     for service in selected:
         if stack == 'infrastructure':
@@ -35,23 +35,30 @@ def _inspect_image(reference):
         inspected = json.loads(result.stdout)
     except json.JSONDecodeError as error:
         return None, f'Could not parse docker image inspect for {reference}: {error}'
-    if not isinstance(inspected, list) or len(inspected) != 1:
+    if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
         return None, f'docker image inspect returned an invalid result for {reference}'
     return inspected[0], None
 
 
 def _prepare_train_images(train, stack_names, pull, environment, services_by_stack=None):
     services_by_stack = services_by_stack or {}
+    required = []
+    for stack in stack_names:
+        names = _train_image_names(stack, services_by_stack.get(stack, ()))
+        if not names:
+            _output_component.console.print(
+                f'{stack} is outside the verified Docker train inventory.', markup=False)
+            return False
+        required.extend(names)
+    if not required:
+        _output_component.console.print('[red]No Docker train images selected.[/red]')
+        return False
     try:
         completion = DockerTrain.completion(train)
     except ValueError as error:
-        _output_component.console.print(f'[red]❌ {error}[/red]')
+        _output_component.console.print(f'[red]❌ {escape(str(error))}[/red]')
         return False
     inventory = {entry['image']: entry for entry in completion['images']}
-    required = []
-    for stack in stack_names:
-        required.extend(_train_image_names(
-            stack, services_by_stack.get(stack, ())))
 
     for image in required:
         record = inventory.get(image)
@@ -60,7 +67,11 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
                 f'[red]❌ Docker completion record for {train} does not contain {image}.[/red]'
             )
             return False
-        expected_reference = DockerImages.reference(image, train, environment)
+        try:
+            expected_reference = DockerImages.reference(image, train, environment)
+        except ValueError as error:
+            _output_component.console.print(str(error), style='red', markup=False)
+            return False
         if record['reference'] != expected_reference:
             _output_component.console.print(
                 f'[red]❌ {image} is configured as {expected_reference}, but the completed '
@@ -73,19 +84,33 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
         if should_pull:
             result = _engine_component._docker_command(['pull', expected_reference])
             if result.returncode != 0:
+                error_output = f'{result.stderr}\n{result.stdout}'.lower()
+                fallback_platform = record.get('platform') or 'linux/amd64'
+                if 'no matching manifest for' in error_output and fallback_platform:
+                    _output_component.console.print(
+                        f'WARNING  {expected_reference} has no native manifest for this '
+                        f'architecture; pulling {fallback_platform} for emulation.',
+                        style='yellow', markup=False,
+                    )
+                    result = _engine_component._docker_command([
+                        'pull', '--platform', fallback_platform, expected_reference,
+                    ])
+            if result.returncode != 0:
                 _output_component.console.print(
-                    f'[red]❌ Could not pull {expected_reference}: '
-                    f'{result.stderr.strip() or result.stdout.strip()}[/red]'
+                    f'❌ Could not pull {expected_reference}: '
+                    f'{result.stderr.strip() or result.stdout.strip()}', style='red', markup=False
                 )
                 return False
             inspected, inspect_error = _inspect_image(expected_reference)
         if inspected is None:
-            _output_component.console.print(f'[red]❌ {inspect_error}[/red]')
+            _output_component.console.print(str(inspect_error), style='red', markup=False)
             return False
 
         repository = expected_reference.rsplit(':', 1)[0]
         expected_digest = f'{repository}@{record["digest"]}'
-        if expected_digest not in inspected.get('RepoDigests', []):
+        # A locally built image has no registry digest, which Docker reports as null.
+        digests = inspected.get('RepoDigests')
+        if not isinstance(digests, list) or expected_digest not in digests:
             _output_component.console.print(
                 f'[red]❌ {expected_reference} is not the completed train image '
                 f'{expected_digest}. Refusing to start it.[/red]'
@@ -99,17 +124,27 @@ def _prepare_train_images(train, stack_names, pull, environment, services_by_sta
 
 def _prepare_microservice_volumes(reference):
     return _prepare_writable_volumes(
-        reference, _policy_component.MICROSERVICE_WRITABLE_VOLUMES, '10001:10001')
+        reference, _policy_component.MICROSERVICE_WRITABLE_VOLUMES, '10001:10001',
+        compose_project=_policy_component.STACKS['microservices'][0])
 
 
 def _prepare_frontend_volumes(reference):
-    return _prepare_writable_volumes(reference, _policy_component.FRONTEND_LOG_VOLUMES, '101:101')
+    return _prepare_writable_volumes(
+        reference, _policy_component.FRONTEND_LOG_VOLUMES, '101:101',
+        compose_project=_policy_component.STACKS['frontends'][0])
 
 
-def _prepare_writable_volumes(reference, volumes, owner):
+def _prepare_writable_volumes(reference, volumes, owner, compose_project=None):
     sentinel = f".cedar-owner-{owner.split(':', 1)[0]}"
     for volume in volumes:
-        create = _engine_component._docker_command(['volume', 'create', volume])
+        create_args = ['volume', 'create']
+        if compose_project:
+            create_args.extend([
+                '--label', f'com.docker.compose.project={compose_project}',
+                '--label', f'com.docker.compose.volume={volume}',
+            ])
+        create_args.append(volume)
+        create = _engine_component._docker_command(create_args)
         if create.returncode != 0:
             _output_component.console.print(
                 f'[red]❌ Could not create or inspect volume {volume}: '
@@ -172,7 +207,7 @@ def build_images(images, local=False, train=None):
         _, version, prefix = DockerImages.manifest(environment)
         base_prefix = DockerImages.base_image_prefix(environment)
     except ValueError as error:
-        _output_component.console.print(f'[red]Build configuration is invalid: {error}[/red]')
+        _output_component.console.print(f'[red]Build configuration is invalid: {escape(str(error))}[/red]')
         return 1
     build_home = DockerImages.build_home()
 

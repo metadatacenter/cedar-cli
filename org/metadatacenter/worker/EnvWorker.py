@@ -1,7 +1,6 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment
-import os
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 from rich.console import Console
 from rich.style import Style
@@ -93,6 +92,12 @@ class EnvWorker(Worker):
 
     @staticmethod
     def status():
+        """Print what is known about the environment, then raise what stopped a profile from loading.
+
+        This is the first command to run when a value is unexpected, so an unset or broken profile
+        must not hide the mode, the state file and the other surface.
+        """
+        failures = []
         mode = ModeManager.current()
         table = Table("Setting", "Value", title="CEDAR environment status")
         table.add_row("Mode", mode.value if mode else "not set")
@@ -102,7 +107,12 @@ class EnvWorker(Worker):
         table.add_row("Mode state", str(ModeManager.state_path()))
         if mode is not None:
             for surface in EnvWorker._allowed_surfaces(mode):
-                environment = ModeManager.profile_environment(surface, mode)
+                try:
+                    environment = ModeManager.profile_environment(surface, mode)
+                except ModeError as error:
+                    failures.append(error)
+                    table.add_row(f"{surface.title()} profile", "[red]could not be loaded[/red]")
+                    continue
                 profile = (
                     ModeManager.NATIVE_PROFILE
                     if surface == 'native'
@@ -148,33 +158,8 @@ class EnvWorker(Worker):
                     )
         table.style = Style(color="green")
         console.print(table)
-
-    @staticmethod
-    def list_specific_vars(table: Table, var_names: List[str], environment=None):
-        present_cnt = 0
-        missing_cnt = 0
-        var_map = {}
-        source_environment = invocation_environment() if environment is None else environment
-        for name, value in sorted(source_environment.items()):
-            if name.startswith(CEDAR_ENV_PREFIX):
-                var_map[name] = value
-        for name in var_names:
-            if name in var_map:
-                table.add_row(
-                    Text(name, style="yellow"),
-                    Text("✅ " + var_map[name], style="green"),
-                )
-                present_cnt += 1
-            else:
-                table.add_row(Text(name, style="yellow"), Text('❌ MISSING', style="red"))
-                missing_cnt += 1
-
-        caption = str(present_cnt) + " variables present"
-        if missing_cnt > 0:
-            caption += ", [red]" + str(missing_cnt) + " missing"
-        table.caption = caption
-        table.style = Style(color="green")
-        console.print(table)
+        if failures:
+            raise failures[0]
 
     @staticmethod
     def filter(filter_term: str, surface: Optional[str] = None):

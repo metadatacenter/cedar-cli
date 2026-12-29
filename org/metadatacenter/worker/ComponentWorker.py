@@ -6,9 +6,10 @@ import subprocess
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Column, Table
 
-from org.metadatacenter.component_pins import workspace_consumers
+from org.metadatacenter.component_pins import PICKER_PRODUCER, STANDALONE_PICKER, workspace_consumers
 from org.metadatacenter.util.ComponentFreshness import (
     ComponentFinding,
     ComponentState,
@@ -26,6 +27,7 @@ from org.metadatacenter.model.VersionReport import VersionReport
 from org.metadatacenter.util.GitSync import GitSync
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.Util import Util
+from org.metadatacenter.util.git_output import git_output
 
 console = Console()
 
@@ -42,9 +44,6 @@ STATE_ICON = {
 
 # Where the component inventories live: the lists that say which pins a publication advances.
 TRAIN_CONFIGURATION = Path("cedar-development") / "ops" / "build" / "frontend-train.json"
-
-UNDECLARED_REMEDY = ("declare the host as a consumer of the component in "
-                     "cedar-development/ops/build/frontend-train.json")
 
 # Where a host keeps the bundles it serves and the record of what it staged.
 STAGED_MANIFEST = Path("app/components/manifest.json")
@@ -83,9 +82,33 @@ class ComponentWorker:
                 "no component packages were found in the workspace; check CEDAR_HOME")
         findings = []
         for name, directory in sorted(components.items()):
+            if name == STANDALONE_PICKER and ComponentWorker._picker_retired(workspace, components):
+                continue
             findings.extend(ComponentWorker._evaluate_host(name, directory, components))
         findings.extend(ComponentWorker._undeclared_consumers(workspace, components))
         return findings
+
+    @staticmethod
+    def _picker_retired(workspace, components):
+        """An archived standalone checkout is not a host when its successor is active.
+
+        Keep checking an older train or any local consumer that still installs the picker.
+        """
+        if STANDALONE_PICKER not in components or PICKER_PRODUCER not in components:
+            return False
+        standalone = components[STANDALONE_PICKER]
+        if standalone.name != STANDALONE_PICKER or components[PICKER_PRODUCER].name != PICKER_PRODUCER:
+            return False
+        train = ComponentWorker._read_json(Path(workspace) / TRAIN_CONFIGURATION.with_name("build-train.json"))
+        repos = train.get("repositories") if isinstance(train, dict) else None
+        if not isinstance(repos, list) or PICKER_PRODUCER not in repos or STANDALONE_PICKER in repos:
+            return False
+        for directory in components.values():
+            package = ComponentWorker._read_json(directory / "package.json")
+            if not isinstance(package, dict) or any(unscoped(pin) == STANDALONE_PICKER
+                                                   for pin in dependency_pins(package)):
+                return False
+        return True
 
     @staticmethod
     def _declared_consumers(workspace):
@@ -221,7 +244,7 @@ class ComponentWorker:
         """Every finding for one repository, across its pins, its staged bundles and its elements."""
         package = ComponentWorker._read_json(directory / "package.json")
         pins = dependency_pins(package) if isinstance(package, dict) else {}
-        locked = {name: directory / "node_modules" / unscoped(name) for name in pins}
+        locked = {name: ComponentWorker._installed(directory, name) for name in pins}
 
         findings = [ComponentWorker._evaluate_pin(host, name, version, components)
                     for name, version in sorted(pins.items())
@@ -254,7 +277,7 @@ class ComponentWorker:
         """
         if ComponentWorker._is_ancestor(directory, commit, "origin/develop"):
             return "behind"
-        present = ComponentWorker._git(directory, ["cat-file", "-e", f"{commit}^{{commit}}"]) is not None
+        present = git_output(directory, ["cat-file", "-e", f"{commit}^{{commit}}"]) is not None
         age = GitSync.state_for_dir(str(directory)).fetch_age_seconds
         if not present and (age is None or age >= VersionReport.STALE_FETCH_SECONDS):
             return "unfetched"
@@ -270,7 +293,7 @@ class ComponentWorker:
         for name, entry in sorted(manifest.items()):
             if not isinstance(entry, dict):
                 continue
-            package_dir = directory / "node_modules" / unscoped(name)
+            package_dir = ComponentWorker._installed(directory, name)
             locked = ComponentWorker._read_json(package_dir / "package.json")
             locked_version = locked.get("version") if isinstance(locked, dict) else None
             bundle = ComponentWorker._staged_bundle(unscoped(name), entry)
@@ -288,6 +311,13 @@ class ComponentWorker:
                 # A file no package ships cannot be the locked bundle, so it is reported as a mismatch.
                 locked_version, ComponentWorker._sha256(package_dir / bundle) if bundle else ""))
         return findings
+
+    @staticmethod
+    def _installed(directory, name):
+        """Where npm put a package: under its own name, or under the unscoped label of an alias."""
+        modules = directory / "node_modules"
+        scoped = modules / name
+        return scoped if (scoped / "package.json").is_file() else modules / unscoped(name)
 
     @staticmethod
     def _delivery_assets_match(directory, delivery):
@@ -327,7 +357,7 @@ class ComponentWorker:
         referenced = set()
         for pattern in SOURCE_GLOBS:
             for source in directory.glob(pattern):
-                if any(part in EXCLUDED_PARTS for part in source.parts):
+                if any(part in EXCLUDED_PARTS for part in source.relative_to(directory).parts):
                     continue
                 referenced |= referenced_elements(ComponentWorker._read_text(source))
         if not referenced:
@@ -341,22 +371,15 @@ class ComponentWorker:
     # Git
 
     @staticmethod
-    def _git(directory, arguments):
-        completed = subprocess.run(["git", "-C", str(directory)] + arguments,
-                                   capture_output=True, text=True, check=False,
-                                   env=invocation_environment())
-        return completed.stdout.strip() if completed.returncode == 0 else None
-
-    @staticmethod
     def _head(directory):
         """The develop head, which is the branch every component publishes from."""
-        return ComponentWorker._git(directory, ["rev-parse", "--verify", "develop"])
+        return git_output(directory, ["rev-parse", "--verify", "develop"])
 
     @staticmethod
     def _release_commit(directory, version):
         """The commit a plain release version was tagged at, for a host that pins a release."""
         tag = release_tag(version)
-        return ComponentWorker._git(directory, ["rev-parse", "--verify", f"{tag}^{{commit}}"]) if tag else None
+        return git_output(directory, ["rev-parse", "--verify", f"{tag}^{{commit}}"]) if tag else None
 
     @staticmethod
     def _is_ancestor(directory, commit, branch="develop"):
@@ -368,7 +391,7 @@ class ComponentWorker:
     @staticmethod
     def _subjects(directory, commit):
         """The subjects of the commits on develop that this pin was built before."""
-        log = ComponentWorker._git(directory, ["log", "--format=%s", f"{commit}..develop"])
+        log = git_output(directory, ["log", "--format=%s", f"{commit}..develop"])
         return tuple(line for line in (log or "").splitlines() if line)
 
     # Files
@@ -408,9 +431,9 @@ class ComponentWorker:
         shown = findings if show_all else [f for f in findings if f.state != ComponentState.CURRENT]
         for finding in shown:
             table.add_row(finding.host, finding.component, finding.surface.value,
-                          STATE_ICON[finding.state], finding.detail)
+                          STATE_ICON[finding.state], escape(finding.detail))
             for subject in finding.unseen:
-                table.add_row("", "", "", "", f"  [dim]unseen:[/dim] {subject}")
+                table.add_row("", "", "", "", f"  [dim]unseen:[/dim] {escape(subject)}")
 
         current = len([f for f in findings if f.state == ComponentState.CURRENT])
         caption = f"{current}/{len(findings)} comparisons current"

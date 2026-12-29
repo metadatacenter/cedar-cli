@@ -199,6 +199,32 @@ class DevelopmentVerificationTest(unittest.TestCase):
         self.assertEqual('development-verified', result['phase'])
         self.assertEqual([('example', 'a'*40)], asked)
 
+    def test_a_cancelled_workflow_holds_the_commit_back_whatever_its_siblings_said(self):
+        self.repository('example')
+        passed = self.run_record()
+        cancelled = self.run_record(id=200, name='Tests', conclusion='cancelled')
+        verifier = self.verifier([[passed, cancelled]], local_ci=lambda repo, revision: None)
+        with patch('org.metadatacenter.release_support.development.console.print') as said, \
+                self.assertRaisesRegex(ReleaseError, 'still pending'):
+            verify_active_development(self.state, verifier)
+        self.assertIn('example Tests: every run was cancelled; rerun it', str(said.call_args_list))
+
+    def test_a_rerun_or_local_ci_settles_a_cancelled_workflow(self):
+        self.repository('example')
+        passed = self.run_record()
+        cancelled = self.run_record(id=200, name='Tests', conclusion='cancelled')
+        rerun = self.run_record(id=200, name='Tests', run_attempt=2)
+        verifier = self.verifier([[passed, cancelled], [passed, rerun]],
+                                 local_ci=lambda repo, revision: None)
+        self.assertEqual('development-verified', verify_active_development(self.state, verifier)['phase'])
+
+        self.manifest['phase'] = 'artifacts-published'
+        self.manifest.pop('developmentVerification')
+        local_ci, asked = self.local()
+        verifier = self.verifier([[passed, cancelled]], local_ci=local_ci)
+        self.assertEqual('development-verified', verify_active_development(self.state, verifier)['phase'])
+        self.assertEqual([('example', 'a'*40)], asked)
+
     def test_an_uncovered_repository_keeps_github_s_verdict(self):
         self.repository('example')
         self.runner, _ = self.github('##[error]HTTP 504: Unexpected HTTP response: 504', rerun_refused=True)

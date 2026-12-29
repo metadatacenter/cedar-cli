@@ -8,7 +8,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from org.metadatacenter.reactor import ReactorError, store_root, verify_check_sources
+from org.metadatacenter.reactor import (
+    DEPENDENCY_SECTIONS, SKIPPED_DIRECTORIES, ReactorError, store_root, verify_check_sources)
 
 _build = ContextVar('frontend_build_evidence', default=None)
 _inputs = ContextVar('frontend_build_inputs', default=None)
@@ -57,14 +58,14 @@ def paths_digest(root, paths, *, include=None):
         path = root / os.fsdecode(raw)
         digest.update(raw + b'\0')
         if path.is_symlink():
-            digest.update(b'link\0' + os.fsencode(os.readlink(path)))
+            digest.update(b'link\0' + os.fsencode(os.readlink(path)) + b'\0')
             if path.is_file():
                 digest.update(hashlib.sha256(path.read_bytes()).digest())
         elif path.is_file():
             digest.update(str(path.stat().st_mode & 0o777).encode() + b'\0')
             digest.update(hashlib.sha256(path.read_bytes()).digest())
         else:
-            digest.update(b'deleted')
+            digest.update(b'deleted\0')
     return digest.hexdigest()
 
 
@@ -139,8 +140,7 @@ def record(source, copy, identity, commands, checks=(), reused=None):
         copy_root = copy_root.parent
     # Prune node_modules before descending; a recursive glob traverses entire installs.
     for directory, children, files in os.walk(copy_root):
-        children[:] = [name for name in children if name not in
-                       {'node_modules', '.git', '.angular', 'dist', 'dist-npm', 'dist-bundle'}]
+        children[:] = [name for name in children if name not in SKIPPED_DIRECTORIES]
         for name in ('package.json', 'package-lock.json'):
             if name not in files:
                 continue
@@ -149,7 +149,7 @@ def record(source, copy, identity, commands, checks=(), reused=None):
             value = json.loads(path.read_text())
             manifests[relative] = value
             if name == 'package.json':
-                for section in ('dependencies', 'devDependencies', 'optionalDependencies'):
+                for section in DEPENDENCY_SECTIONS:
                     for dependency, spec in value.get(section, {}).items():
                         if isinstance(spec, str) and spec.startswith('file:') and spec.endswith('.tgz'):
                             edges.append({'manifest': relative, 'section': section,

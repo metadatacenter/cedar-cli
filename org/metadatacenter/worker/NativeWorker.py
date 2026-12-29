@@ -1,6 +1,7 @@
-from org.metadatacenter.util.InvocationContext import invocation_environment
+from org.metadatacenter.util.InvocationContext import ContextAttribute, invocation_environment
 from contextlib import nullcontext
 import os
+from pathlib import Path
 import re
 import shlex
 import sys
@@ -29,10 +30,10 @@ class NativeWorker(Worker):
         "ui-monitoring", "ui-bridging",
     )
 
-    # Set once by the command an operator invoked, and read by every controller call beneath it,
-    # so `--refresh-dependencies` reaches a restart's own start of each application without being
-    # threaded through every target in between.
-    refresh_stale_dependencies = False
+    # Recorded in the invocation's settings by the command an operator ran, and read by every
+    # controller call beneath it, so `--refresh-dependencies` reaches a restart's own start of each
+    # application without being threaded through every target in between, and ends with the command.
+    refresh_stale_dependencies = ContextAttribute("settings.refresh_stale_dependencies")
 
     @staticmethod
     def lifecycle_lock():
@@ -101,7 +102,7 @@ class NativeWorker(Worker):
         infrastructure service nobody notices is missing.
         """
         try:
-            text = open(cls.controller_path(), encoding="utf-8").read()
+            text = Path(cls.controller_path()).read_text(encoding="utf-8")
         except OSError:
             return {}
         match = re.search(r"^INFRASTRUCTURE_PORTS=\((.*?)^\)", text, re.MULTILINE | re.DOTALL)

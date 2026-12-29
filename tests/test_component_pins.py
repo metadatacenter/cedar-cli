@@ -64,6 +64,13 @@ class DevelopmentVersionTest(unittest.TestCase):
         self.assertEqual("2.0.37-dev.20261119.0a9f316",
                          development_version("2.0.37", "0a9f316", "20261119"))
 
+    def test_a_version_whose_head_lost_its_leading_zeros_can_still_be_advanced(self):
+        """0000042 publishes as 42, and the next head advances from the version that carries it."""
+        carried = development_version("0.1.0", "0000042", "20261119")
+        self.assertEqual("0.1.0-dev.20261119.42", carried)
+        self.assertEqual("0.1.0-dev.20261120.abcd1234",
+                         development_version(carried, "abcd1234", "20261120"))
+
     def test_a_version_this_cannot_advance_is_refused(self):
         with self.assertRaises(ComponentPinError):
             development_version("^0.1.0", "abcd1234", "20260917")
@@ -119,6 +126,13 @@ class RepointTest(unittest.TestCase):
 
         self.assertEqual("1.0.1",
                          json.loads(self.path.read_text())["devDependencies"]["@org.metadatacenter/x"])
+
+    def test_text_outside_ascii_is_kept_as_npm_writes_it(self):
+        self.path.write_text('{"author": "Zoë", "dependencies": {"x": "1.0.0"}}', encoding="utf-8")
+
+        _repoint(self.path, "x", "x", "1.0.1")
+
+        self.assertIn('"author": "Zoë"', self.path.read_text(encoding="utf-8"))
 
     def test_a_manifest_that_does_not_declare_it_is_refused(self):
         self.path.write_text(json.dumps({"dependencies": {}}))
@@ -329,10 +343,76 @@ class WorkspaceTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ComponentPinError, 'offline'):
             component_pins._repoint_with_isolated_lock(
-                manifest, 'cedar-embeddable-designer', '@org.metadatacenter/cedar-embeddable-designer',
-                '1.0.0', fail)
+                manifest, [('cedar-embeddable-designer',
+                            '@org.metadatacenter/cedar-embeddable-designer', '1.0.0')], fail)
         self.assertEqual(before, manifest.read_bytes())
         self.assertEqual('original resolutions', lock.read_text())
+
+    def test_a_failed_install_leaves_the_consumer_as_it_was(self):
+        """Edits left behind would make the next run refuse the repository as unclean."""
+        manifest, lock = self.host / 'package.json', self.host / 'package-lock.json'
+        lock.write_text('original resolutions')
+        lock.chmod(0o600)
+        before = manifest.read_bytes()
+
+        def run(directory, command):
+            if directory == self.host:
+                lock.write_text('partial')
+                raise ComponentPinError('offline')
+
+        with patch.object(component_pins, 'console'), self.assertRaisesRegex(ComponentPinError, 'offline'):
+            _apply(str(self.root), plan(str(self.root)), run=run)
+        self.assertEqual(before, manifest.read_bytes())
+        self.assertEqual('original resolutions', lock.read_text())
+        self.assertEqual(0o600, lock.stat().st_mode & 0o777)
+
+    def test_a_failed_publication_moves_no_consumer(self):
+        before = (self.host / 'package.json').read_bytes()
+
+        def run(directory, command):
+            if command[:2] == ['npm', 'publish']:
+                raise ComponentPinError('registry refused it')
+
+        with patch.object(component_pins, 'console'), self.assertRaisesRegex(ComponentPinError, 'refused'):
+            _apply(str(self.root), plan(str(self.root)), run=run)
+        self.assertEqual(before, (self.host / 'package.json').read_bytes())
+
+    def test_a_head_whose_commit_cannot_be_dated_is_refused_rather_than_named(self):
+        real = component_pins._git
+
+        def git(directory, arguments, environment=None):
+            return None if arguments[0] == 'show' else real(directory, arguments, environment)
+
+        with patch.object(component_pins, '_git', side_effect=git), \
+                self.assertRaisesRegex(ComponentPinError, "cannot read the date"):
+            plan(str(self.root))
+
+    def test_a_clone_without_the_pushed_branch_publishes_nothing(self):
+        """Two unreadable heads are not two equal ones."""
+        subprocess.run(['git', '-C', str(self.component), 'update-ref', '-d',
+                        'refs/remotes/origin/develop'], check=True)
+        real = component_pins._git
+
+        def git(directory, arguments, environment=None):
+            return None if arguments[0] == 'rev-parse' and '--short=8' not in arguments \
+                else real(directory, arguments, environment)
+
+        with patch.object(component_pins, '_git', side_effect=git):
+            item, = plan(str(self.root))
+        self.assertIn('not the pushed origin/develop', item.blocked)
+        self.assertFalse(item.publishes)
+
+    def test_an_unanswered_pushed_question_never_amends(self):
+        self._push(self.host)
+        real = component_pins._git
+
+        with patch.object(component_pins, '_git',
+                          side_effect=lambda directory, arguments, environment=None:
+                          component_pins.TRAILER if arguments[0] == 'log'
+                          else real(directory, arguments, environment)), \
+                patch.object(component_pins, '_git_checked', side_effect=ComponentPinError('broken')), \
+                self.assertRaisesRegex(ComponentPinError, 'broken'):
+            component_pins._own_unpushed_commit(self.host)
 
     def test_server_publication_does_not_use_a_development_reactor_marker(self):
         (self.root / '.reactor').mkdir()
@@ -487,7 +567,7 @@ class SettleTest(unittest.TestCase):
 
     def test_a_component_written_in_one_pass_is_pushed_and_awaited_before_the_next(self):
         cee = lambda moves, blocked=None: SimpleNamespace(
-            repository="cedar-embeddable-editor", moves=moves, follows_head=True, blocked=blocked)
+            repository="cedar-embeddable-editor", moves=moves, awaiting_ci=bool(blocked), blocked=blocked)
         plans = iter([
             [cee(True)],                                  # first pass: CEE's model pin moves
             [cee(False, "2.0.35-dev.x is not in the registry yet")],  # waiting for CEE's CI
@@ -512,6 +592,29 @@ class SettleTest(unittest.TestCase):
         self.assertEqual(0, result)
         self.assertEqual([["cedar-embeddable-editor"], ["cedar-workspace"]], pushes)
         self.assertEqual(1, len(sleeps))
+
+    def test_the_wait_asks_again_when_a_remote_does_not_answer(self):
+        waiting = SimpleNamespace(repository="cee", awaiting_ci=True, blocked="not published yet")
+        published = SimpleNamespace(repository="cee", awaiting_ci=False, blocked=None)
+        answers = iter([ComponentPinError("cannot reach the registry"), [waiting], [published]])
+
+        def answer(*_args, **_kwargs):
+            value = next(answers)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        sleeps = []
+        with patch.object(component_pins, "plan", side_effect=answer), patch.object(component_pins, "console"):
+            component_pins._wait_for_ci("/home", {"cee"}, None, 30, sleeps.append, lambda: 0)
+        self.assertEqual(2, len(sleeps))
+
+    def test_the_wait_ends_with_the_reason_it_was_still_waiting_for(self):
+        ticks = iter([0, 0, 1800])
+        with patch.object(component_pins, "plan", side_effect=ComponentPinError("cannot reach the registry")), \
+                patch.object(component_pins, "console"), \
+                self.assertRaisesRegex(ComponentPinError, "after 30 minutes: cannot reach the registry"):
+            component_pins._wait_for_ci("/home", {"cee"}, None, 30, lambda _s: None, lambda: next(ticks))
 
     def test_settling_needs_push_and_committing_needs_apply(self):
         with patch.object(component_pins, "console"), patch.object(component_pins, "plan") as planned:
@@ -597,6 +700,7 @@ class InstallRetryTest(unittest.TestCase):
         seen = []
 
         def fake_run(args, cwd, check, env):
+            self.assertEqual("/pinned/bin", env["PATH"])
             seen.append(list(args))
             logs = next((a.split("=", 1)[1] for a in args if a.startswith("--logs-dir=")), None)
             if logs and next(drops):
@@ -604,11 +708,36 @@ class InstallRetryTest(unittest.TestCase):
                     "21 verbose reify failed optional dependency /r/node_modules/@esbuild/darwin-arm64\n")
             return subprocess.CompletedProcess(args, 0)
 
+        shell = {"PATH": "/shell/bin"}
         with tempfile.TemporaryDirectory() as directory, \
+                patch.object(component_pins, "invocation_environment", return_value=shell), \
+                patch.object(component_pins, "ToolchainResolver") as resolver, \
+                patch.object(component_pins, "require_build_node") as verify, \
                 patch.object(component_pins.subprocess, "run", side_effect=fake_run), \
                 patch.object(component_pins, "console"):
-            component_pins._run(Path(directory), command)
+            def resolve():
+                resolver.call_args.args[0]["PATH"] = "/pinned/bin"
+                return []
+
+            resolver.return_value.resolve.side_effect = resolve
+            run = component_pins._component_runner(directory)
+            verify.assert_called_once_with(Path(directory) / "cedar-workspace", {"PATH": "/pinned/bin"})
+            self.assertEqual(("node",), resolver.call_args.kwargs["tools"])
+            run(Path(directory), command)
+            self.assertEqual("/shell/bin", shell["PATH"])
         return seen
+
+    def test_an_unavailable_build_node_stops_before_publication_or_repointing(self):
+        with patch.object(component_pins, "_require_clean"), \
+                patch.object(component_pins, "ToolchainResolver"), \
+                patch.object(component_pins, "require_build_node",
+                             side_effect=component_pins.BuildSafetyError("wrong Node")), \
+                patch.object(component_pins, "_publish") as publish, \
+                patch.object(component_pins, "_repoint") as repoint:
+            with self.assertRaisesRegex(ComponentPinError, "wrong Node"):
+                _apply("/project", [SimpleNamespace(moves=True, publishes=True, repository="designer")])
+            publish.assert_not_called()
+            repoint.assert_not_called()
 
     def test_an_install_that_dropped_a_dependency_runs_again(self):
         seen = self.run_with(["npm", "ci"], [True, False])
@@ -829,7 +958,8 @@ class CiPublishedComponentTest(unittest.TestCase):
         """What CEE's CI names the package it publishes, by its own commands."""
         date = self._git("show", "-s", "--format=%cd", "--date=format:%Y%m%d", "develop",
                          environment={"TZ": "UTC"})
-        return f"2.0.20-dev.{date}.{self._git('rev-parse', '--short=7', 'develop')}"
+        sha = component_pins.commit_identifier(self._git("rev-parse", "--short=7", "develop"))
+        return f"2.0.20-dev.{date}.{sha}"
 
     def _cee(self):
         return plan(str(self.root), only="cee")[0]
@@ -843,6 +973,20 @@ class CiPublishedComponentTest(unittest.TestCase):
         self.assertIsNone(item.blocked)
         self.registry.assert_called_once_with(
             CI_PUBLISHED["registry"], "@org.metadatacenter/cedar-embeddable-editor", item.target)
+
+    def test_all_digit_short_sha_strips_leading_zero_to_match_npm_semver(self):
+        self.assertEqual("436873", component_pins.commit_identifier("0436873"))
+        self.assertEqual("0", component_pins.commit_identifier("0000000"))
+        self.assertEqual("043687a", component_pins.commit_identifier("043687a"))
+        real_git_checked = component_pins._git_checked
+        with patch.object(component_pins, "_git_checked",
+                          side_effect=lambda directory, args, **kwargs: (
+                              "0436873" if args[:2] == ["rev-parse", "--short=7"]
+                              else real_git_checked(directory, args, **kwargs))):
+            item = self._cee()
+        date = self._git("show", "-s", "--format=%cd", "--date=format:%Y%m%d", "develop",
+                         environment={"TZ": "UTC"})
+        self.assertEqual(f"2.0.20-dev.{date}.436873", item.target)
 
     def test_its_consumers_are_the_release_inventory_known_by_the_public_name(self):
         """Each frontend's ceeConsumer and the additional ones; a frontend with none is not one."""
@@ -905,6 +1049,23 @@ class CiPublishedComponentTest(unittest.TestCase):
                        check=True)
 
         self.assertEqual(newest, self._cee().target)
+
+    def test_a_head_that_cannot_be_fetched_is_an_error_rather_than_an_older_target(self):
+        subprocess.run(["git", "-C", str(self.cee), "remote", "add", "origin",
+                        str(self.root / "gone.git")], check=True)
+        with self.assertRaisesRegex(ComponentPinError, "git fetch --quiet failed"):
+            self._cee()
+
+    def test_an_all_digit_head_is_looked_up_as_npm_published_it(self):
+        real = component_pins._git_checked
+
+        def checked(directory, arguments):
+            return "0900316" if "--short=7" in arguments else real(directory, arguments)
+
+        with patch.object(component_pins, "_git_checked", side_effect=checked):
+            target = self._cee().target
+        self.assertTrue(target.endswith(".900316"), target)
+        self.assertEqual(target, self.registry.call_args.args[2])
 
     def test_a_release_preparation_head_leaves_the_consumers_where_they_are(self):
         """Its CI publishes nothing: the release publishes itself to npmjs."""
@@ -995,6 +1156,68 @@ class ChainedComponentTest(unittest.TestCase):
         self.assertIn(("cedar-embeddable-designer", ["npm", "install"]), commands)
         self.assertNotIn(("cedar-embeddable-designer", ["npm", "run", "dist"]), commands)
         self.assertFalse(any(directory == "cedar-template-designer" for directory, _ in commands))
+
+
+class ConsumerOfTwoComponentsTest(unittest.TestCase):
+    """A consumer that follows two components takes one install and one restage."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        config = self.root / component_pins.CONFIG
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({
+            "registry": "https://nexus.example/repository/npm-cedar/",
+            "components": [{
+                "id": name, "repository": f"cedar-{name}", "publishedName": f"@org.metadatacenter/{name}",
+                "stagedPackage": ".", "distCommand": ["npm", "run", "build"],
+                "consumers": [{"repository": "cedar-host", "dependency": f"@org.metadatacenter/{name}",
+                               "manifest": "package.json", "lock": "package-lock.json",
+                               "restageCommand": ["npm", "run", "prepare:components"]}],
+            } for name in ("tokens", "picker")]}))
+        for name in ("tokens", "picker"):
+            directory = WorkspaceTest._repo(self, f"cedar-{name}", {
+                "name": f"@org.metadatacenter/{name}", "version": "0.1.0"})
+            subprocess.run(["git", "-C", str(directory), "update-ref", "refs/remotes/origin/develop",
+                            "develop"], check=True)
+        self.host = WorkspaceTest._repo(self, "cedar-host", {"name": "host", "dependencies": {
+            "@org.metadatacenter/tokens": "0.1.0", "@org.metadatacenter/picker": "0.1.0"}})
+        holds = patch.object(component_pins, "_registry_holds", return_value=False)
+        holds.start()
+        self.addCleanup(holds.stop)
+
+    def apply(self):
+        commands = []
+
+        def run(directory, command):
+            commands.append((directory.name if directory.is_relative_to(self.root) else "isolated", command))
+            if "--package-lock-only" in command:
+                (directory / "package-lock.json").write_text("resolved")
+
+        with patch.object(component_pins, "console"):
+            plans = plan(str(self.root))
+            moved, _ = _apply(str(self.root), plans, run=run)
+        dependencies = json.loads((self.host / "package.json").read_text())["dependencies"]
+        self.assertEqual({item.package: item.target for item in plans}, dependencies)
+        self.assertEqual({"tokens", "picker"}, set(moved["cedar-host"]["pins"]))
+        return commands
+
+    def test_the_consumer_is_installed_and_restaged_once_after_both_are_published(self):
+        commands = self.apply()
+        self.assertEqual([("cedar-host", ["npm", "install"]),
+                          ("cedar-host", ["npm", "run", "prepare:components"])], commands[-2:])
+        self.assertEqual(2, sum(command[:2] == ["npm", "publish"] for _, command in commands))
+        self.assertEqual(2, sum(name == "cedar-host" for name, _ in commands))
+
+    def test_beside_an_active_reactor_both_pins_resolve_in_one_isolated_lock(self):
+        (self.root / ".reactor").mkdir()
+        (self.root / ".reactor/runtime.json").write_text("{}")
+        with patch.object(component_pins, "invocation_environment",
+                          return_value={"CEDAR_PROFILE": "develop", "PATH": "/usr/bin:/bin"}):
+            commands = self.apply()
+        self.assertEqual(1, sum(name == "isolated" for name, _ in commands))
+        self.assertEqual("resolved", (self.host / "package-lock.json").read_text())
 
 
 MODEL_FOLLOWS_HEAD = {

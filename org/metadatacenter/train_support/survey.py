@@ -17,7 +17,6 @@ from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 import json
-import os
 import subprocess
 from org.metadatacenter.train_support import git as _git_component
 from org.metadatacenter.train_support import output as _output_component
@@ -350,51 +349,48 @@ def main_ahead_survey(repositories=None):
         except (OSError, json.JSONDecodeError) as error:
             raise ValueError(f'cannot read build-train configuration: {error}') from error
         repositories = build.get('repositories', [])
-    verdicts = []
-    for repository in repositories:
+
+    def divergence(repository):
         root = Path(cedar_home) / repository
         if not (root / '.git').exists():
-            verdicts.append(BranchDivergence(
-                repository, (), 'not checked out on this machine', 'missing'))
-            continue
+            return BranchDivergence(
+                repository, (), 'not checked out on this machine', 'missing')
         code, _output, detail = _git_component._git(
             root, 'fetch', '--quiet', '--no-tags', 'origin',
             '+refs/heads/main:refs/remotes/cedar-check/main',
             '+refs/heads/develop:refs/remotes/cedar-check/develop',
         )
         if code != 0:
-            verdicts.append(BranchDivergence(
-                repository, (), f'cannot fetch both branches'
-                + (f' ({detail.splitlines()[-1]})' if detail else ''), 'missing'))
-            continue
+            return BranchDivergence(
+                repository, (), 'cannot fetch both branches'
+                + (f' ({detail.splitlines()[-1]})' if detail else ''), 'missing')
         code, base, detail = _git_component._git(
             root, 'merge-base',
             'refs/remotes/cedar-check/main', 'refs/remotes/cedar-check/develop')
         if code != 0 or not base:
-            verdicts.append(BranchDivergence(
-                repository, (), 'main and develop share no history', 'error'))
-            continue
+            return BranchDivergence(
+                repository, (), 'main and develop share no history', 'error')
         changed = {}
         for branch in ('main', 'develop'):
             code, output, _detail = _git_component._git(
                 root, 'diff', '--name-only', base.strip(),
                 f'refs/remotes/cedar-check/{branch}')
             if code != 0:
-                changed = None
-                break
+                return BranchDivergence(
+                    repository, (), 'cannot compare the two branches', 'error')
             changed[branch] = {line for line in output.splitlines() if line}
-        if changed is None:
-            verdicts.append(BranchDivergence(
-                repository, (), 'cannot compare the two branches', 'error'))
-            continue
         replaced = tuple(sorted(
             path for path in changed['main'] - changed['develop']
             if PurePosixPath(path).name not in _policy_component.VERSION_FILES
         ))
         if not replaced:
-            verdicts.append(BranchDivergence(
-                repository, (), 'develop carries everything main does', 'merged'))
-            continue
-        verdicts.append(BranchDivergence(
-            repository, replaced, ', '.join(replaced[:4]), 'ahead'))
-    return verdicts
+            return BranchDivergence(
+                repository, (), 'develop carries everything main does', 'merged')
+        return BranchDivergence(
+            repository, replaced, ', '.join(replaced[:4]), 'ahead')
+
+    # Each repository costs one fetch, and forty in series take most of a minute.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(copy_context().run, divergence, repository)
+                   for repository in repositories]
+        return [future.result() for future in futures]

@@ -10,7 +10,7 @@ import re
 import subprocess
 import tarfile
 
-from org.metadatacenter.component_pins import CONFIG, workspace_consumers
+from org.metadatacenter.component_pins import CONFIG, PICKER_PRODUCER, STANDALONE_PICKER, workspace_consumers
 from org.metadatacenter.reactor_evidence import source_identity
 
 TOKEN_PACKAGE = '@org.metadatacenter/cedar-design-tokens'
@@ -103,10 +103,23 @@ def inspect_runtime(home, repos=None):
             # Discover current consumers too: a newly added host cannot disappear from the
             # report merely because the older build did not know about it.
             for manifest in [*home.glob('cedar-*/package.json'), *home.glob('cedar-*/*-src/package.json')]:
-                package = json.loads(manifest.read_text())
-                if any(TOKEN_PACKAGE in package.get(section, {}) for section in
-                       ('dependencies', 'devDependencies', 'optionalDependencies')):
-                    selected_repos.add(str(manifest.parent.relative_to(home)))
+                try:
+                    package = json.loads(manifest.read_text())
+                    sections = [package.get(section) or {} for section in
+                                ('dependencies', 'devDependencies', 'optionalDependencies')]
+                except (OSError, ValueError, AttributeError) as error:
+                    # One unreadable manifest leaves that checkout unjudged, not every other one.
+                    result['errors'].append(f'{manifest.relative_to(home)}: cannot be read: {error}')
+                    continue
+                if any(TOKEN_PACKAGE in section for section in sections):
+                    name = str(manifest.parent.relative_to(home))
+                    # The picker now ships in the value-constraint designer. An old standalone
+                    # checkout still declares tokens. Require evidence for the actual producer
+                    # while leaving explicitly selected checks and older builds intact.
+                    if (name == STANDALONE_PICKER and package.get('name') == name
+                            and name not in records):
+                        name = PICKER_PRODUCER
+                    selected_repos.add(name)
         seen = set()
         for name, entry in sorted(records.items()):
             path = Path(name)

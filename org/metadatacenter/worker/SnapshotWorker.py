@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Column, Table
 
 from org.metadatacenter.model.RepoType import RepoType
+from org.metadatacenter.release_support.parallel import checked_map
 from org.metadatacenter.util.GlobalContext import GlobalContext
 from org.metadatacenter.util.SnapshotFreshness import (
     DEFAULT_GRACE,
@@ -29,6 +30,7 @@ DEFAULT_NEXUS = "https://nexus.bmir.stanford.edu/repository/snapshots"
 GROUP_PATH = "org/metadatacenter"
 ORGANIZATION = "metadatacenter"
 HTTP_TIMEOUT = 20
+PARALLEL_READS = 8
 
 STATE_ICON = {
     SnapshotState.CURRENT: "[green]current[/green]",
@@ -72,11 +74,12 @@ class SnapshotWorker:
             Column(header="State", justify="center"),
             Column(header="Detail"),
         )
-        findings = []
-        for repository in repositories:
-            finding = SnapshotWorker._evaluate_repository(repository, version, grace, nexus)
-            findings.append(finding)
-            table.add_row(repository, STATE_ICON[finding.state], finding.detail)
+        # Every repository waits on two services, so the reads overlap.
+        findings = checked_map(
+            lambda repository: SnapshotWorker._evaluate_repository(repository, version, grace, nexus),
+            repositories, workers=PARALLEL_READS)
+        for finding in findings:
+            table.add_row(finding.repository, STATE_ICON[finding.state], finding.detail)
 
         failures = [finding for finding in findings if finding.is_failure]
         unreadable = [finding for finding in findings if finding.state == SnapshotState.UNREADABLE]

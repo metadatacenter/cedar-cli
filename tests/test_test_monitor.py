@@ -26,31 +26,6 @@ print(json.dumps(console_tests([f'{n}) [chromium] › test-{n}' for n in range(2
     assert outputs[0] == outputs[1] == outputs[2]
 
 
-def test_compact_inventory_shares_diagnostics_without_losing_attempts():
-    message = 'Retained failure evidence ' * 1000
-    case = {'name': 'same', 'suite': 'Browser', 'status': 'failed', 'message': message}
-    runs = [m.make_run(str(n), 'cedar-workspace', str(n), [case, {**case, 'retry': 1, 'status': 'passed'}],
-                       machine={'id': 'one', 'label': 'Laptop'}, source={'revision': 'exact'},
-                       diagnostic=message) for n in range(100)]
-    report = m.summarize(runs)
-    before = json.dumps(report)
-    packed = m.compact_inventory(report)
-    assert len(json.dumps(packed)) < len(before) / 10
-    assert json.dumps(report) == before
-    test = packed['inventory']['tests'][0]
-    assert len(test['history']) == 100 and test['latest'] == 0
-    def row(value):
-        return dict(zip(packed['schemas'][value[0]], value[1]))
-    for stored in test['history']:
-        observation = row(stored)
-        assert packed['values'][observation['message']] == message
-        assert packed['values'][observation['source']] == {'revision': 'exact'}
-        assert packed['values'][observation['machine']]['label'] == 'Laptop'
-        attempts = [row(attempt) for attempt in observation['attemptRecords']]
-        assert [packed['values'][attempt['status']] for attempt in attempts] == ['failed', 'passed']
-        assert all(packed['values'][attempt['message']] == message for attempt in attempts)
-
-
 def test_retry_and_duplicate_results_do_not_inflate_inventory():
     case={'name':'example','suite':'Browser','status':'failed'}
     old=m.make_run('old','cedar-workspace','2026-01-01',[case,case],origin='CLI')
@@ -348,3 +323,116 @@ def test_a_failsafe_class_is_integration_without_a_tagged_run():
     name = 'org.example.SearchIT · finds'
     run = _java_run('it', '2026-12-01T00:00:00+00:00', {name: 'passed'}, suite='Java integration')
     assert [t['suite'] for t in m.summarize([run])['tests']] == ['Java integration']
+
+
+def test_passing_runs_of_one_size_at_one_moment_are_ordered():
+    """Two machines, or two steps of one CI run, can record equal runs in the same second."""
+    runs = [_suite_run(identifier, '2026-12-01T06:00:00+00:00', ['kept']) for identifier in ('one', 'two')]
+    old = _suite_run('old', '2026-11-12T19:00:00+00:00', ['gone'], outcome='failed', status='failed')
+    tests = {t['name']: t for t in m.summarize([*runs, old])['tests']}
+    assert tests['gone']['supersededBy']['run'] in ('one', 'two')
+    assert tests['kept']['supersededBy'] is None
+
+
+def test_complete_runs_match_their_definition():
+    """The window slides, so it is compared with the definition read literally over many sizes and times."""
+    import random
+    from datetime import datetime, timedelta, timezone
+    generator, start = random.Random(7), datetime(2026, 11, 1, tzinfo=timezone.utc)
+    for _ in range(200):
+        sizes = [(start + timedelta(hours=generator.randrange(0, 24 * 21, 12)), generator.randrange(1, 40), {'run': n})
+                 for n in range(generator.randrange(1, 30))]
+        expected = []
+        for moment, count, run in sorted(sizes, key=lambda size: size[:2]):
+            largest = max(n for at, n, _ in sizes if moment - m.COMPLETE_WINDOW <= at <= moment)
+            if count >= m.COMPLETE_SHARE * largest:
+                expected.append((moment, run))
+        assert m.complete_runs([*sizes, (None, 99, {'run': 'undated'})]) == expected
+
+
+def test_local_ci_runs_are_read_through_a_linked_root(tmp_path):
+    """macOS reaches /tmp through a link, so a root given that way is not the path its runs resolve to."""
+    real = tmp_path/'real'
+    step = real/'runs/1/artifacts/structured-tests/linux/step'
+    step.mkdir(parents=True)
+    (tmp_path/'link').symlink_to(real)
+    ci = tmp_path/'link'
+    (step/'TEST-A.xml').write_text('<testsuite><testcase classname="A" name="works"/></testsuite>')
+    (real/'runs/1/test-monitor-record.json').write_text(json.dumps({
+        'repository': 'cedar-artifact-server', 'runDirectory': str(ci/'runs/1'), 'startedAt': '2026-01-01', 'jobs': []}))
+    runs, warnings = m.load_runs(tmp_path, tmp_path/'reports', ci)
+    assert (len(runs), warnings) == (2, [])
+    direct, _ = m.load_runs(tmp_path, tmp_path/'reports', real)
+    assert [r['id'] for r in direct] == [r['id'] for r in runs]
+
+
+def test_a_job_named_like_a_skipped_directory_keeps_its_results(tmp_path):
+    directory = tmp_path/'ci/runs/1'
+    for job in ('coverage', 'dist'):
+        step = directory/'artifacts/structured-tests'/job/'step'
+        step.mkdir(parents=True)
+        (step/'TEST-A.xml').write_text(f'<testsuite><testcase classname="A" name="{job}"/></testsuite>')
+        (step/'step.json').write_text(json.dumps({'name': 'Test', 'exitCode': 0}))
+    (directory/'test-monitor-record.json').write_text(json.dumps({
+        'repository': 'cedar-artifact-server', 'runDirectory': str(directory), 'startedAt': '2026-01-01', 'jobs': []}))
+    runs, _ = m.load_runs(tmp_path, tmp_path/'reports', tmp_path/'ci')
+    assert sorted((r['outcome'], t['suite']) for r in runs for t in r['tests']) == [
+        ('passed', 'Java unit [coverage]'), ('passed', 'Java unit [dist]')]
+
+
+def test_one_malformed_record_of_any_kind_costs_only_itself(tmp_path):
+    e2e, builds = tmp_path/'cedar-development/ops/e2e/reports', tmp_path/'.cedar/build-reports'
+    ci, demo = tmp_path/'ci', tmp_path/'.cedar/cee-demos/runs/one/structured-tests/react/step'
+    (tmp_path/'reports/test-monitor/runs').mkdir(parents=True)
+    case = {'name': 'works', 'suite': 'Vitest', 'status': 'passed'}
+    good = m.make_run('good', 'cedar-workspace', '2026-12-01', [case], origin='CLI', outcome='passed')
+    bad = {
+        tmp_path/'reports/test-monitor/runs/no-date.json': {**good, 'id': 'undated', 'at': None},
+        tmp_path/'reports/test-monitor/runs/no-status.json': {**good, 'id': 'case', 'tests': [{'name': 'x', 'suite': 'y'}]},
+        tmp_path/'reports/test-monitor/runs/text-retry.json': {**good, 'id': 'retry', 'tests': [{**case, 'retry': '<b>'}]},
+        e2e/'journey-history/a.json': {'units': []}, e2e/'journey-history/b.json': {'id': 'b', 'startedAt': '2026-12-01', 'units': ['x']},
+        e2e/'smoke-gate/rest-smoke-a-1.json': {'checks': [None]}, e2e/'smoke-gate/search-smoke-a-1.json': {'checks': [{'id': 'x', 'elapsedMs': None}]},
+        demo/'test-monitor-record.json': {}, ci/'evidence/repo/sha.json': {'runDirectory': str(ci/'runs/1'), 'jobs': [3]},
+        ci/'evidence/repo/list.json': {'runDirectory': ['x']},
+        builds/'failures/one/manifest.json': {'workspace': 7}, builds/'build.json': {'commands': ['npm test']}}
+    for path, value in bad.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+    (tmp_path/'reports/test-monitor/runs/good.json').write_text(json.dumps(good))
+    (ci/'runs/1').mkdir(parents=True)
+    # The commit's record is malformed, and the run's own record of the same execution is not.
+    (ci/'runs/1/test-monitor-record.json').write_text(json.dumps({
+        'repository': 'cedar-artifact-server', 'runDirectory': str(ci/'runs/1'), 'startedAt': '2026-12-02', 'jobs': []}))
+    runs, warnings = m.load_runs(tmp_path, tmp_path/'reports', ci)
+    assert [r['repository'] for r in runs] == ['cedar-artifact-server', 'cedar-workspace']
+    assert sorted(w.rsplit(': ', 1)[1] for w in warnings) == sorted(f'{p.parent.name}/{p.name}' for p in bad)
+
+
+def test_a_malformed_playwright_result_keeps_the_others(tmp_path):
+    good = {'title': 'works', 'file': 'a.spec.ts', 'tests': [{'projectName': 'webkit', 'results': [{'status': 'passed'}]}]}
+    report = tmp_path/'cedar-playwright-1.json'
+    report.write_text(json.dumps({'suites': [None, {'specs': [{'file': 'untitled.spec.ts', 'tests': [{}]}, 'x', good], 'suites': 7}]}))
+    assert [t['name'] for t in m.structured([report])] == ['[webkit] › a.spec.ts › works']
+
+
+def test_a_java_class_named_after_another_runner_stays_a_java_test(tmp_path):
+    report = tmp_path/'TEST-org.example.pytest.vitestAdapterTest.xml'
+    report.write_text('<testsuite><testcase classname="org.example.pytest.vitestAdapterTest" name="works"/></testsuite>')
+    assert [t['suite'] for t in m.structured([report])] == ['Java unit']
+
+
+def test_a_recovered_journey_is_counted_once_its_machine_is_attributed(tmp_path):
+    from org.metadatacenter import test_history_sync as sharing
+    history = tmp_path/'cedar-development/ops/e2e/reports/journey-history'
+    history.mkdir(parents=True)
+    for identifier, day, outcome, extra in (('first', '01', 'fail', {}), ('second', '02', 'pass', {'retryOf': 'first'})):
+        (history/(identifier+'.json')).write_text(json.dumps({
+            'id': identifier, 'startedAt': '2026-12-'+day, 'verdict': outcome.upper(), 'units': [{'name': 'share', 'outcome': outcome}], **extra}))
+    runs, _ = m.load_runs(tmp_path, tmp_path/'reports', tmp_path/'ci')
+    host = {'id': 'a'*32, 'label': 'Desk'}
+    attributed = [sharing.attributed(run, host) for run in runs]
+    # An earlier version shared the retried journey without its prefix.
+    legacy = [{**run, 'retryOf': run['retryOf'].replace('journey:', '')} if run.get('retryOf') else run for run in attributed]
+    for shown in (runs, attributed, legacy):
+        [test] = m.summarize(shown)['tests']
+        assert (test['recovered'], test['attempts'], test['failures']) == (1, 1, 1)

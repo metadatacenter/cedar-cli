@@ -1,9 +1,10 @@
-import sys
 from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
+from org.metadatacenter.util.CliResult import exit_on_failure
 from org.metadatacenter.util.DockerImages import DockerImages
 from org.metadatacenter.util.BuildTrain import BuildTrain
 from org.metadatacenter.worker.DockerWorker import (
@@ -64,7 +65,7 @@ def build(
         resolved_target = normalize_target(target, component)
         selected = DockerImages.resolve(resolved_target)
     except ValueError as e:
-        console.print(f"[red]{e}[/red]")
+        console.print(f"[red]{escape(str(e))}[/red]")
         raise typer.Exit(code=1)
 
     images = selected if no_deps else DockerImages.with_dependencies(selected)
@@ -87,8 +88,8 @@ def build(
         try:
             selected_train = BuildTrain.resolve(train)
         except ValueError as error:
-            console.print(f"[red]{error}[/red]")
+            console.print(f"[red]{escape(str(error))}[/red]")
             raise typer.Exit(code=1)
         console.print(f"Using completed build train {selected_train}")
 
-    sys.exit(DockerWorker.build_images(images, local=local, train=selected_train))
+    exit_on_failure(DockerWorker.build_images(images, local=local, train=selected_train))

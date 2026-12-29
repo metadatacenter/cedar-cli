@@ -32,15 +32,20 @@ class FrontendInputScopeTest(unittest.TestCase):
             self.assertIn(real / 'cedar-workspace', roots)
 
     def test_changed_frontend_still_fails_but_unrelated_change_does_not(self):
+        import tempfile
         plan = SimpleNamespace(tasks=[SimpleNamespace(repo=SimpleNamespace(name='cedar-workspace', parent_repo=None), tasks=[])])
-        home = Path('/tmp/cedar').resolve()
         for name, fails in [('cedar-workspace', True), ('cedar-model-validation-library', False)]:
-            with self.subTest(name=name), patch.object(build.Util, 'cedar_home', str(home)), \
+            edited = []
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(build.Util, 'cedar_home', directory), \
                     patch.object(build, 'require_plan_node'), \
-                    patch.object(build, 'capture_estate_state', side_effect=[{home/name: b'old'}, {home/name: b'new'}]), \
+                    patch('org.metadatacenter.util.BuildSafety.tracked_state',
+                          side_effect=lambda root: b'new' if edited and root.name == name else b'old'), \
                     patch.object(build.reactor, 'session_for_plan'), \
                     patch.object(build.reactor, 'runtime_selection', return_value={}), \
-                    patch.object(build.plan_executor, 'execute'):
+                    patch.object(build.plan_executor, 'execute', side_effect=lambda *_: edited.append(True)):
+                for checkout in ('cedar-workspace', 'cedar-model-validation-library'):
+                    (Path(directory) / checkout / '.git').mkdir(parents=True)
                 if fails:
                     with self.assertRaises(SystemExit):
                         build.execute_build(plan, False, False, frontend_only=True)
@@ -68,17 +73,20 @@ class DevelopmentInputScopeTest(unittest.TestCase):
             git('config', 'user.name', 'Test')
             git('add', '.')
             git('commit', '-m', 'Initial')
-            baseline = {flag: build.capture_build_state(home, flag) for flag in (False, True)}
+            def capture():
+                return {flag: build.capture_build_state(home, flag, {repo.resolve()}) for flag in (False, True)}
+            baseline = capture()
+            self.assertEqual({repo.resolve()}, set(baseline[False]))
             audit.write_text('changed audit')
-            self.assertEqual(baseline, {flag: build.capture_build_state(home, flag) for flag in (False, True)})
+            self.assertEqual(baseline, capture())
             git('add', '.')
             git('commit', '-m', 'Backend work')
-            self.assertEqual(baseline, {flag: build.capture_build_state(home, flag) for flag in (False, True)})
+            self.assertEqual(baseline, capture())
             profile.write_text('changed profile')
-            self.assertNotEqual(baseline, {flag: build.capture_build_state(home, flag) for flag in (False, True)})
+            self.assertNotEqual(baseline, capture())
             git('add', '.')
             git('commit', '-m', 'Profile work')
-            self.assertNotEqual(baseline, {flag: build.capture_build_state(home, flag) for flag in (False, True)})
+            self.assertNotEqual(baseline, capture())
 
 
 class JavaDevelopmentInputScopeTest(unittest.TestCase):
@@ -125,10 +133,11 @@ class JavaDevelopmentInputScopeTest(unittest.TestCase):
         return plan
 
     def test_only_a_frontend_capture_covers_the_frontend_inputs(self):
-        baseline = {flag: build.capture_build_state(self.home, flag) for flag in (False, True)}
+        roots = {self.development.resolve()}
+        baseline = {flag: build.capture_build_state(self.home, flag, roots) for flag in (False, True)}
         self.commit('Frontend inventory work', 'ops/build/frontend-train.json')
-        self.assertEqual(baseline[False], build.capture_build_state(self.home, False))
-        self.assertNotEqual(baseline[True], build.capture_build_state(self.home, True))
+        self.assertEqual(baseline[False], build.capture_build_state(self.home, False, roots))
+        self.assertNotEqual(baseline[True], build.capture_build_state(self.home, True, roots))
 
     def test_the_plan_decides_which_inputs_are_captured(self):
         java = {}

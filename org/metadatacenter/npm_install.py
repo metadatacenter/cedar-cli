@@ -15,6 +15,7 @@ dropped it, so a caller can still tell this case apart and install again.
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,11 +23,34 @@ from pathlib import Path
 
 _DROPPED = re.compile(r"^\d+ verbose reify failed optional dependency (.+)$")
 
+# npm options whose value is the next word, for finding the subcommand behind them.
+_VALUED_OPTIONS = {"--prefix", "-C", "--cache", "--logs-dir", "--loglevel", "--registry",
+                   "--userconfig", "--workspace", "-w"}
+_INSTALLS = {"ci", "clean-install", "install", "i"}
+
+
+def subcommand_index(tokens: list[str]) -> int | None:
+    """Where npm's subcommand stands among `tokens`, or None when they are not an npm command.
+
+    An option before it can carry a word that is itself a subcommand's name, and a word after it
+    is an argument: `npm --prefix ci test` tests, and `npm view install` installs nothing.
+    """
+    if tokens[:1] != ["npm"]:
+        return None
+    index = 1
+    while index < len(tokens) and tokens[index].startswith("-"):
+        index += 2 if tokens[index] in _VALUED_OPTIONS else 1
+    return index if index < len(tokens) else None
+
 
 def is_install(command: str) -> bool:
     """`npm ci` or `npm install`, with or without options such as `--prefix visual`."""
-    tokens = command.split()
-    return tokens[:1] == ["npm"] and "run" not in tokens and bool({"ci", "install"} & set(tokens))
+    return _installs(command.split())
+
+
+def _installs(tokens: list[str]) -> bool:
+    index = subcommand_index(tokens)
+    return index is not None and tokens[index] in _INSTALLS
 
 
 def log_directory(environment) -> Path | None:
@@ -87,18 +111,25 @@ def install(run, command: list[str], note, failure=RuntimeError) -> None:
 
     `run` runs one attempt and raises if it fails. A failure with nothing dropped is raised as it
     was, since installing again would not help it. `note` is told of each drop, and `failure` is
-    the exception raised when the second attempt drops one too.
+    the exception raised when the second attempt drops one too. The log of the attempt that ends in
+    failure is kept, because npm's own output tells the reader to look there for the cause.
     """
     error = None
     dropped: list[str] = []
     for again in (False, True):
-        with tempfile.TemporaryDirectory(prefix="npm-logs-") as logs:
+        logs = tempfile.mkdtemp(prefix="npm-logs-")
+        keep = False
+        try:
             error = None
             try:
                 run([*command, f"--logs-dir={logs}"])
             except Exception as raised:  # each caller's runner raises its own type
                 error = raised
             dropped = _dropped_in(sorted(Path(logs).glob("*-debug-*.log")))
+            keep = bool(error or dropped) if again else error is not None and not dropped
+        finally:
+            if not keep:
+                shutil.rmtree(logs, ignore_errors=True)
         if not dropped:
             if error is not None:
                 raise error
@@ -110,7 +141,7 @@ def install(run, command: list[str], note, failure=RuntimeError) -> None:
 def main(argv: list[str]) -> int:
     """`python3 npm_install.py npm ci ...`: the install, held to the same rule, for a shell script."""
     command = argv[1:]
-    if not command or command[0] != "npm" or not is_install(" ".join(command)):
+    if not _installs(command):
         print("usage: npm_install.py npm ci|install [options]", file=sys.stderr)
         return 2
     try:
@@ -118,6 +149,9 @@ def main(argv: list[str]) -> int:
                 lambda message: print(message, file=sys.stderr, flush=True))
     except subprocess.CalledProcessError as error:
         return error.returncode or 1
+    except OSError as error:
+        print(f"npm could not be run: {error}", file=sys.stderr, flush=True)
+        return 127
     except RuntimeError as error:
         print(error, file=sys.stderr, flush=True)
         return 1

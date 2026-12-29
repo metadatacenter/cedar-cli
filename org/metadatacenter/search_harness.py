@@ -1,9 +1,11 @@
 """Standalone search acceptance matrices; default invocation is an offline plan."""
+import contextlib
 from pathlib import Path
 import subprocess
 import uuid
 
 from org.metadatacenter.util.InvocationContext import invocation_environment
+from org.metadatacenter.util.local_stack_lock import local_stack
 from org.metadatacenter.util.Util import Util
 
 
@@ -40,4 +42,7 @@ def run_search(*, plan=False, check=False, validate=False, live=False,
         if not report.is_absolute():
             report = Path(environment.get("CEDAR_CLI_CALLER_DIR", Path.cwd())) / report
         command.append(f"--report={report.resolve()}")
-    return subprocess.run(command, cwd=root, env=environment).returncode
+    # A live run writes artifacts to the stack and a maintenance run stops its worker, so neither can
+    # share the stack with a build, a smoke or a restart.
+    with local_stack(home) if live else contextlib.nullcontext():
+        return subprocess.run(command, cwd=root, env=environment).returncode

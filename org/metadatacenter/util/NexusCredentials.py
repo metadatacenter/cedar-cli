@@ -1,6 +1,5 @@
 """Load Nexus credentials independently of train or release orchestration."""
 from org.metadatacenter.util.InvocationContext import invocation_environment
-import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
 

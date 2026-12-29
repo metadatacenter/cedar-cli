@@ -7,8 +7,6 @@ from lxml import etree
 from rich.console import Console
 from rich.table import Table, Column
 
-from org.metadatacenter.model.ArtifactEntryReport import ArtifactEntryReport
-from org.metadatacenter.model.ArtifactStatus import ArtifactStatus
 from org.metadatacenter.model.RepoRelation import RepoRelation
 from org.metadatacenter.model.RepoRelationType import RepoRelationType
 from org.metadatacenter.model.RepoType import RepoType
@@ -23,6 +21,9 @@ from org.metadatacenter.worker.RepoWorker import RepoWorker
 from org.metadatacenter.worker.Worker import Worker
 
 console = Console()
+
+# What a version-carrying file that is absent or unreadable is reported as, which matches no target.
+MISSING_FILE = 'MISSING'
 
 
 class VersionWorker(Worker):
@@ -142,10 +143,10 @@ class VersionWorker(Worker):
         """
         if disagrees_internally:
             return "⚠️"
-        for status in ("❌", "⏳", "👍"):
+        for status in ("🚫", "❌", "⏳", "👍", "✅"):
             if any(entry.status == status for entry in entries):
                 return status
-        return "✅"
+        return ""
 
     def get_version_report(self, repo, report: VersionReport):
         # Every analyzer below opens a source-of-truth file directly, because a registered
@@ -185,17 +186,12 @@ class VersionWorker(Worker):
 
     def analyze_pom_recursively(self, repo, root_dir, depth, report: VersionReport):
         pom_path = os.path.join(root_dir, Const.FILE_POM_XML)
-        url = ''
+        dir_suffix = root_dir[len(Util.cedar_home):]
         try:
             tree = etree.parse(pom_path)
-        except Exception as e:
-            dir_suffix = Util.get_repo_suffix(repo)
-            entry = ArtifactEntryReport(repo, dir_suffix, url)
-            entry.set_status(ArtifactStatus.ERROR)
-            report.add(repo, dir_suffix, Const.FILE_POM_XML, VersionType.POM_OWN, 'MISSING')
+        except (OSError, etree.XMLSyntaxError):
+            report.add(repo, dir_suffix, Const.FILE_POM_XML, VersionType.POM_OWN, MISSING_FILE)
             return
-
-        dir_suffix = root_dir[len(Util.cedar_home):]
 
         res = self.get_spath(tree, '/x:project/x:version')
         if len(res) == 1:
@@ -212,8 +208,9 @@ class VersionWorker(Worker):
         res = self.get_spath(tree, '/x:project/x:modules/x:module')
         if len(res) > 0:
             for module in res:
-                if not module.text.startswith('..'):
-                    self.analyze_pom_recursively(repo, os.path.join(root_dir, module.text), depth + 1, report)
+                name = (module.text or '').strip()
+                if name and not name.startswith('..'):
+                    self.analyze_pom_recursively(repo, os.path.join(root_dir, name), depth + 1, report)
 
     @staticmethod
     def get_spath(tree, path):
@@ -225,6 +222,23 @@ class VersionWorker(Worker):
         match = jsonpath_expression.find(json_data)
         if len(match) == 1:
             return match[0].value
+
+    @staticmethod
+    def read_json(path):
+        """A JSON object read from `path`, or None when the file is absent or holds anything else."""
+        try:
+            with open(path, 'r', encoding='utf-8') as json_file:
+                data = json.load(json_file)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def add_json_versions(self, repo, report, path, dir_suffix, file_name, version_types):
+        """One entry for each version the file at `path` declares, or for the file it is missing."""
+        json_data = self.read_json(path)
+        for version_type, json_path in version_types:
+            version = MISSING_FILE if json_data is None else self.get_json_path(json_data, json_path)
+            report.add(repo, dir_suffix, file_name, version_type, version)
 
     @staticmethod
     def mark_unknown(repo, report):
@@ -252,25 +266,11 @@ class VersionWorker(Worker):
             if (RepoRelation.TARGET_SUB_FOLDER in source_of_relation.parameters):
                 dist_subfolder = source_of_relation.parameters[RepoRelation.TARGET_SUB_FOLDER]
 
-                if VersionType.DIST_NPM_PACKAGE_OWN in repo.version_list:
-                    package_json_path = os.path.join(root_dir, dist_subfolder, Const.FILE_PACKAGE_JSON)
-                    with open(package_json_path, 'r') as json_file:
-                        json_data = json.load(json_file)
-                        version = self.get_json_path(json_data, '$.version')
-                        report.add(repo, dir_suffix, Const.FILE_PACKAGE_JSON, VersionType.DIST_NPM_PACKAGE_OWN, version)
-
-                if VersionType.DIST_NPM_PACKAGE_LOCK_OWN in repo.version_list or VersionType.DIST_NPM_PACKAGE_LOCK_PACKAGES_OWN in repo.version_list:
-                    package_json_lock_path = os.path.join(root_dir, dist_subfolder, Const.FILE_PACKAGE_LOCK_JSON)
-                    with open(package_json_lock_path, 'r') as json_file:
-                        json_data = json.load(json_file)
-
-                        if VersionType.PACKAGE_LOCK_OWN in repo.version_list:
-                            version = self.get_json_path(json_data, '$.version')
-                            report.add(repo, dir_suffix, Const.FILE_PACKAGE_LOCK_JSON, VersionType.DIST_NPM_PACKAGE_LOCK_OWN, version)
-
-                        if VersionType.PACKAGE_LOCK_PACKAGES_OWN in repo.version_list:
-                            version_pack = self.get_json_path(json_data, '$.packages[""].version')
-                            report.add(repo, dir_suffix, Const.FILE_PACKAGE_LOCK_JSON, VersionType.DIST_NPM_PACKAGE_LOCK_PACKAGES_OWN, version_pack)
+                self.analyze_npm_versions(
+                    repo, report, os.path.join(root_dir, dist_subfolder), dir_suffix,
+                    own=VersionType.DIST_NPM_PACKAGE_OWN,
+                    lock_own=VersionType.DIST_NPM_PACKAGE_LOCK_OWN,
+                    lock_packages_own=VersionType.DIST_NPM_PACKAGE_LOCK_PACKAGES_OWN)
 
     def analyze_angular_dist(self, repo, report: VersionReport):
         root_dir = Util.get_wd(repo)
@@ -295,8 +295,7 @@ class VersionWorker(Worker):
         root_dir = Util.get_wd(repo)
         root_dir_suffix = Util.get_repo_suffix(repo)
 
-        dir_list = os.listdir(root_dir)
-        for entry in dir_list:
+        for entry in sorted(os.listdir(root_dir)):
             full_dir_path = os.path.join(root_dir, entry)
             full_dir_suffix = full_dir_path[len(Util.cedar_home):]
 
@@ -313,7 +312,7 @@ class VersionWorker(Worker):
 
         docker_path = os.path.join(root_dir, Const.FILE_BIN_IMAGE_BASE)
         docker_content = Util.read_file(docker_path)
-        docker_version = Util.match_image_version(docker_content)
+        docker_version = MISSING_FILE if docker_content is None else Util.match_image_version(docker_content)
         if docker_version is not None:
             report.add(repo, root_dir_suffix, Const.FILE_BIN_IMAGE_BASE, VersionType.IMAGE_VERSION, docker_version)
 
@@ -327,8 +326,7 @@ class VersionWorker(Worker):
     def analyze_docker_deploy(repo, report: VersionReport):
         root_dir = Util.get_wd(repo)
 
-        dir_list = os.listdir(root_dir)
-        for entry in dir_list:
+        for entry in sorted(os.listdir(root_dir)):
             full_dir_path = os.path.join(root_dir, entry)
             full_dir_suffix = full_dir_path[len(Util.cedar_home):]
 
@@ -345,27 +343,22 @@ class VersionWorker(Worker):
 
         docker_path = os.path.join(root_dir, Const.FILE_BIN_UTIL_SET_ENV_GENERIC)
         docker_content = Util.read_file(docker_path)
-        docker_version = Util.match_export_cedar_version(docker_content)
+        docker_version = MISSING_FILE if docker_content is None else Util.match_export_cedar_version(docker_content)
         if docker_version is not None:
             report.add(repo, root_dir_suffix, Const.FILE_BIN_UTIL_SET_ENV_GENERIC, VersionType.ENV_CEDAR_VERSION, docker_version)
 
     def analyze_package_and_lock(self, repo, report: VersionReport, root_dir: str, dir_suffix: str):
-        if VersionType.PACKAGE_OWN in repo.version_list:
-            package_json_path = os.path.join(root_dir, Const.FILE_PACKAGE_JSON)
-            with open(package_json_path, 'r') as json_file:
-                json_data = json.load(json_file)
-                version = self.get_json_path(json_data, '$.version')
-                report.add(repo, dir_suffix, Const.FILE_PACKAGE_JSON, VersionType.PACKAGE_OWN, version)
+        self.analyze_npm_versions(
+            repo, report, root_dir, dir_suffix, own=VersionType.PACKAGE_OWN,
+            lock_own=VersionType.PACKAGE_LOCK_OWN, lock_packages_own=VersionType.PACKAGE_LOCK_PACKAGES_OWN)
 
-        if VersionType.PACKAGE_LOCK_OWN in repo.version_list or VersionType.PACKAGE_LOCK_PACKAGES_OWN in repo.version_list:
-            package_json_lock_path = os.path.join(root_dir, Const.FILE_PACKAGE_LOCK_JSON)
-            with open(package_json_lock_path, 'r') as json_file:
-                json_data = json.load(json_file)
-
-                if VersionType.PACKAGE_LOCK_OWN in repo.version_list:
-                    version = self.get_json_path(json_data, '$.version')
-                    report.add(repo, dir_suffix, Const.FILE_PACKAGE_LOCK_JSON, VersionType.PACKAGE_LOCK_OWN, version)
-
-                if VersionType.PACKAGE_LOCK_PACKAGES_OWN in repo.version_list:
-                    version_pack = self.get_json_path(json_data, '$.packages[""].version')
-                    report.add(repo, dir_suffix, Const.FILE_PACKAGE_LOCK_JSON, VersionType.PACKAGE_LOCK_PACKAGES_OWN, version_pack)
+    def analyze_npm_versions(self, repo, report, directory, dir_suffix, *, own, lock_own, lock_packages_own):
+        """The versions one npm package declares, limited to the kinds the repository registers."""
+        for file_name, kinds in (
+                (Const.FILE_PACKAGE_JSON, ((own, '$.version'),)),
+                (Const.FILE_PACKAGE_LOCK_JSON, ((lock_own, '$.version'),
+                                                (lock_packages_own, '$.packages[""].version')))):
+            registered = [kind for kind in kinds if kind[0] in repo.version_list]
+            if registered:
+                self.add_json_versions(
+                    repo, report, os.path.join(directory, file_name), dir_suffix, file_name, registered)

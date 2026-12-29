@@ -1,5 +1,6 @@
 import os
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +9,7 @@ from typer.testing import CliRunner
 
 from org.metadatacenter import env
 from org.metadatacenter.model.CedarMode import CedarMode
+from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
 from org.metadatacenter.util.ModeManager import ModeManager
 from org.metadatacenter.worker.DockerWorker import DockerWorker
 
@@ -108,6 +110,28 @@ class EnvironmentCommandTest(unittest.TestCase):
         self.assertIn('registry.example/cedar', output)
         self.assertIn('2.9.3-dev.20260825.1700', output)
         self.assertEqual(2, profile.call_count)
+
+    def test_status_shows_what_it_knows_when_a_profile_cannot_be_loaded(self):
+        """The command an operator runs because something is wrong must not stop at the first wrong thing."""
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / '.cedar').mkdir()
+            (Path(home) / '.cedar/mode.json').write_text('{"mode": "native"}')
+            with use_context(InvocationContext(environment={'CEDAR_HOME': home, 'PATH': os.environ['PATH']})):
+                result = self.runner.invoke(env.app, ['status'])
+        output = ' '.join(ANSI_ESCAPE.sub('', result.output).split())
+
+        self.assertEqual(1, result.exit_code, result.output)
+        self.assertIn('native', output)
+        self.assertIn('not recorded', output)
+        self.assertIn('could not be loaded', output)
+        self.assertIn('CEDAR native profile does not exist', output)
+
+    def test_status_reports_an_unset_mode(self):
+        with tempfile.TemporaryDirectory() as home, \
+                use_context(InvocationContext(environment={'CEDAR_HOME': home})):
+            result = self.runner.invoke(env.app, ['status'])
+        self.assertEqual(0, result.exit_code, result.output)
+        self.assertIn('not set', result.output)
 
     def test_bootstrap_does_not_preload_one_surface_for_env_commands(self):
         with patch.object(ModeManager, 'current') as current, \

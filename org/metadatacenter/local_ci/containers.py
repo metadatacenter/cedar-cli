@@ -17,6 +17,8 @@ the container and out of it.
 
 Each `run:` step is one `docker exec`. Its environment travels in a file the step reads and deletes
 before it starts, so no value, a secret included, appears on a command line.
+
+The containers are arm64, as the registry's reasons say, and as every Mac that runs local CI is.
 """
 from __future__ import annotations
 
@@ -66,14 +68,15 @@ JOB_CONTAINER_KEYS = frozenset({"image", "env"})
 LABEL = "org.metadatacenter.local-ci"
 
 # Reads the NUL-separated NAME=VALUE entries of the file named by $1, deletes it, then runs the
-# rest of the command line with those variables exported.
+# rest of the command line with those variables exported. The step's PATH is among them and may name
+# no directory that holds rm, so `command -p` finds rm on the system's own.
 LOADER = """while IFS= read -r -d '' entry; do
   case "${entry%%=*}" in
     ''|[0-9]*|*[!A-Za-z0-9_]*) ;;
     *) export "$entry" ;;
   esac
 done < "$1"
-rm -f -- "$1"
+command -p rm -f -- "$1"
 shift
 exec "$@"
 """
@@ -169,11 +172,30 @@ def cleanup_active_containers() -> list[str]:
 atexit.register(cleanup_active_containers)
 
 
+def _sweep_when_cancelled(finished: threading.Event, received: list[int], reporter) -> None:
+    """Remove this process's containers as soon as the run is cancelled, and say so."""
+    while not _CANCELLED.wait(0.25):
+        if finished.is_set():
+            return
+    cleaned = cleanup_active_containers()
+    if cleaned and received and reporter is not None:
+        reporter(f"Interrupted ({signal.Signals(received[0]).name}); "
+                 f"stopped {len(cleaned)} container(s): {', '.join(cleaned)}")
+
+
 @contextmanager
 def cleanup_on_interrupt(*, reporter=None):
-    """Ensure SIGINT/SIGTERM and abnormal exits tear down active child containers cleanly."""
+    """Ensure SIGINT/SIGTERM and abnormal exits tear down active child containers cleanly.
+
+    A signal handler runs between two instructions of the main thread, which may hold the very lock
+    the removal needs. The handler therefore only asks for cancellation, and a thread that waits for
+    that removes the containers.
+    """
     global _HANDLER_DEPTH
     installed_handlers: dict[int, object] = {}
+    received: list[int] = []
+    finished = threading.Event()
+    sweeper = None
     is_main = threading.current_thread() is threading.main_thread()
 
     with _HANDLER_LOCK:
@@ -183,15 +205,13 @@ def cleanup_on_interrupt(*, reporter=None):
         outermost = _HANDLER_DEPTH == 1
 
     if outermost and is_main:
+        sweeper = threading.Thread(target=_sweep_when_cancelled, args=(finished, received, reporter),
+                                   name="local-ci-sweeper", daemon=True)
+        sweeper.start()
+
         def _handle(signum, _frame):
+            received.append(signum)
             request_cancellation()
-            cleaned = cleanup_active_containers()
-            if cleaned and reporter is not None:
-                try:
-                    sig_name = signal.Signals(signum).name
-                except ValueError:
-                    sig_name = str(signum)
-                reporter(f"Interrupted ({sig_name}); stopped {len(cleaned)} container(s): {', '.join(cleaned)}")
             if signum == signal.SIGINT:
                 raise KeyboardInterrupt()
             raise SystemExit(128 + signum)
@@ -205,6 +225,9 @@ def cleanup_on_interrupt(*, reporter=None):
     try:
         yield
     finally:
+        finished.set()
+        if sweeper is not None:
+            sweeper.join()
         # The registry is process-wide, and concurrent local CI runs (the npm release route's
         # packages, for one) each enter this context. A run that ends must not remove the
         # containers another run is still using: each job ends its own container, so only the
@@ -457,11 +480,14 @@ def start(*, name: str, image: str, kind: str, repository: str, commands: Path,
         arguments += ["--mount", f"type=image,source={runner_image},target={JOB_TOOL_CACHE},"
                                  f"image-subpath={RUNNER_TOOL_CACHE.lstrip('/')}"]
     arguments += ["--entrypoint", "tail", image, "-f", "/dev/null"]
-    if is_cancelled():
-        raise LocalCIError("local CI was cancelled")
     register_active_container(name, environment, runner=runner)
     try:
+        if is_cancelled():
+            raise LocalCIError("local CI was cancelled")
         docker(arguments, environment, runner=runner, timeout=1800)
+        if is_cancelled():
+            # The sweep may have looked for this container before Docker had made it.
+            raise LocalCIError("local CI was cancelled")
     except BaseException:
         container = Container(name, image, kind, where, "", environment, runner=runner)
         container.end("start was interrupted or failed")
@@ -490,7 +516,8 @@ def start(*, name: str, image: str, kind: str, repository: str, commands: Path,
         if made.returncode:
             raise LocalCIError(f"could not prepare the work directories in {image}: "
                                f"{(made.stderr or made.stdout).strip()}")
-    except LocalCIError:
+    except BaseException:
+        # An interrupt here would otherwise leave the idle container running with nobody to end it.
         container.end("it could not be prepared")
         raise
     return container

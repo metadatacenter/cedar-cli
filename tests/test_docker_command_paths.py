@@ -1,4 +1,7 @@
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from org.metadatacenter.util.Util import Util
@@ -192,6 +195,34 @@ class DockerCommandPathsTest(unittest.TestCase):
 
         command = execute.call_args.args[0][0]
         self.assertIn('nexus.example.org:5000/cedar/cedar-', command)
+
+    def test_images_are_removed_by_tag_and_only_an_untagged_one_by_its_id(self):
+        listing = ('registry.example/cedar/cedar-java 3.0.13 aaa\n'
+                   'registry.example/cedar/cedar-java 3.0.14 aaa\n'
+                   'registry.example/cedar/cedar-server <none> bbb\n'
+                   'registry.example/other/cedar-java 1.0 ccc\n')
+        with tempfile.TemporaryDirectory() as directory:
+            docker = Path(directory) / 'docker'
+            docker.write_text('#!/bin/sh\nif [ "$1" = images ]; then printf "%s" "$LISTING"; else '
+                              'printf "%s\\n" "$@" > "$REMOVED"; fi\n')
+            docker.chmod(0o755)
+            removed = Path(directory) / 'removed'
+            environment = {'PATH': f'{directory}:/usr/bin:/bin', 'LISTING': listing,
+                           'REMOVED': str(removed)}
+
+            def run(commands, **_kwargs):
+                completed = subprocess.run(['bash', '-c', commands[0]], env=environment,
+                                           capture_output=True, text=True, check=False)
+                return CommandOutput([], completed.returncode)
+
+            with patch('org.metadatacenter.worker.DockerWorker.Worker.execute_generic_shell_commands',
+                       side_effect=run), \
+                    patch.object(DockerImages, 'image_prefix', return_value='registry.example/cedar'), \
+                    patch.object(DockerImages, 'base_image_prefix', return_value='registry.example/cedar'):
+                self.assertEqual(0, DockerWorker.remove_images())
+            self.assertEqual(['rmi', 'bbb', 'registry.example/cedar/cedar-java:3.0.13',
+                              'registry.example/cedar/cedar-java:3.0.14'],
+                             removed.read_text().splitlines())
 
     @patch("org.metadatacenter.docker_support.state._clear_active_deployment")
     @patch('org.metadatacenter.worker.DockerWorker.Worker.execute_generic_shell_commands')

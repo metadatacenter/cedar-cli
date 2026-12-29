@@ -141,6 +141,42 @@ public class IndexingTest {
 }''')
         self.assertEqual([], self.names())
 
+    def test_only_a_mocked_search_client_excuses_the_suite(self):
+        """A suite can mock some other client and still talk to a real engine."""
+        for mocked, untagged in (
+                ('@Mock HttpClient http;', True),
+                ('HttpClient http = mock(HttpClient.class);', True),
+                ('@Mock private RestHighLevelClient client;', False),
+                ('@Mock(answer = X) OpenSearchAsyncClient client;', False)):
+            with self.subTest(mocked=mocked):
+                write(self.root, 'SearchTest', f'''import org.opensearch.client.RestHighLevelClient;
+import org.opensearch.client.opensearch.OpenSearchAsyncClient;
+public class SearchTest {{
+  {mocked}
+  Object engine = new RestHighLevelClient(null);
+  @Test void searches() {{}}
+}}''')
+                self.assertEqual(['SearchTest'] if untagged else [], self.names())
+
+    def test_a_comment_marker_inside_a_literal_hides_nothing_after_it(self):
+        for literal in ('"http://localhost"', '"/*"', "'\"'", '"""\n  // text\n  """'):
+            with self.subTest(literal=literal):
+                write(self.root, 'RoutesTest', f'''public class RoutesTest {{
+  Object url = {literal}; DropwizardAppExtension<Object> app = null;
+  @Test void answers() {{}}
+}}''')
+                self.assertEqual(['RoutesTest'], self.names())
+
+    def test_a_class_name_two_packages_reuse_ends_the_search_and_hides_neither(self):
+        """Parents are matched by simple name, so a reused one reads as a class that is its own ancestor."""
+        other = 'module/src/test/java/org/other'
+        write(self.root, 'RoutesTest', 'public class RoutesTest { DropwizardAppExtension<Object> app; }')
+        write(self.root, 'MiddleTest', 'public class MiddleTest extends RoutesTest { @Test void answers() {} }')
+        write(self.root, 'RoutesTest', 'public class RoutesTest extends MiddleTest { @Test void more() {} }', other)
+        write(self.root, 'SameTest', '''public class SameTest extends org.base.SameTest {
+  DropwizardAppExtension<Object> app; @Test void answers() {} }''')
+        self.assertTrue({'RoutesTest', 'SameTest'} <= set(self.names()), self.names())
+
     def test_constructed_search_client_needs_the_tag(self):
         write(self.root, 'SearchIT', '''import org.opensearch.client.RestHighLevelClient;
 public class SearchIT {

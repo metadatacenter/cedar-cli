@@ -1,3 +1,7 @@
+import contextlib
+import http.client
+import io
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +12,7 @@ from org.metadatacenter import release_train
 from org.metadatacenter.release_support.errors import ReleaseError
 from org.metadatacenter.release_support.follow_through import (
     BASELINES,
+    _cli_runner,
     baseline_count_changes,
     follow_through_steps,
     run_follow_through,
@@ -26,7 +31,8 @@ class Recorder:
         self.commands, self.git_calls = [], []
         self.codes = codes or {}
         self.refresh = refresh
-        self.status = iter([dirty_before, dirty_after])
+        self.status = iter([dirty_before, False, dirty_after, False])
+        self.head = self.remote = "a" * 40
 
     def run(self, arguments, capture=False):
         self.commands.append(arguments[0] if arguments[0] != "publish" else " ".join(arguments[:2]))
@@ -38,6 +44,22 @@ class Recorder:
         self.git_calls.append(arguments[0])
         if arguments[0] == "status":
             return f" M {BASELINES}" if next(self.status) else ""
+        if arguments[0] == "ls-remote":
+            return f"{self.remote}\trefs/heads/develop"
+        if arguments[0] == "rev-parse":
+            if arguments[1] == "--abbrev-ref":
+                return "develop"
+            return self.head if arguments[1] == "HEAD" else "d" * 40
+        if arguments[0] == "hash-object":
+            return "d" * 40
+        if arguments[0] == "commit":
+            self.head = "c" * 40
+        if arguments[0] == "show":
+            return "a" * 40
+        if arguments[0] == "diff":
+            return BASELINES
+        if arguments[0] == "push":
+            self.remote = self.head
         return ""
 
 
@@ -58,9 +80,10 @@ class Keycloak:
 
 def follow(recorder, start=None, keycloak=None):
     said = []
-    code = run_follow_through(Path("/home"), "2.9.35", follow_through_steps(3, 12), start=start,
-                              run=recorder.run, git=recorder.git, say=said.append,
-                              keycloak=keycloak or Keycloak())
+    with tempfile.TemporaryDirectory() as home:
+        code = run_follow_through(Path(home), "2.9.35", follow_through_steps(3, 12), start=start,
+                                  run=recorder.run, git=recorder.git, say=said.append,
+                                  keycloak=keycloak or Keycloak())
     return code, said
 
 
@@ -72,7 +95,8 @@ class FollowThroughTest(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual(["git", "publish components", "publish baselines", "check", "build",
                           "dev", "native", "native", "native", "build"], recorder.commands)
-        self.assertEqual(["status", "status", "commit", "push"], recorder.git_calls)
+        self.assertLess(recorder.git_calls.index("commit"), recorder.git_calls.index("push"))
+        self.assertEqual("ls-remote", recorder.git_calls[-1])
         self.assertEqual("Follow-through for 2.9.35 is complete", said[-1])
 
     def test_the_reactor_takes_the_jobs_and_workers_given(self):
@@ -174,6 +198,14 @@ class KeycloakWaitTest(unittest.TestCase):
             self.assertTrue(wait.ready())
         self.assertEqual(2.0, now[0])
 
+    def test_a_realm_that_drops_the_connection_has_not_answered(self):
+        from org.metadatacenter.release_support.follow_through import KeycloakWait
+        for error in (http.client.RemoteDisconnected("closed"), http.client.BadStatusLine("?"),
+                      ConnectionRefusedError()):
+            with self.subTest(error=type(error).__name__), \
+                    patch("urllib.request.urlopen", side_effect=error):
+                self.assertFalse(KeycloakWait()._realm_answers())
+
 
 class BaselineStepTest(unittest.TestCase):
 
@@ -197,6 +229,16 @@ class BaselineStepTest(unittest.TestCase):
         recorder = Recorder(dirty_after=False)
         self.assertEqual(0, follow(recorder, start="baselines")[0])
         self.assertNotIn("commit", recorder.git_calls)
+
+    def test_a_captured_command_shows_its_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cli = Path(directory) / "cedar-cli" / "cli.sh"
+            cli.parent.mkdir()
+            cli.write_text("echo listed; echo refused >&2; exit 3\n")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                self.assertEqual((3, "listed\n"), _cli_runner(directory)(["publish"], capture=True))
+        self.assertEqual(("listed\n", "refused\n"), (stdout.getvalue(), stderr.getvalue()))
 
     def test_only_moved_counts_are_reported(self):
         self.assertEqual([], baseline_count_changes(REFRESHED))

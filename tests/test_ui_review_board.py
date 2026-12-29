@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -8,8 +9,11 @@ import tempfile
 import threading
 import time
 import unittest
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 from typer.testing import CliRunner
@@ -451,6 +455,136 @@ class BoardContentTest(unittest.TestCase):
                 board.record_answer(self.reports, bad)
 
 
+    def test_an_unreadable_store_is_never_written_over(self):
+        """It holds a person's answers, which starting from an empty store would destroy."""
+        self.decision_capture('shown')
+        [screen] = [s for c in board.screens(self.reports, 'chromium') for s in c['screens']]
+        note = {'capture': 'shown', 'state': 'empty', 'evidenceId': screen['evidenceId'], 'status': 'inspected', 'note': ''}
+        answer = {'id': 'decision/icons', 'status': 'deferred'}
+        for name, record, body in (('answers.json', board.record_answer, answer), ('screen-notes.json', board.record_screen_note, note)):
+            path = self.reports / 'ui-review-board' / name
+            for damaged in ('{"issues": {"designer-0001": {"title": "Kept"}', '[]', '{"issues": [], "notes": []}', '\x00'):
+                with self.subTest(name=name, damaged=damaged):
+                    path.write_text(damaged)
+                    with self.assertRaisesRegex(ValueError, 'Nothing was recorded, because .*' + name):
+                        record(self.reports, body)
+                    self.assertEqual(damaged, path.read_text())
+            path.unlink()
+            record(self.reports, body)
+
+    def test_a_write_keeps_what_the_board_does_not_know(self):
+        path = self.reports / 'ui-review-board/answers.json'
+        write(path, {'issues': {}, 'links': {}, 'later': {'kept': True}})
+        board.record_answer(self.reports, {'id': 'decision/icons', 'status': 'deferred'})
+        self.assertEqual({'kept': True}, read_json(path)['later'])
+
+    def test_image_links_are_quoted(self):
+        name = 'a b&c#d%20é?.png'
+        directory = self.reports / 'ui-review/20261115-designer-pilot'
+        (directory / name).write_bytes(b'png')
+        write(directory / 'review.json', {'findings': [{'id': 'D-01', 'title': 'Named oddly', 'evidence': [name]}]})
+        [item] = board.run_contents(self.reports, 'single/20261115-designer-pilot')['items']
+        url = urlparse(item['images'][0]['src'])
+        self.assertEqual(('/image', '', ['ui-review/20261115-designer-pilot/' + name]), (url.path, url.fragment, parse_qs(url.query)['path']))
+
+    def test_evidence_outside_the_reports_is_left_out(self):
+        directory = self.reports / 'ui-review/20261115-designer-pilot'
+        outside = Path(self.temporary.name) / 'outside.png'
+        outside.write_bytes(b'png')
+        (directory / 'linked.png').symlink_to(outside)
+        write(directory / 'review.json', {'findings': [
+            {'id': 'D-01', 'title': 'Cites others', 'evidence': [str(outside), 'linked.png', '../../../outside.png', 'empty.png']}]})
+        [item] = board.run_contents(self.reports, 'single/20261115-designer-pilot')['items']
+        self.assertEqual(['empty.png'], [image['label'] for image in item['images']])
+
+    def test_a_step_that_names_only_its_screen_is_shown_or_explained(self):
+        """A decision from another machine names a screen, whose image is not synchronized."""
+        write(self.reports / 'ui-review-board/decisions.json', {'decisions': [
+            {'slug': 'cues', 'title': 'Cues', 'summary': 'Keep?', 'background': 'Rows open.', 'options': [{'label': 'A'}, {'label': 'B'}],
+             'steps': [{'title': 'Empty', 'caption': 'Nothing opened.', 'screen': {'app': 'designer', 'profile': 'chromium', 'state': 'empty'}}]}]})
+        [decision] = board.decisions(self.reports)
+        self.assertEqual([], decision['images'])
+        self.assertEqual(['Empty: No complete verified capture on this machine; screenshots are not synchronized.'], decision['problems'])
+        self.decision_capture('current')
+        [decision] = board.decisions(self.reports)
+        self.assertIn('/current/screen.png', decision['images'][0]['src'])
+
+    def test_malformed_captures_do_not_hide_the_others(self):
+        self.decision_capture('good')
+        for name, states in (('null', None), ('text', ['empty']), ('unnamed', [{'screenshot': 'a.png'}]), ('list', {'id': 'empty'})):
+            write(self.reports / 'ui-review' / name / 'capture.json', {'app': 'designer', 'states': states})
+        self.decision_capture('unusual')
+        capture = read_json(self.reports / 'ui-review/unusual/capture.json')
+        capture['states'][0].update(viewport=['<b>'], screenshot='screen.png')
+        write(self.reports / 'ui-review/unusual/capture.json', capture)
+        write(self.reports / 'ui-review/unusual/coverage.json', {'scenarios': [{'id': 'empty', 'capture': 'captured', 'width': '<b>'}]})
+        ids = {c['id'] for c in board.discover_captures(self.reports)}
+        self.assertTrue({'good', 'unusual'} <= ids and not ids & {'null', 'text', 'unnamed', 'list'}, ids)
+        [shown] = board.screens(self.reports, 'chromium', ['unusual'])
+        self.assertEqual((None, None), tuple(shown['screens'][0][key] for key in ('width', 'viewport')))
+        self.assertEqual({'unspecified'}, {width for row in shown['coverageRows'] for width in row['widths']})
+
+    def test_captures_are_ordered_across_the_repeated_autumn_hour(self):
+        """Clocks return from 2 to 1 o'clock at 09:00 UTC, so local time shows the later capture as earlier."""
+        self.decision_capture('later')
+        self.decision_capture('earlier')
+        os.utime(self.reports / 'ui-review/earlier/capture.json', (1793523000, 1793523000))  # 01:50 PDT.
+        os.utime(self.reports / 'ui-review/later/capture.json', (1793524200, 1793524200))    # 01:10 PST.
+        zone = os.environ.get('TZ')
+        try:
+            os.environ['TZ'] = 'America/Los_Angeles'
+            time.tzset()
+            found = {c['id']: c['updated'] for c in board.discover_captures(self.reports) if c['id'] in ('later', 'earlier')}
+        finally:
+            os.environ.pop('TZ') if zone is None else os.environ.update(TZ=zone)
+            time.tzset()
+        self.assertEqual({'later': '2026-11-01T01:10:00', 'earlier': '2026-11-01T01:50:00'}, found)
+        self.assertEqual(['later', 'earlier'], list(found))
+
+    def test_captures_are_read_once_and_an_unchanged_image_is_hashed_once(self):
+        directory = self.decision_capture('current')
+        capture = read_json(directory / 'capture.json')
+        capture.pop('files')
+        write(directory / 'capture.json', capture)
+        board._digest.cache_clear()
+        with patch.object(board, 'discover_captures', wraps=board.discover_captures) as discover:
+            first = board.screens(self.reports, 'chromium')
+        self.assertEqual(1, discover.call_count)
+        hashed = board._digest.cache_info().misses
+        self.assertEqual(first, board.screens(self.reports, 'chromium'))
+        self.assertEqual(hashed, board._digest.cache_info().misses)
+        (directory / 'screen.png').write_bytes(b'changed')
+        self.assertEqual(hashlib.sha256(b'changed').hexdigest(), board.screens(self.reports, 'chromium')[0]['screens'][0]['imageSha256'])
+
+    def test_recording_an_answer_compares_no_findings(self):
+        board.record_answer(self.reports, {'id': 'coordinated/designer-run/A-F1', 'status': 'needs-fix'})
+        with patch.object(board, '_suggest', side_effect=AssertionError('compared the findings')):
+            board.record_answer(self.reports, {'id': 'coordinated/designer-run/A-F2', 'status': 'deferred'})
+            board.record_answer(self.reports, {'id': 'coordinated/designer-run/state/type-text', 'status': 'approved'})
+
+
+class SharedTest(unittest.TestCase):
+    def test_callers_share_a_running_operation_and_its_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+        release, calls = threading.Event(), []
+
+        def operation():
+            calls.append(None)
+            release.wait(10)
+            if len(calls) == 1:
+                raise OSError('unreachable')
+            return len(calls)
+        shared = board.Shared(operation)
+        with ThreadPoolExecutor(3) as pool:
+            futures = [pool.submit(shared) for _ in range(3)]
+            while sum(f.running() for f in futures) < 3 or shared.running is None:
+                time.sleep(0.01)
+            time.sleep(0.05)
+            release.set()
+            self.assertEqual(['unreachable'] * 3, [str(f.exception(10)) for f in futures])
+        self.assertEqual(2, shared(), 'a later caller runs it again')
+
+
 class BoardServerTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -480,11 +614,10 @@ class BoardServerTest(unittest.TestCase):
         return caught.exception.code
 
     def test_a_custom_report_root_does_not_exchange_history(self):
-        request = Request(self.base + '/api/test-sync', data=b'', method='POST')
+        request = Request(self.base + '/api/test-sync', data=b'', method='POST', headers={'Content-Type': 'application/json'})
         self.assertEqual(404, self.status(lambda: urlopen(request)))
 
     def test_refresh_exchanges_shared_history_and_returns_its_status(self):
-        from unittest.mock import patch
         home = Path(self.temporary.name) / 'estate'
         (home / '.cedar/reports').mkdir(parents=True)
         calls = []
@@ -496,7 +629,7 @@ class BoardServerTest(unittest.TestCase):
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 base = f'http://127.0.0.1:{server.server_address[1]}'
-                with urlopen(Request(base + '/api/test-sync', data=b'', method='POST')) as response:
+                with urlopen(Request(base + '/api/test-sync', data=b'', method='POST', headers={'Origin': base})) as response:
                     self.assertEqual({'lastSuccess': '2026-12-02T20:00:00+00:00', 'error': None}, json.loads(response.read()))
                 foreign = Request(base + '/api/test-sync', data=b'', method='POST', headers={'Origin': 'https://example.test'})
                 self.assertEqual(403, self.status(lambda: urlopen(foreign)))
@@ -514,34 +647,40 @@ class BoardServerTest(unittest.TestCase):
         self.assertEqual((200, 'image/png', b'png'), (code, kind, body))
 
     def test_test_history_machine_filter_applies_to_counts_and_observations(self):
-        from org.metadatacenter.test_monitor import make_run
+        from org.metadatacenter.test_monitor import inventory, make_run
+        from org.metadatacenter.test_history_view import browser_index, browser_row, browser_run
         directory = self.reports/'test-monitor/runs'
         directory.mkdir(parents=True)
         for identifier, label, status, day in [('a','Laptop','failed','01'),('b','Desk','passed','02')]:
             run = make_run(identifier,'cedar-workspace','2026-11-'+day,
                            [{'name':'edit','suite':'Vitest','status':status}],
-                           machine={'id':identifier,'label':label},origin='CLI',outcome=status)
+                           machine={'id':identifier,'label':label},origin='CLI',outcome=status,
+                           diagnostic='diagnostic-' + identifier)
             (directory/(identifier+'.json')).write_text(json.dumps(run))
-        combined = json.loads(self.get('/api/tests')[2])
-        self.assertEqual(2, len(combined['runs']))
-        self.assertEqual(1, combined['categories'][0]['known'])
-        filtered = json.loads(self.get('/api/tests?machine=a')[2])
+        home = self.reports.parent.parent
+        combined = json.loads(self.get('/api/test-history?current=1')[2])
+        self.assertNotIn('tests', combined['data'])
+        self.assertNotIn('runs', combined['data'])
+        self.assertEqual(2, combined['data']['runCount'])
+        self.assertEqual(1, combined['data']['categories'][0]['known'])
+        filtered = json.loads(json.dumps(inventory(home, self.reports, self.reports/'local-ci', 'a')))
         self.assertEqual(1, len(filtered['runs']))
         self.assertEqual({'failed':1}, filtered['categories'][0]['counts'])
         self.assertEqual('Laptop', filtered['tests'][0]['latest']['machine']['label'])
         self.assertEqual(2, len(filtered['machines']))
-        compact = json.loads(self.get('/api/tests?compact=1&machine=a')[2])
-        self.assertEqual('cedar-test-inventory-v1', compact['encoding'])
-        self.assertEqual(filtered['categories'], compact['inventory']['categories'])
-        history = compact['inventory']['tests'][0]['history']
-        observation = dict(zip(compact['schemas'][history[0][0]], history[0][1]))
-        self.assertEqual('Laptop', compact['values'][observation['machine']]['label'])
-        self.assertEqual(len(filtered['tests'][0]['history']), len(history))
         index = json.loads(self.get('/api/test-history?machine=a')[2])
-        self.assertEqual(filtered['categories'], index['data']['categories'])
-        self.assertEqual(filtered['runs'], index['data']['runs'])
-        self.assertNotIn('history', index['data']['tests'][0])
-        identifier = index['data']['tests'][0]['id']
+        self.assertEqual(browser_index(filtered), index['data'])
+        rows = json.loads(self.get('/api/test-rows?version=' + index['version'] + '&view=attention')[2])
+        self.assertEqual([browser_row(filtered['tests'][0])], rows['rows'])
+        self.assertEqual({'historical': 0, 'failed': 1, 'passing': 0, 'other': 0}, rows['attention'])
+        self.assertNotIn('history', rows['rows'][0])
+        runs = json.loads(self.get('/api/test-runs?version=' + index['version'])[2])
+        self.assertEqual([browser_run(filtered['runs'][0])], runs['runs'])
+        self.assertNotIn('diagnostic', runs['runs'][0])
+        run_detail = json.loads(self.get('/api/test-run?version=' + index['version'] + '&id=a')[2])
+        self.assertEqual(filtered['runs'][0], run_detail)
+        self.assertEqual('diagnostic-a', run_detail['diagnostic'])
+        identifier = rows['rows'][0]['id']
         detail = json.loads(self.get('/api/test-evidence?version=' + index['version'] + '&id=' + identifier)[2])
         self.assertEqual(filtered['tests'][0], detail)
         unchanged = json.loads(self.get('/api/test-history?machine=a&version=' + index['version'])[2])
@@ -549,6 +688,13 @@ class BoardServerTest(unittest.TestCase):
         self.assertNotIn('data', unchanged)
         self.assertEqual(index, json.loads(self.get('/api/test-history?machine=a&current=1')[2]))
         self.assertEqual(409, self.status(lambda: self.get('/api/test-evidence?version=expired&id=' + identifier)))
+        self.assertEqual(409, self.status(lambda: self.get('/api/test-rows?version=expired')))
+        self.assertEqual(409, self.status(lambda: self.get('/api/test-runs?version=expired')))
+        self.assertEqual(409, self.status(lambda: self.get('/api/test-run?version=expired&id=a')))
+        self.assertEqual(400, self.status(lambda: self.get('/api/test-rows?version=' + index['version'] + '&view=bogus')))
+        self.assertEqual(400, self.status(lambda: self.get('/api/test-rows?version=' + index['version'] + '&page=-1')))
+        self.assertEqual(400, self.status(lambda: self.get('/api/test-run?version=' + index['version'] + '&id=absent')))
+        self.assertEqual(index['version'], json.loads(self.get('/api/test-history?machine=a')[2])['version'])
         import gzip
         request = Request(self.base + '/api/test-history?machine=a', headers={'Accept-Encoding': 'gzip'})
         with urlopen(request) as response:
@@ -563,6 +709,69 @@ class BoardServerTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(404, self.status(lambda: self.get(path)))
         self.assertEqual(400, self.status(lambda: self.get('/api/run?id=coordinated/../..')))
+
+    def exchange(self, method, path, headers, body=b''):
+        """One request with exactly these headers, since urllib would supply some of its own."""
+        connection = HTTPConnection('127.0.0.1', self.server.server_address[1], timeout=10)
+        try:
+            connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            for name, value in headers.items():
+                connection.putheader(name, value)
+            connection.endheaders(body)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def test_answers_only_requests_addressed_to_this_machine(self):
+        """A foreign page can resolve its own name to this address, and would then read the reports as its own."""
+        port = self.server.server_address[1]
+        for host in (f'127.0.0.1:{port}', f'localhost:{port}', f'[::1]:{port}', 'LOCALHOST', 'localhost'):
+            self.assertEqual(200, self.exchange('GET', '/api/index', {'Host': host})[0], host)
+        for headers in ({'Host': f'attacker.example:{port}'}, {'Host': 'localhost.attacker.example'}, {'Host': '[::1'}, {'Host': ''}, {}):
+            for path in ('/', '/api/index', '/image?path=ui-review/20261115-designer-pilot/empty.png'):
+                self.assertEqual(403, self.exchange('GET', path, headers)[0], (headers, path))
+        foreign = f'attacker.example:{port}'
+        body = json.dumps({'id': 'decision/icons', 'status': 'deferred'}).encode()
+        self.assertEqual(403, self.exchange('POST', '/api/answer', {
+            'Host': foreign, 'Origin': 'http://' + foreign, 'Content-Type': 'application/json', 'Content-Length': str(len(body))}, body)[0])
+        self.assertEqual({}, board.answers(self.reports)['issues'])
+
+    def test_a_write_comes_from_this_board_or_says_that_it_is_json(self):
+        port = self.server.server_address[1]
+        body = json.dumps({'id': 'decision/icons', 'status': 'deferred'}).encode()
+        def send(**headers):
+            return self.exchange('POST', '/api/answer', {'Host': f'localhost:{port}', 'Content-Length': str(len(body)),
+                                 **{name.replace('_', '-'): value for name, value in headers.items()}}, body)[0]
+        for refused in ({}, {'Content_Type': 'text/plain'}, {'Content_Type': 'application/x-www-form-urlencoded'}, {'Origin': 'null'},
+                        {'Origin': f'http://localhost:{port + 1}', 'Content_Type': 'application/json'},
+                        {'Origin': f'https://localhost:{port}', 'Content_Type': 'application/json'},
+                        {'Origin': f'http://127.0.0.1:{port}', 'Content_Type': 'application/json'}):
+            self.assertEqual(403, send(**refused), refused)
+        self.assertEqual({}, board.answers(self.reports)['issues'])
+        for accepted in ({'Content_Type': 'application/json; charset=utf-8'}, {'Origin': f'http://localhost:{port}'}):
+            self.assertEqual(200, send(**accepted), accepted)
+
+    def test_a_malformed_request_gets_an_answer(self):
+        host = {'Host': 'localhost', 'Content-Type': 'application/json'}
+        for length, body in (('-1', b''), ('many', b''), (str(board.BODY_LIMIT + 1), b''), ('2', b'[]'), ('4', b'null'), ('1', b'{'), ('2', b'\xff\xfe')):
+            for path in ('/api/answer', '/api/screen-note'):
+                code, answer = self.exchange('POST', path, {**host, 'Content-Length': length}, body)
+                self.assertEqual(400, code, (length, body))
+                self.assertTrue(json.loads(answer)['error'])
+
+    def test_an_unexpected_failure_is_reported_as_json(self):
+        with patch.object(board, 'discover_runs', side_effect=AttributeError('no such field')):
+            code, answer = self.exchange('GET', '/api/index', {'Host': 'localhost'})
+        self.assertEqual((500, {'error': 'AttributeError: no such field'}), (code, json.loads(answer)))
+        with patch.object(board, 'record_answer', side_effect=OSError('No space left')):
+            code, answer = self.exchange('POST', '/api/answer', {'Host': 'localhost', 'Content-Type': 'application/json', 'Content-Length': '2'}, b'{}')
+        self.assertEqual((500, {'error': 'OSError: No space left'}), (code, json.loads(answer)))
+
+    def test_an_unknown_test_is_not_a_changed_snapshot(self):
+        version = json.loads(self.get('/api/test-history?current=1')[2])['version']
+        self.assertEqual(400, self.status(lambda: self.get('/api/test-evidence?id=absent&version=' + version)))
+        self.assertEqual(version, json.loads(self.get('/api/test-history')[2])['version'])
 
     def test_records_answers_only_from_the_board(self):
         self.assertEqual(403, self.status(lambda: self.post({'id': 'decision/icons', 'status': 'deferred'}, 'https://example.org')))
@@ -595,11 +804,21 @@ class DroppedConnectionTest(unittest.TestCase):
                     handler = handler_class.__new__(handler_class)
                     handler.path, handler.request_version = '/api/index', 'HTTP/1.1'
                     handler.requestline = 'GET /api/index HTTP/1.1'
+                    handler.headers = {'Host': 'localhost'}
                     handler.wfile, handler.close_connection = ClosedConnection(error), False
                     handler.do_GET()
                     # One failed write, and no second attempt to send the client an error.
                     self.assertEqual(1, handler.wfile.writes)
                     self.assertTrue(handler.close_connection)
+
+
+class PageTest(unittest.TestCase):
+    def test_the_page_names_and_orders_the_applications_as_the_server_does(self):
+        page = board.PAGE.read_text(encoding='utf-8')
+        order = re.search(r"\bAPPS=\[([^\]]*)\]", page).group(1)
+        names = re.search(r"function appName\(a\)\{return \{([^}]*)\}", page).group(1)
+        self.assertEqual(list(board.APP_NAMES), re.findall(r"'([^']+)'", order))
+        self.assertEqual(board.APP_NAMES, dict(re.findall(r"'?([\w-]+)'?:'([^']+)'", names)))
 
 
 class BoardCommandTest(unittest.TestCase):

@@ -116,6 +116,28 @@ class ProdSanityTest(unittest.TestCase):
             leftovers = list(Path(temp_dir).rglob(".*.cedarcli.tmp"))
             self.assertEqual([], leftovers)
 
+    def test_a_failed_write_changes_no_payload_and_leaves_no_temporary_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.create_frontend_payloads(temp_dir)
+            write_text, written = Path.write_text, []
+
+            def full_disk(path, content, *args, **kwargs):
+                written.append(path)
+                if len(written) == 2:
+                    write_text(path, content[:10])
+                    raise OSError(28, "No space left on device")
+                return write_text(path, content, *args, **kwargs)
+
+            with patch.object(Util, "cedar_home", temp_dir), \
+                    patch.dict(os.environ, {"CEDAR_HOST": "staging.example.org"}):
+                with patch.object(Path, "write_text", full_disk), self.assertRaises(OSError):
+                    ProdWorker.configure_frontends()
+                payload_files = ProdWorker.frontend_payload_files()
+
+            self.assertEqual([], list(Path(temp_dir).rglob("*.tmp")))
+            for _, path in payload_files:
+                self.assertIn('cedarDomain:"metadatacenter.org"', path.read_text())
+
     def test_configure_frontends_refuses_a_bundle_without_a_compiled_domain(self):
         """The guard the hand `sed` could not have: a bundle that matches nothing must fail loudly."""
         with tempfile.TemporaryDirectory() as temp_dir:

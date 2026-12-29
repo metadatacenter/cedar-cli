@@ -43,7 +43,9 @@ import tarfile
 import threading
 from pathlib import Path
 
+from org.metadatacenter import npm_install
 from org.metadatacenter.npm_package import NpmPackageError, pack_and_inspect
+from org.metadatacenter.util import atomic_file
 
 # Beside the checkouts rather than inside one, because it belongs to no repository. The name is
 # hidden so it does not read as a sibling to anything that scans $CEDAR_HOME for repositories.
@@ -79,15 +81,16 @@ def install_commands(commands):
     npm ci installs the lock and refuses a package.json that disagrees with it, which a rewritten
     dependency always does. The copy's lock is discarded with the copy, so nothing is lost.
 
-    Done on tokens rather than by pattern, because the commands here are not all `npm ci`:
+    Only the subcommand is replaced, because the commands here are not all `npm ci`:
     `npm --prefix visual ci` carries a flag and its value in between, and `npm run ci` would be a
     script of that name rather than the subcommand.
     """
     rewritten = []
     for command in commands:
         tokens = command.split()
-        if tokens[:1] == ["npm"] and "ci" in tokens and "run" not in tokens:
-            tokens[tokens.index("ci")] = "install"
+        index = npm_install.subcommand_index(tokens)
+        if index is not None and tokens[index] in ("ci", "clean-install"):
+            tokens[index] = "install"
             command = " ".join(tokens)
         rewritten.append(command)
     return rewritten
@@ -120,6 +123,9 @@ class _Build:
         # References waiting for their producers: (name, digest, producers).
         self.deferred = []
         self.lock = threading.Lock()
+        # What reactor_results.tooling() found, computed by whichever task asks first.
+        self.tooling = None
+        self.tooling_lock = threading.Lock()
 
 
 def _available(cedar_home):
@@ -160,17 +166,27 @@ def _build(cedar_home):
 
 
 def _state(cedar_home):
+    """The packages a consumer may resolve and the producers still to come, as they stand now.
+
+    Copies, because the build's other tasks go on publishing while the caller reads them.
+    """
     build = _build(cedar_home)
     if build is not None:
-        return build.available, build.pending
+        with build.lock:
+            return dict(build.available), set(build.pending)
     return _available(cedar_home), set()
 
 
 def runtime_selection(cedar_home):
     """Snapshot this build's exact packages, never another concurrent build's refs."""
     build = _build(cedar_home)
-    available, pending = _state(cedar_home)
-    if pending or (build is not None and (build.unverified or build.deferred)):
+    if build is None:
+        available, unfinished = _available(cedar_home), False
+    else:
+        with build.lock:
+            available = dict(build.available)
+            unfinished = bool(build.pending or build.unverified or build.deferred)
+    if unfinished:
         raise ReactorError("Cannot activate an unfinished reactor build")
     return {name: path.stem for name, path in available.items()}
 
@@ -179,18 +195,10 @@ def activate_runtime(cedar_home, selection):
     """Record a successful full build for subsequent local frontend starts."""
     root = store_root(cedar_home)
     root.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='runtime-', suffix='.json', dir=root)
-    try:
-        with os.fdopen(fd, 'w') as stream:
-            value = {'packages': selection}
-            if getattr(selection, 'evidence', None):
-                value['build'] = selection.evidence
-            json.dump(value, stream, sort_keys=True)
-            stream.write('\n')
-        os.replace(temporary, root / 'runtime.json')
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    value = {'packages': selection}
+    if getattr(selection, 'evidence', None):
+        value['build'] = selection.evidence
+    atomic_file.write_json(root / 'runtime.json', value, sort_keys=True)
 
 
 def session_for_plan(cedar_home, plan):
@@ -229,6 +237,17 @@ def stamp(package: dict, source) -> dict:
     return {**package, BUILD_STAMP: {"sourceCommit": revision, "sourceDirty": dirty, "sourceSha256": content}}
 
 
+def _unpacked(output, package):
+    """A copytree filter for what npm never packs from a package's root.
+
+    The design tokens publish their checkout's root, where the installed dependencies are most of
+    the tree. npm packs those only for a package that bundles them.
+    """
+    bundles = package.get("bundleDependencies") or package.get("bundledDependencies")
+    skipped = {".git"} if bundles else {".git", "node_modules"}
+    return lambda directory, names: skipped.intersection(names) if Path(directory) == output else ()
+
+
 def publish(repo, build_root, cedar_home, environment=None, *, provisional=False, source=None) -> str | None:
     """Pack verified output and atomically advertise its immutable artifact.
 
@@ -264,7 +283,7 @@ def publish(repo, build_root, cedar_home, environment=None, *, provisional=False
             scratch = Path(temporary)
             if stamped_by is not None:
                 copy = scratch / "package"
-                shutil.copytree(output, copy, symlinks=True)
+                shutil.copytree(output, copy, symlinks=True, ignore=_unpacked(output, package))
                 (copy / "package.json").write_text(
                     json.dumps(stamp(package, stamped_by), indent=2) + "\n", encoding="utf-8")
                 output = copy
@@ -340,10 +359,7 @@ def selected_digest(repo, cedar_home) -> str | None:
 
 
 def _advertise(store, name, digest):
-    with tempfile.TemporaryDirectory(prefix="ref-", dir=store) as temporary:
-        ref = Path(temporary) / "reference.json"
-        ref.write_text(json.dumps({"sha256": digest}) + "\n")
-        os.replace(ref, store / "refs" / f"{name}.json")
+    atomic_file.write_json(store / "refs" / f"{name}.json", {"sha256": digest})
 
 
 def _advertise_settled(build, store):
@@ -380,6 +396,20 @@ def _deny_install_scripts(package, spec, manifest):
     policy[spec] = False
 
 
+def manifests(root) -> list[Path]:
+    """Every package.json under `root`, leaving out installed dependencies and build output.
+
+    The excluded names count only beneath `root`. A workspace that itself sits under a directory
+    called `dist` still has all its manifests.
+    """
+    found = []
+    for directory, children, files in os.walk(root):
+        children[:] = [name for name in children if name not in SKIPPED_DIRECTORIES]
+        if "package.json" in files:
+            found.append(Path(directory) / "package.json")
+    return sorted(found)
+
+
 def resolve(build_root, cedar_home) -> list[str]:
     """Point every dependency the store holds at the store, in this copy only.
 
@@ -393,9 +423,7 @@ def resolve(build_root, cedar_home) -> list[str]:
         return []
     notes = []
     resolved = set()
-    for manifest in sorted(Path(build_root).rglob("package.json")):
-        if SKIPPED_DIRECTORIES & set(manifest.parts):
-            continue
+    for manifest in manifests(build_root):
         try:
             package = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
@@ -436,7 +464,6 @@ def resolve(build_root, cedar_home) -> list[str]:
                 notes.append(f"{manifest.parent.name}/{key} -> {target.name}")
         if rewritten:
             manifest.write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8")
-    build = _build(cedar_home)
     if build is not None:
         # What this copy's package, if it publishes one, waits on before it is advertised.
         with build.lock:
@@ -478,7 +505,6 @@ def prepare_checks(repo, build_root, cedar_home, environment, commands):
         files, digest = java_defaults_sources(cedar_home)
         target = Path(build_root) / 'cedar-artifact-library' / JAVA_DEFAULTS_CORE
         if target.exists():
-            import shutil
             shutil.rmtree(target)
         for name, content in files.items():
             path = target / name
@@ -486,7 +512,7 @@ def prepare_checks(repo, build_root, cedar_home, environment, commands):
             path.write_bytes(content)
         return [{'kind': 'java-defaults-source', 'repository': 'cedar-artifact-library',
                  'path': JAVA_DEFAULTS_CORE, 'sha256': digest}]
-    if repo.name != 'cedar-embeddable-designer' or 'npm run test:ci' not in commands:
+    if repo.name != 'cedar-embeddable-designer' or not any(cmd in commands for cmd in ('npm run test:ci', 'npm run test:ci:prebuilt')):
         return []
     available, pending = _state(cedar_home)
     inputs = []
@@ -498,8 +524,8 @@ def prepare_checks(repo, build_root, cedar_home, environment, commands):
         artifact = available[name]
         if hashlib.sha256(artifact.read_bytes()).hexdigest() != artifact.stem:
             raise ReactorError(f'Corrupt integration artifact: {artifact}')
-        # Keep test bundles outside the source tree: Tailwind scans local JavaScript
-        # and would otherwise compile sibling-only classes into the designer.
+        # Keep test bundles outside the source tree, so a sibling's bundle never
+        # becomes one of the designer's build inputs.
         target = Path(build_root).parent / '.reactor-checks' / (name + '.js')
         target.parent.mkdir(exist_ok=True)
         with tarfile.open(artifact) as archive:

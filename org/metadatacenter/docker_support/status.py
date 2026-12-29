@@ -5,6 +5,7 @@ from org.metadatacenter.model.DockerDeploymentMode import DockerDeploymentMode
 from org.metadatacenter.util.DockerImages import DockerImages
 from org.metadatacenter.util.Util import Util
 from rich import box
+from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 import os
@@ -72,9 +73,11 @@ def _container_image_status(stack_name, service, container, environment):
     version = environment.get('CEDAR_DOCKER_VERSION') if environment else None
     if not version:
         return 'unknown', None
-    image_name = _images_component._train_image_names(stack_name, (service,))[0]
+    names = _images_component._train_image_names(stack_name, (service,))
+    if not names:
+        return 'outside train', None
     try:
-        expected = DockerImages.reference(image_name, version, environment)
+        expected = DockerImages.reference(names[0], version, environment)
     except ValueError as error:
         return 'unknown', f'could not determine the expected image: {error}'
     actual = (container.get('Config') or {}).get('Image')
@@ -242,7 +245,7 @@ def status(mode=DockerDeploymentMode.FULL):
         environment['CEDAR_DOCKER_VERSION'] = active_train
     if environment_errors:
         for error in environment_errors:
-            _output_component.console.print(f'[red]❌ {error}[/red]')
+            _output_component.console.print(f'[red]❌ {escape(str(error))}[/red]')
         return False
 
     snapshot = _container_snapshot(
@@ -264,7 +267,7 @@ def status(mode=DockerDeploymentMode.FULL):
     acceptance_errors = _acceptance_component._acceptance_errors(mode)
     if acceptance_errors:
         for error in acceptance_errors:
-            _output_component.console.print(f'[red]WARNING  {error}[/red]')
+            _output_component.console.print(f'[red]WARNING  {escape(str(error))}[/red]')
         _output_component.console.print(
             f"[red]Summary  {snapshot['healthy']}/{snapshot['expected']} containers ready"
             f"  •  acceptance failed  •  image set {image_set}[/red]"

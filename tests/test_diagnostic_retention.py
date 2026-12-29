@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from org.metadatacenter.build_diagnostics import retain_failure, prune_failures
 
 class DiagnosticRetentionTest(unittest.TestCase):
@@ -35,6 +36,38 @@ class DiagnosticRetentionTest(unittest.TestCase):
             self.assertIn('browser/test-results/.playwright-artifacts-0/traces/passed.trace',
                           record['omittedForSize'])
             self.assertIn('coverage/report.json', record['omittedForSize'])
+
+    def test_a_file_that_goes_away_costs_only_itself(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory); work = home / 'work'
+            for name in ('a.xml', 'b.xml', 'c.xml'):
+                path = work / 'test-reports' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+            copy = shutil.copyfile
+
+            def vanish(source, target):
+                if source.name == 'b.xml':
+                    Path(target).write_text('part of it')
+                    raise FileNotFoundError(2, 'No such file or directory')
+                return copy(source, target)
+            with patch('org.metadatacenter.build_diagnostics.shutil.copyfile', side_effect=vanish):
+                bundle = retain_failure(work, home, scope=home)
+            record = json.loads((bundle / 'manifest.json').read_text())
+            self.assertEqual(['test-reports/a.xml', 'test-reports/c.xml'], record['files'])
+            self.assertEqual([{'path': 'test-reports/b.xml', 'error': 'No such file or directory'}],
+                             record['unreadable'])
+            self.assertFalse((bundle / 'test-reports/b.xml').exists())
+            self.assertEqual(1, len(prune_failures(home)))
+
+    def test_a_manifest_that_is_not_an_object_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / '.cedar/build-reports/failures/20260101T000000Z-12345678'
+            bundle.mkdir(parents=True)
+            (bundle / 'manifest.json').write_text('[]')
+            self.assertEqual([], prune_failures(directory, days=0, apply=True))
+            self.assertTrue(bundle.exists())
 
     def test_preview_then_apply_preserves_recent_unknown_and_symlinked_entries(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -13,6 +13,19 @@ from org.metadatacenter.local_ci import cli as local_ci
 from org.metadatacenter.worker.CheatWorker import CheatWorker
 from org.metadatacenter.util.CliResult import exit_on_failure
 
+# Typer 0.29 carries its own copy of Click, so the class is reached through one Typer exports.
+UsageError = typer.BadParameter.__mro__[1]
+
+RESULT_COMMANDS = (['ci', 'run'], ['test', 'frontends'], ['test', 'e2e'], ['test', 'cee-demos'])
+
+
+def leaves_results(arguments):
+    """Whether a command line runs something whose test results other machines should receive."""
+    if '--help' in arguments:
+        return False
+    return arguments[:2] in RESULT_COMMANDS or (arguments[:1] == ['build'] and len(arguments) > 1)
+
+
 class InvocationGroup(TyperGroup):
     def parse_args(self, ctx, args):
         ctx.meta['cedar_arguments'] = list(args)
@@ -27,17 +40,25 @@ class InvocationGroup(TyperGroup):
                 typer.echo(str(error), err=True)
                 raise typer.Exit(1) from error
             ctx.obj = context
-            arguments = ctx.meta['cedar_arguments']
+            executed = True
             try:
                 return super().invoke(ctx)
+            except UsageError:
+                # The command line was refused, so nothing ran.
+                executed = False
+                raise
             finally:
                 # Exchange retained results after successful and failed executions.
-                if arguments and (arguments[0] == 'build' or arguments[:2] == ['ci', 'run'] or
-                                  arguments[:2] in (['test','frontends'], ['test','e2e'], ['test','cee-demos'])):
-                    from org.metadatacenter.test_history_sync import enqueue_sync
-                    from org.metadatacenter.util.InvocationContext import invocation_environment
-                    from org.metadatacenter.util.Util import Util
-                    enqueue_sync(Util.cedar_home, invocation_environment())
+                if executed and leaves_results(ctx.meta['cedar_arguments']):
+                    self.exchange_results()
+
+    @staticmethod
+    def exchange_results():
+        from org.metadatacenter.test_history_sync import enqueue_sync
+        from org.metadatacenter.util.InvocationContext import invocation_environment
+        from org.metadatacenter.util.Util import Util
+        if Util.cedar_home:
+            enqueue_sync(Util.cedar_home, invocation_environment())
 
 
 def create_app():

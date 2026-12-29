@@ -50,6 +50,21 @@ class NexusHardeningTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'different probe bytes.*cleanup failed'):
             upload_probe(environment=self.environment,opener=open_request)
 
+    def test_probe_cleans_up_after_a_response_cut_short(self):
+        import http.client
+        calls = []
+
+        def open_request(request, timeout):
+            calls.append(request.get_method())
+            if request.get_method() == 'DELETE':
+                response = io.BytesIO(b'')
+                response.status = 204
+                return response
+            raise http.client.IncompleteRead(b'')
+        with self.assertRaisesRegex(ValueError, 'probe failed.*IncompleteRead'):
+            upload_probe(environment=self.environment, opener=open_request)
+        self.assertEqual(['PUT', 'DELETE'], calls)
+
     def test_nexus_subprocess_fault_has_a_distinct_retry_budget(self):
         with self.assertRaises(NexusRetryableError):
             _raise_command_failure(['npm','publish'],'publication failed',

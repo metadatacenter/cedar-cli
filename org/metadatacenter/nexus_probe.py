@@ -1,6 +1,7 @@
 """Opt-in write probe restricted to a dedicated disposable Nexus raw repository."""
 import base64
 import hashlib
+import http.client
 import urllib.error
 import urllib.request
 import uuid
@@ -28,7 +29,7 @@ def upload_probe(*, environment=None, opener=None):
         with opener(urllib.request.Request(url, headers={'Authorization':'Basic ' + auth}), timeout=30) as response:
             if response.read() != content:
                 raise ValueError('GET returned different probe bytes')
-    except (OSError, ValueError) as error:
+    except (OSError, http.client.HTTPException, ValueError) as error:
         failure = f'Disposable Nexus upload/read probe failed at {url}: {error}'
     finally:
         # A lost PUT response can still have stored the object. Always attempt removal
@@ -41,7 +42,7 @@ def upload_probe(*, environment=None, opener=None):
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 failure = (failure + '; ' if failure else '') + f'probe cleanup failed at {url}: HTTP {error.code}'
-        except (OSError, ValueError) as error:
+        except (OSError, http.client.HTTPException, ValueError) as error:
             failure = (failure + '; ' if failure else '') + f'probe cleanup failed at {url}: {error}'
     if failure:
         raise ValueError(failure)

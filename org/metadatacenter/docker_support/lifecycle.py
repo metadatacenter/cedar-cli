@@ -1,5 +1,6 @@
 """CEDAR docker lifecycle."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment, process_environment
 from org.metadatacenter.model.DockerDeploymentMode import DockerDeploymentMode
 from org.metadatacenter.util.DockerImages import DockerImages
@@ -138,7 +139,7 @@ def start_all(mode, pull='never', timeout=600, train=None):
         environment['CEDAR_DOCKER_VERSION'] = train
     if environment_errors:
         for error in environment_errors:
-            _output_component.console.print(f'[red]❌ {error}[/red]')
+            _output_component.console.print(f'[red]❌ {escape(str(error))}[/red]')
         return 1
     if not preflight(mode, environment):
         return 1
@@ -190,7 +191,7 @@ def start_all(mode, pull='never', timeout=600, train=None):
     except OSError as error:
         _output_component.console.print(
             '[red]Containers are ready, but the active deployment mode could not be '
-            f'recorded: {error}[/red]'
+            f'recorded: {escape(str(error))}[/red]'
         )
         return 1
     qualifier = '' if mode is DockerDeploymentMode.FULL else ' hybrid'
@@ -360,7 +361,31 @@ def start_frontend(frontend, detach=False, pull='never', train=None):
 
 
 def start_admin(detach=False, pull='never', train=None):
-    return _individual_start('admin', detach, pull, train)
+    if not train:
+        return _individual_start('admin', detach, pull)
+    # The runbook builds these separately with the train's tag. No train digest exists.
+    if pull != 'never':
+        _output_component.console.print(
+            '[red]Admin images are outside the Docker train. Build locally and use --pull never.[/red]')
+        return 1
+    environment = invocation_environment().copy()
+    environment['CEDAR_DOCKER_VERSION'] = train
+    try:
+        names = DockerImages.resolve('admin')
+        if len(set(names)) != len(_policy_component.STATUS_SERVICE_ORDER['admin']):
+            raise ValueError('Incomplete admin image inventory')
+        for name in names:
+            reference = DockerImages.reference(name, train, environment)
+            inspected, error = _images_component._inspect_image(reference)
+            if not inspected or not inspected.get('Id'):
+                reason = error or 'missing local image ID'
+                raise ValueError(f'Cannot use local admin image {reference}: {reason}')
+    except (OSError, ValueError) as error:
+        _output_component.console.print(str(error), style='red', markup=False)
+        return 1
+    _output_component.console.print(
+        '[yellow]Using local admin images. Their digests are outside train verification.[/yellow]')
+    return compose('admin', 'up', detach, pull, environment=environment)
 
 
 def stop_infrastructure():

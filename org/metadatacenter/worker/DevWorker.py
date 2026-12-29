@@ -1,7 +1,6 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment
 import binascii
 import hashlib
-import os
 import re
 import shlex
 from pathlib import Path
@@ -64,12 +63,23 @@ CEDAR_HOSTS=(
 __CEDAR_HOST_LINES__
 )
 
+# Whether the hosts file already gives the name an address. A slow or refused ping says nothing about
+# that, and adding the name again would leave two entries.
+listed() {
+  awk -v host="$1" '
+    { sub(/#.*/, ""); for (i = 2; i <= NF; i++) if (tolower($i) == tolower(host)) found = 1 }
+    END { exit !found }' /etc/hosts
+}
+
+# `-t` bounds the whole attempt on macOS and `-w` does on Linux.
+if [[ "$(uname)" == "Darwin" ]]; then deadline=(-t 5); else deadline=(-w 5); fi
+
 hosts=()
 echo "Testing the list of CEDAR hosts:"
 for i in "${CEDAR_HOSTS[@]}"
 do
   HOST="$i.${CEDAR_HOST}"
-  if ! ping -c 1 "$HOST" > /dev/null 2>&1
+  if ! listed "$HOST" && ! ping -c 1 "${deadline[@]}" "$HOST" > /dev/null 2>&1
   then
     echo "Host unknown : $HOST"
     hosts+=("$HOST")

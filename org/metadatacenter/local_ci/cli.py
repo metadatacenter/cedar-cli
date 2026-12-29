@@ -95,7 +95,7 @@ def coverage_command(
     try:
         registry = load_registry(cedar_home)
         revisions = parse_revisions(revision)
-        names = list(repositories or registry.repositories())
+        names = dict.fromkeys(repositories or registry.repositories())
         drift = False
         for name in names:
             branch = registry.branch(name)
@@ -136,7 +136,7 @@ def status_command(
     cedar_home = _cedar_home()
     try:
         registry = load_registry(cedar_home)
-        for name in list(repositories or registry.repositories()):
+        for name in dict.fromkeys(repositories or registry.repositories()):
             commit = resolve_revision(cedar_home, name, None, registry.branch(name))
             answer = verdict(cedar_home, name, commit, registry=registry)
             typer.echo(f"{answer.state.upper():6} {name} {commit[:8]}  {answer.detail}")

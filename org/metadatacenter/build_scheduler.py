@@ -8,7 +8,6 @@ from contextvars import copy_context, ContextVar
 import queue
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import threading
 import time
@@ -18,6 +17,7 @@ from rich.console import Console
 
 from org.metadatacenter import reactor
 from org.metadatacenter.model.TaskType import TaskType
+from org.metadatacenter.util import atomic_file
 from org.metadatacenter.util.GlobalContext import GlobalContext
 from org.metadatacenter.util.Util import Util
 from org.metadatacenter.util.worker_pool import WorkerPool
@@ -99,19 +99,22 @@ def dependencies(tasks):
             for later in range(i + 1, len(tasks)):
                 edges[later].add(i)
             continue
-        source = Path(Util.get_wd(task.repo))
-        for directory, children, files in os.walk(source):
-            children[:] = [n for n in children if n not in reactor.SKIPPED_DIRECTORIES]
-            if 'package.json' not in files:
-                continue
-            manifest = Path(directory) / 'package.json'
-            package = json.loads(manifest.read_text())
+        for manifest in reactor.manifests(Util.get_wd(task.repo)):
+            try:
+                package = json.loads(manifest.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as error:
+                raise reactor.ReactorError(f'Cannot read {manifest}: {error}') from error
+            if not isinstance(package, dict):
+                raise reactor.ReactorError(f'{manifest}: a manifest must be an object')
             for section in reactor.DEPENDENCY_SECTIONS:
-                for name, spec in package.get(section, {}).items():
+                declared = package.get(section, {})
+                if not isinstance(declared, dict):
+                    raise reactor.ReactorError(f'{manifest}: {section} must be an object')
+                for name, spec in declared.items():
                     producer = producers.get(reactor.dependency_name(name, spec))
                     if producer is not None and producer != i:
                         edges[i].add(producer)
-        if 'npm run test:ci' in task.command_list:
+        if any(cmd in task.command_list for cmd in ('npm run test:ci', 'npm run test:ci:prebuilt')):
             from org.metadatacenter.frontend_inventory import integration_inputs
             for item in integration_inputs(task.repo.name):
                 producer = producers.get(item['repository'])
@@ -128,15 +131,69 @@ def dependencies(tasks):
     return edges
 
 
-def run_graph(nodes, edges, run, jobs, *, fail_fast=True, on_status=lambda *_: None):
+# Heavier frontend verification surfaces launch before short leaf apps when DAG depth ties so
+# long browser suites start as soon as their producers package rather than tailing at the end.
+_SURFACE_PRIORITY = {
+    'cedar-embeddable-designer': 60,
+    'cedar-embeddable-editor': 50,
+    'cedar-workspace': 40,
+    'cedar-embeddable-value-constraint-designer': 30,
+    'cedar-monitoring-src': 20,
+    'cedar-openview-src': 15,
+    'cedar-bridging-src': 10,
+    'cedar-template-designer': 10,
+}
+
+
+def _critical_path_order(nodes, edges):
+    """Rank nodes so producers on deeper chains and heavier suites launch first."""
+    consumers = {i: set() for i in range(len(nodes))}
+    for consumer, deps in edges.items():
+        for producer in deps:
+            if producer in consumers:
+                consumers[producer].add(consumer)
+    depths = {}
+    descendants = {}
+
+    def walk(i):
+        if i in depths:
+            return depths[i], descendants[i]
+        best = 0
+        reach = set()
+        for child in consumers[i]:
+            d, sub = walk(child)
+            best = max(best, d + 1)
+            reach.add(child)
+            reach.update(sub)
+        depths[i] = best
+        descendants[i] = reach
+        return best, reach
+
+    for i in range(len(nodes)):
+        walk(i)
+
+    def key(i):
+        repo = getattr(nodes[i], 'repo', None)
+        name = getattr(repo, 'name', '')
+        return (-depths[i], -len(descendants[i]), -_SURFACE_PRIORITY.get(name, 0), i)
+
+    return {i: rank for rank, i in enumerate(sorted(range(len(nodes)), key=key))}
+
+
+def run_graph(nodes, edges, run, jobs, *, fail_fast=True, on_status=lambda *_: None, results=None):
     """Drain running jobs on failure; never launch a failed producer's consumers.
 
     A consumer starts once every producer has either finished or called `package_ready`. A
     producer that packages early still occupies its slot until its checks finish, and if they fail
     its waiting consumers are blocked as if it had failed before packaging.
+
+    `results` receives each node's exit code as it is known, so a caller that passes its own
+    dictionary still has them when an interruption or a task's exception ends the run early.
     """
-    remaining, running, results, packaged = set(range(len(nodes))), {}, {}, set()
+    results = {} if results is None else results
+    remaining, running, packaged = set(range(len(nodes))), {}, set()
     events = queue.SimpleQueue()
+    order = _critical_path_order(nodes, edges)
 
     def satisfied(producer):
         return results.get(producer) == 0 or (producer in packaged and producer not in results)
@@ -145,7 +202,8 @@ def run_graph(nodes, edges, run, jobs, *, fail_fast=True, on_status=lambda *_: N
         _package_ready.set(lambda: events.put(('packaged', i)))
         return run(nodes[i])
 
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
         try:
             while remaining or running:
                 for i in sorted(remaining.copy()):
@@ -155,7 +213,7 @@ def run_graph(nodes, edges, run, jobs, *, fail_fast=True, on_status=lambda *_: N
                         on_status(i, 'blocked')
                 failed = any(code != 0 for code in results.values())
                 if not (failed and fail_fast):
-                    for i in sorted(remaining.copy()):
+                    for i in sorted(remaining.copy(), key=order.__getitem__):
                         if len(running) >= jobs:
                             break
                         if not all(satisfied(producer) for producer in edges[i]):
@@ -190,6 +248,12 @@ def run_graph(nodes, edges, run, jobs, *, fail_fast=True, on_status=lambda *_: N
             if event is not None:
                 event.set()
             raise
+    finally:
+        pool.shutdown()
+        # What was still running when the run ended early has an exit code by now.
+        for future, i in running.items():
+            if future.done() and not future.cancelled() and future.exception() is None:
+                results[i] = future.result() or 0
     return results
 
 
@@ -243,21 +307,21 @@ def execute(plan, jobs):
     pool_token = _worker_pool.set(pool)
     try:
         try:
-            results = run_graph(tasks, edges, run, jobs, fail_fast=GlobalContext.fail_on_error(),
-                                on_status=status)
+            run_graph(tasks, edges, run, jobs, fail_fast=GlobalContext.fail_on_error(),
+                      on_status=status, results=results)
         finally:
             _worker_pool.reset(pool_token)
         if any(results.values()):
             raise SystemExit(1)
     finally:
-        report.write_text(json.dumps({'schemaVersion': 1, 'plan': plan.name, 'jobs': jobs,
+        _timings.reset(timing_token)
+        _cancel.reset(cancel_token)
+        atomic_file.write_json(report, {'schemaVersion': 1, 'plan': plan.name, 'jobs': jobs,
             'mavenThreads': current_context().settings.maven_threads,
             'workers': workers, 'workerPool': pool.size if pool else None,
             'seconds': round(time.monotonic() - start, 3), 'commands': records,
             'tasks': [{'repository': t.repo.get_fqn(), 'exitCode': results.get(i),
                        'dependencies': [tasks[d].repo.get_fqn() for d in sorted(edges[i])],
                        'timeline': timeline.get(i, {})}
-                      for i, t in enumerate(tasks)]}, indent=2) + '\n')
+                      for i, t in enumerate(tasks)]}, indent=2)
         console.print(f'Build timings: {report}', markup=False)
-        _timings.reset(timing_token)
-        _cancel.reset(cancel_token)

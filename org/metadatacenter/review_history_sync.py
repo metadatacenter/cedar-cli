@@ -5,8 +5,6 @@ import hashlib
 import io
 import json
 import re
-import subprocess
-import sys
 from pathlib import Path
 
 from org.metadatacenter import test_history_sync as transport
@@ -40,7 +38,10 @@ def documents(folder, host):
     """Only the two allowlisted metadata files; image identities come from manifests."""
     def read(name, default):
         path = folder / name
-        return json.loads(path.read_text()) if path.exists() else default
+        try:
+            return json.loads(path.read_text()) if path.exists() else default
+        except ValueError as error:
+            raise ValueError(f'{path} cannot be read: {error}. Repair or move that file.') from error
     decisions = read('decisions.json', {'decisions': []})
     answers = read('answers.json', {'issues': {}, 'links': {}})
     result = {}
@@ -112,26 +113,55 @@ def heads(records):
     return {key: sorted(ids) for key, ids in groups.items()}
 
 
+def repair(folder):
+    """Restore each queued revision's second copy where one of its two is missing or damaged."""
+    outbox, retained = folder / 'sharing/outbox', folder / 'sharing/events'
+    for queued in outbox.glob('review-v1/*/*.json.gz'):
+        event = retained / queued.relative_to(outbox)
+        if transport.intact(queued):
+            if not transport.intact(event):
+                transport.atomic(event, queued.read_bytes())
+        elif transport.intact(event):
+            transport.atomic(queued, event.read_bytes())
+
+
+def revision_clock(folder, asset, clocks):
+    """The clock of a revision that a new one follows, which needs that one revision and no other."""
+    if asset not in clocks:
+        clocks[asset] = decode((folder / 'sharing/events' / asset).read_bytes(), asset)['clock']
+    return clocks[asset]
+
+
+def save_applied(folder, values, known, clocks):
+    """What the local documents hold, and the revisions they came from with their clocks."""
+    transport.save(folder / 'sharing/applied.json', {
+        'values':values, 'heads':known, 'clocks':{asset: clocks[asset] for ids in known.values() for asset in ids if asset in clocks}})
+
+
 def queue_local(folder, host, resolve=()):
-    records = events(folder)
     current = documents(folder, host)
     applied = transport.read(folder / 'sharing/applied.json', {})
     baseline = applied.get('values', {})
-    known = applied.get('heads', {})
+    known, clocks = applied.get('heads', {}), applied.get('clocks', {})
     for key in sorted(set(current) | set(baseline)):
         if current.get(key) == baseline.get(key) and key not in resolve:
             continue
         parents = known.get(key, [])
         event = {'schemaVersion': 1, 'machine': {'id':host['id'], 'label':host['label']}, 'key':key,
                  'value':current.get(key), 'parents':parents, 'at':transport.now(),
-                 'clock':1 + max((records[p]['clock'] for p in parents), default=0)}
+                 'clock':1 + max((revision_clock(folder, p, clocks) for p in parents), default=0)}
         data = gzip.compress(transport.encoded(event), mtime=0)
         asset = 'review-v1/' + host['id'] + '/' + hashlib.sha256(data).hexdigest() + '.json.gz'
         decode(data, asset)
         transport.atomic(folder / 'sharing/outbox' / asset, data)
         transport.atomic(folder / 'sharing/events' / asset, data)
-        known[key] = [asset]
-    transport.save(folder / 'sharing/applied.json', {'values':current, 'heads':known})
+        known[key], clocks[asset] = [asset], event['clock']
+    save_applied(folder, current, known, clocks)
+    # A revision that follows every other one of its key settles what they disagreed about.
+    conflicts = transport.read(folder / 'sharing/conflicts.json', [])
+    remaining = [entry for entry in conflicts if len(known.get(entry['key'], ())) > 1]
+    if remaining != conflicts:
+        transport.save(folder / 'sharing/conflicts.json', remaining)
 
 
 def materialize(folder, host):
@@ -159,7 +189,7 @@ def materialize(folder, host):
         path = folder / name
         if transport.read(path, None) != value:
             transport.save(path, value)
-    transport.save(folder / 'sharing/applied.json', {'values':documents(folder, host), 'heads':known})
+    save_applied(folder, documents(folder, host), known, {asset: event['clock'] for asset, event in records.items()})
     transport.save(folder / 'sharing/conflicts.json', conflicts)
     return conflicts
 
@@ -192,6 +222,11 @@ def resolve(home, key):
         materialize(folder, host)
 
 
+def answered_issue(folder, item):
+    """The issue a finding is linked to, which holds its answer."""
+    return transport.read(folder / 'answers.json', {}).get('links', {}).get(item, {}).get('issue')
+
+
 @contextmanager
 def editing(reports, answer_id=None):
     folder = Path(reports).resolve() / 'ui-review-board'
@@ -202,8 +237,15 @@ def editing(reports, answer_id=None):
     host = transport.machine(home)
     with transport.lock(folder / 'sharing', 'metadata.lock', blocking=True):
         queue_local(folder, host)
+        linked = answered_issue(folder, answer_id)
         yield
-        resolve = ['answer/' + qualify(answer_id, host)] if answer_id else []
+        resolve = []
+        if answer_id:
+            # Recording the answer already shown confirms it, although nothing in the store changed.
+            issue = answered_issue(folder, answer_id) or linked or answer_id
+            conflicting = {entry['key'] for entry in transport.read(folder / 'sharing/conflicts.json', [])}
+            resolve = ['answer/' + qualify(issue, host)]
+            resolve.extend({'link/' + qualify(answer_id, host)} & conflicting)
         queue_local(folder, host, resolve=resolve)
 
 
@@ -218,13 +260,21 @@ def synchronize(home, *, client=None, download_only=False):
         try:
             host = transport.machine(home)
             with transport.lock(folder / 'sharing', 'metadata.lock', blocking=True):
+                repair(folder)
                 if not download_only:
-                    queue_local(folder, host)
+                    try:
+                        queue_local(folder, host)
+                    except (OSError, ValueError, EOFError):
+                        pass  # What is missing may arrive below, after which the local edits are queued.
             client = client or Nexus()
             if not download_only:
-                for p in sorted((folder / 'sharing/outbox').glob('review-v1/*/*.json.gz')):
+                queued = []
+                for p in (folder / 'sharing/outbox').glob('review-v1/*/*.json.gz'):
                     asset = p.relative_to(folder / 'sharing/outbox').as_posix()
-                    data = p.read_bytes(); decode(data, asset)
+                    data = p.read_bytes()
+                    queued.append((decode(data, asset)['clock'], asset, p, data))
+                # A machine that lists the repository midway must find every revision that a listed one follows.
+                for _, asset, p, data in sorted(queued, key=lambda entry: entry[:2]):
                     client.put(asset, data)
                     p.unlink()
                     status['uploaded'] += 1
@@ -232,12 +282,8 @@ def synchronize(home, *, client=None, download_only=False):
                 if not ASSET.fullmatch(asset):
                     continue
                 p = folder / 'sharing/events' / asset
-                if p.exists():
-                    try:
-                        decode(p.read_bytes(), asset)
-                        continue
-                    except (ValueError, OSError, EOFError):
-                        pass
+                if transport.intact(p):
+                    continue
                 data = client.get(asset); decode(data, asset)
                 transport.atomic(p, data)
                 status['downloaded'] += 1
@@ -252,16 +298,3 @@ def synchronize(home, *, client=None, download_only=False):
         status['pending'] = sum(1 for _ in (folder / 'sharing/outbox').glob('review-v1/*/*.json.gz'))
         transport.save(folder / 'sharing/status.json', status)
         return status
-
-
-def enqueue(home, environment):
-    if not enabled(home):
-        return
-    with (root(home) / 'sharing/worker.log').open('ab') as output:
-        subprocess.Popen([sys.executable, '-m', 'org.metadatacenter.review_history_sync', str(home)],
-                         cwd=Path(__file__).resolve().parents[2], env=dict(environment),
-                         stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
-
-
-if __name__ == '__main__':
-    print(json.dumps(synchronize(Path(sys.argv[1]))))

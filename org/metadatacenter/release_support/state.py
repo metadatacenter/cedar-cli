@@ -2,20 +2,26 @@
 from __future__ import annotations
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from contextlib import contextmanager
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import copy
 import datetime as dt
 import fcntl
 import json
-import os
 import re
 import shutil
+import time
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
 )
 from org.metadatacenter.release_support.hashes import (
     _json_bytes,
 )
+from org.metadatacenter.util import atomic_file
+
+# A status command holds the release lock for an instant, shared, to ask whether anyone owns it. A
+# command that wants to own the release tries for this long before it takes the lock for owned.
+LOCK_ATTEMPTS = 10
+LOCK_RETRY_SECONDS = 0.05
 
 
 class ReleaseState:
@@ -38,13 +44,17 @@ class ReleaseState:
         """
         self.root.mkdir(parents=True, exist_ok=True)
         with (self.root / "release.lock").open("a+") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise ReleaseError(
-                    "Another release command is running; use cedarcli release status "
-                    "to inspect it and wait for it to finish before modifying the release."
-                ) from error
+            for remaining in reversed(range(LOCK_ATTEMPTS)):
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as error:
+                    if not remaining:
+                        raise ReleaseError(
+                            "Another release command is running; use cedarcli release status "
+                            "to inspect it and wait for it to finish before modifying the release."
+                        ) from error
+                    time.sleep(LOCK_RETRY_SECONDS)
             try:
                 yield
             finally:
@@ -55,14 +65,18 @@ class ReleaseState:
         return self.root / "current.json"
 
     def controller_running(self) -> bool:
-        """Use the kernel lock, not a stale PID or an unfinished ledger, as liveness proof."""
+        """Use the kernel lock, not a stale PID or an unfinished ledger, as liveness proof.
+
+        The lock is asked for shared, so that two status commands never take each other for a
+        running release.
+        """
         try:
             lock = (self.root / 'release.lock').open('r')
         except FileNotFoundError:
             return False
         with lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return True
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -83,7 +97,9 @@ class ReleaseState:
         """
         try:
             value = json.loads(ledger.read_bytes())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
+            return
+        if not isinstance(value, dict):
             return
         version = value.get("releaseVersion")
         timings = value.get("stageTimings")
@@ -125,9 +141,9 @@ class ReleaseState:
     @staticmethod
     def _write(path: Path, value: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_bytes(_json_bytes(value))
-        temporary.replace(path)
+        # The ledger is the only record of what a release has already published, so it has to
+        # survive a power loss.
+        atomic_file.write_bytes(path, _json_bytes(value), durable=True)
 
     def start(self, manifest: dict) -> Path:
         if self.current_path.exists():
@@ -166,10 +182,7 @@ class ReleaseState:
         if manifest.parent != releases or not manifest.is_file():
             raise ReleaseError(f"active release manifest is outside the state root: {manifest}")
 
-        try:
-            active = json.loads(manifest.read_bytes())
-        except json.JSONDecodeError as error:
-            raise ReleaseError(f"invalid release manifest at {manifest}") from error
+        active = self._read(manifest, "manifest")
         if active.get("releaseVersion") != current.get("releaseVersion"):
             raise ReleaseError("active release pointer and manifest disagree")
 
@@ -237,21 +250,24 @@ class ReleaseState:
     def read_current(self) -> dict:
         if not self.current_path.exists():
             raise ReleaseError("there is no active train-backed release")
+        return self._read(self.current_path, "state")
+
+    @staticmethod
+    def _read(path: Path, what: str) -> dict:
         try:
-            current = json.loads(self.current_path.read_bytes())
-        except json.JSONDecodeError as error:
-            raise ReleaseError(f"invalid release state at {self.current_path}") from error
-        return current
+            value = json.loads(path.read_bytes())
+        except ValueError as error:
+            raise ReleaseError(f"invalid release {what} at {path}") from error
+        if not isinstance(value, dict):
+            raise ReleaseError(f"invalid release {what} at {path}")
+        return value
 
     def read_current_manifest(self) -> tuple[dict, Path]:
         current = self.read_current()
         path = Path(current.get("manifest", ""))
         if not path.is_file():
             raise ReleaseError(f"active release manifest is missing: {path}")
-        try:
-            manifest = json.loads(path.read_bytes())
-        except json.JSONDecodeError as error:
-            raise ReleaseError(f"invalid release manifest at {path}") from error
+        manifest = self._read(path, "manifest")
         if manifest.get("releaseVersion") != current.get("releaseVersion"):
             raise ReleaseError("active release pointer and manifest disagree")
         return manifest, path

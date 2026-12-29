@@ -8,6 +8,7 @@ from pathlib import Path
 
 from org.metadatacenter.npm_policy import npm_user_config_findings
 from org.metadatacenter.npm_release_support.definitions import (
+    MODEL_DEV_NAME,
     MODEL_PUBLIC_NAME,
     NPM_ACCOUNT,
     PACKAGES,
@@ -16,10 +17,20 @@ from org.metadatacenter.npm_release_support.definitions import (
 from org.metadatacenter.npm_release_support.edits import development_model_pin
 from org.metadatacenter.npm_release_support.errors import NpmReleaseError
 from org.metadatacenter.npm_release_support.requests import (
-    PackageRequest, RunRequest, read_notes, version_key)
+    PackageRequest, RunRequest, version_key)
 from org.metadatacenter.npm_release_support.route import nexus_tarball_url
 from org.metadatacenter.npm_release_support.tools import Tools
 from org.metadatacenter.release_support.policy import REQUIRED_NODE_VERSION
+
+
+def _newer(version: str, published: str) -> bool:
+    """Whether a stable version comes after a published one, which may be a prerelease.
+
+    A prerelease comes before the stable version it leads to, so 1.2.0 follows 1.2.0-beta.1.
+    """
+    stable, _, prerelease = published.split("+", 1)[0].partition("-")
+    key = version_key(stable)
+    return version_key(version) >= key if prerelease else version_key(version) > key
 
 
 class NpmReleasePreflight:
@@ -57,7 +68,7 @@ class NpmReleasePreflight:
         findings: list[str] = []
         planned = {}
         for record in unstarted:
-            replanned, package_findings = self._package(requests[record["package"]], request)
+            replanned, package_findings = self._examine(requests[record["package"]], request)
             findings += package_findings
             planned[record["package"]] = replanned
         if findings:
@@ -69,7 +80,6 @@ class NpmReleasePreflight:
             record["baseCommit"] = base
             record["notes"] = requests[record["package"]].notes
             record["rebasedAt"] = dt.datetime.now(dt.timezone.utc).isoformat()
-            record["failure"] = None
         return lines
 
     def run(self, request: RunRequest) -> tuple[list[str], list[dict]]:
@@ -77,7 +87,7 @@ class NpmReleasePreflight:
         findings += self._toolchain()
         records = []
         for package in request.packages:
-            record, package_findings = self._package(package, request)
+            record, package_findings = self._examine(package, request)
             findings += package_findings
             records.append(record)
         return findings, records
@@ -102,6 +112,15 @@ class NpmReleasePreflight:
         if auth.returncode:
             findings.append(f"gh is not authenticated: {auth.detail}")
         return findings
+
+    def _examine(self, package, request: RunRequest) -> tuple[dict, list[str]]:
+        """One package's record and findings. A file that cannot be read is a finding, not a crash."""
+        try:
+            return self._package(package, request)
+        except (OSError, ValueError, AttributeError) as error:
+            repository = PACKAGES[package.package].repository
+            return ({**package.as_record(), "repository": repository, "completed": [], "evidence": {},
+                     "stage": None}, [f"{repository} holds a file this cannot read: {error}"])
 
     def _package(self, package, request: RunRequest) -> tuple[dict, list[str]]:
         definition = PACKAGES[package.package]
@@ -146,7 +165,7 @@ class NpmReleasePreflight:
             findings.append(f"{identity} is already on npmjs, and npm versions are immutable")
         latest_document = tools.npm_view(definition.public_name, PUBLIC_REGISTRY)
         latest = ((latest_document or {}).get("dist-tags") or {}).get("latest")
-        if latest and version_key(package.version) <= version_key(latest):
+        if latest and not _newer(package.version, latest):
             findings.append(f"{identity} would not be newer than the public latest {latest}")
         record["previousPublicVersion"] = latest
 
@@ -156,7 +175,13 @@ class NpmReleasePreflight:
                 findings.append(
                     f"{MODEL_PUBLIC_NAME}@{package.model_version} is not on npmjs; release the model "
                     "first, or in the same run")
-        if definition.consumes_model and not package.development_model_version:
+        if package.development_model_version:
+            chosen = package.development_model_version
+            if not tools.reachable(nexus_tarball_url(MODEL_DEV_NAME, chosen)):
+                findings.append(
+                    f"Nexus does not serve the development model {chosen} given for {label}; "
+                    "--dev-model-version names a published one")
+        elif definition.consumes_model:
             pins = set()
             for directory in definition.model_manifests:
                 prefix = repository if directory == "." else repository / directory
@@ -164,7 +189,7 @@ class NpmReleasePreflight:
             if len(pins) != 1 or None in pins:
                 findings.append(
                     f"{label} does not pin one development model in every graph; give --dev-model-version")
-            elif not tools.reachable(nexus_tarball_url("@org.metadatacenter/" + MODEL_PUBLIC_NAME, next(iter(pins)))):
+            elif not tools.reachable(nexus_tarball_url(MODEL_DEV_NAME, next(iter(pins)))):
                 findings.append(
                     f"Nexus no longer serves the development model {label} pins ({next(iter(pins))}); "
                     "give --dev-model-version naming a published one")

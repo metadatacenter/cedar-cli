@@ -1,7 +1,8 @@
 """CEDAR train dispatch."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment
-from org.metadatacenter.util.BuildTrain import BuildTrain
+from org.metadatacenter.util.BuildTrain import BuildTrain, TrainStateNotFound
 import shlex
 import subprocess
 from org.metadatacenter.train_support import output as _output_component
@@ -13,16 +14,15 @@ from org.metadatacenter.train_support import workflow as _workflow_component
 def _resume_command(selected, fallback):
     """Retry only failed jobs; GitHub preserves successful job outputs and dependencies."""
     try:
-        BuildTrain._read(f'docker/completed/{selected}.json')
-    except ValueError as error:
-        if 'does not exist' not in str(error):
-            raise
+        _workflow_component._read_stage(selected, 'Docker', f'docker/completed/{selected}.json')
+    except TrainStateNotFound:
+        pass
     else:
         return None
     workflow = _workflow_component._workflow_run(selected)
     if workflow is None:
         return fallback
-    if workflow.get('status') != 'completed':
+    if _workflow_component._is_active(workflow):
         raise ValueError('the train workflow is still active; do not dispatch another run')
     if workflow.get('conclusion') not in _policy_component.FAILED_CONCLUSIONS:
         raise ValueError('the workflow succeeded; inspect train-status for its completion record')
@@ -36,7 +36,7 @@ def _dry_run(selected, resume, command, *, skip_local_smoke=False):
         summary, _source = _preflight_component._preflight(
             selected, resume, rehearsal=True, **preflight_kwargs)
     except ValueError as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
     repository_count, model, cee, frontend_count, additional_count = summary
 
@@ -79,12 +79,12 @@ def _dry_run(selected, resume, command, *, skip_local_smoke=False):
         next_stage = None
         for label, path in _workflow_component._stages(selected)[1:]:
             try:
-                BuildTrain._read(path)
+                _workflow_component._read_stage(selected, label, path)
+            except TrainStateNotFound:
+                next_stage = label
+                break
             except ValueError as error:
-                if 'does not exist' in str(error):
-                    next_stage = label
-                    break
-                _output_component.console.print(f'[red]{error}[/red]')
+                _output_component.console.print(f'[red]{escape(str(error))}[/red]')
                 return 1
         _output_component.console.print(f'Next incomplete stage: {next_stage or "none (train is complete)"}')
 
@@ -130,7 +130,7 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
     try:
         selected = BuildTrain.validate(resume) if resume else BuildTrain.allocate()
     except (OSError, ValueError) as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
 
     if intent:
@@ -175,7 +175,7 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
             _preflight_component._preflight(selected, resume)
         command = _resume_command(selected, command) if resume else command
     except ValueError as error:
-        _output_component.console.print(f'[red]Build-train preflight failed: {error}[/red]')
+        _output_component.console.print(f'[red]Build-train preflight failed: {escape(str(error))}[/red]')
         return 1
 
     if command is None:
@@ -191,7 +191,7 @@ def dispatch(resume=None, dry_run=False, release_version=None, next_version=None
             env=invocation_environment(),
         )
     except OSError as error:
-        _output_component.console.print(f'[red]Could not run GitHub CLI: {error}[/red]')
+        _output_component.console.print(f'[red]Could not run GitHub CLI: {escape(str(error))}[/red]')
         return 1
     if result.returncode:
         detail = (result.stderr or result.stdout or '').strip()

@@ -12,6 +12,8 @@ an unlinked finding resembles. A design decision and a captured state keep their
 which are already stable.
 """
 from collections import Counter
+from concurrent.futures import Future
+from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -23,14 +25,21 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
+
+from org.metadatacenter.util import atomic_file
 
 PAGE = Path(__file__).resolve().parents[2] / 'assets' / 'ui-review-board' / 'index.html'
 STATUSES = ('approved', 'needs-fix', 'deferred', 'option')
 IMAGE_TYPES = ('.png', '.jpg', '.jpeg', '.webp')
 DEFAULT_PORT = 47831
-APP_NAMES = {'designer': 'Designer', 'field-designer': 'Field Designer', 'workspace': 'Workspace', 'metadata-editor': 'Metadata Editor', 'openview': 'OpenView'}
+# The applications the review catalog captures, by the name a capture records and the name a person
+# reads, in the order the board lists them.
+APP_NAMES = {'designer': 'Designer', 'field-designer': 'Field Designer', 'workspace': 'Workspace',
+             'metadata-editor': 'Metadata Editor', 'openview': 'OpenView'}
 ANSWERS = 'answers.json'
+LOOPBACK = ('127.0.0.1', 'localhost', '::1')
+BODY_LIMIT = 20000
 _BOARD_WRITES = threading.Lock()
 # What a write raises once the browser has closed its end of the connection.
 _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
@@ -50,24 +59,62 @@ def read_json(path):
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n')
-    temporary.replace(path)
+    atomic_file.write_json(path, value, indent=2, ensure_ascii=False)
 
 
 def board_dir(reports):
     return Path(reports) / 'ui-review-board'
 
 
-def _updated(path):
-    return time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(Path(path).stat().st_mtime))
+def _written(path):
+    """When a file was written: a time to order by, and the local time to show.
+
+    Local time repeats an hour each autumn, so it cannot order two files.
+    """
+    modified = Path(path).stat().st_mtime
+    return {'modified': modified, 'updated': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(modified))}
 
 
-def _optional(path):
+def _optional(path, kind=dict):
+    """The value a file holds, or None when it holds none of this kind."""
     try:
-        return read_json(path)
+        value = read_json(path)
     except (OSError, ValueError):
         return None
+    return value if isinstance(value, kind) else None
+
+
+def _stored(path, *sections):
+    """What a write to one of the person's stores starts from.
+
+    A store that cannot be read holds answers a person can still recover. Starting from an empty
+    one would write over them, so the write is refused and the file stays as it is.
+    """
+    try:
+        value = read_json(path)
+        if not isinstance(value, dict) or not all(isinstance(value.get(section, {}), dict) for section in sections):
+            raise ValueError('it does not hold ' + ' and '.join(sections))
+    except FileNotFoundError:
+        value = {}
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Nothing was recorded, because {path} cannot be read: {error}. Repair or move that file.') from error
+    return {**value, **{section: value.get(section, {}) for section in sections}}
+
+
+def _number(value):
+    """A measurement from a capture, or None for anything that is not one."""
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+@lru_cache(maxsize=8192)
+def _digest(path, *identity):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def file_digest(path):
+    """The SHA-256 of a file, computed again only once the file has changed."""
+    stat = Path(path).stat()
+    return _digest(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
 
 
 def designer_area(state_ids):
@@ -118,7 +165,7 @@ def discover_runs(reports):
                      'verdict': report.get('verdict', ''), 'coverage': report.get('coverage', {}),
                      'runner': runner.get('runner', ''), 'model': runner.get('requestedModel', ''),
                      'findings': len(groups), 'confirmed': len(report.get('findings', [])),
-                     'updated': _updated(report_path)})
+                     **_written(report_path)})
     for review_path in sorted((reports / 'ui-review').glob('**/review.json')):
         directory = review_path.parent
         review, capture = _optional(review_path), _optional(directory / 'capture.json')
@@ -130,8 +177,8 @@ def discover_runs(reports):
                      'verdict': '', 'coverage': {'captured': len(capture.get('states', [])),
                                                  'assessed': len(review.get('inspectedStates', []))},
                      'runner': review.get('reviewer', 'single reviewer'), 'model': '',
-                     'findings': len(review.get('findings', [])), 'updated': _updated(review_path)})
-    return sorted(runs, key=lambda run: run['updated'], reverse=True)
+                     'findings': len(review.get('findings', [])), **_written(review_path)})
+    return sorted(runs, key=lambda run: run['modified'], reverse=True)
 
 
 def _run_directory(reports, run_id):
@@ -146,7 +193,7 @@ def _run_directory(reports, run_id):
 
 
 def image_url(reports, path):
-    return '/image?path=' + Path(path).resolve().relative_to(Path(reports).resolve()).as_posix()
+    return '/image?path=' + quote(Path(path).resolve().relative_to(Path(reports).resolve()).as_posix())
 
 
 def _captions(*findings):
@@ -186,6 +233,8 @@ def _images(reports, root, names, captions=None, screens=None):
     for name in names:
         if not (isinstance(name, str) and Path(name).suffix.lower() in IMAGE_TYPES and (root / name).is_file()):
             continue
+        if not (root / name).resolve().is_relative_to(Path(reports).resolve()):
+            continue  # The board serves only what the reports hold, so there is nothing to link to.
         screen = screens.get(name, {})
         caption = captions.get(name, '')
         images.append({'src': image_url(reports, root / name), 'label': screen.get('title') or name,
@@ -203,8 +252,12 @@ def _occurrence(reports, root, finding):
             'calibrated': finding.get('calibrated'), 'images': _images(reports, root, finding.get('evidence', []), _captions(finding))}
 
 
-def run_contents(reports, run_id):
-    """A review's findings, as items a person can answer, and its per-state assessments."""
+def run_contents(reports, run_id, suggest=True):
+    """A review's findings, as items a person can answer, and its per-state assessments.
+
+    Without `suggest`, no finding carries the answered issues it resembles, which take comparing
+    every finding with every linked one.
+    """
     kind, directory = _run_directory(reports, run_id)
     if kind == 'coordinated':
         report = read_json(directory / 'report.json')
@@ -241,7 +294,8 @@ def run_contents(reports, run_id):
                            'raised': raised, 'aspects': aspects, 'calibrated': row.get('calibrated'),
                            'images': _images(reports, packet, list(row.get('images', {})))})
         app = report.get('app', 'designer')
-        _suggest(answers(reports), items, app)
+        if suggest:
+            _suggest(answers(reports), items, app)
         _sharing_notes(reports, items + states)
         return {'run': run_id, 'app': app, 'items': items, 'states': states, 'blockers': report.get('blockers', [])}
     review = read_json(directory / 'review.json')
@@ -253,7 +307,8 @@ def run_contents(reports, run_id):
               'area': directory.name, 'states': [], 'images': _images(reports, directory, f.get('evidence', []), _captions(f)),
               'occurrences': [{**_occurrence(reports, directory, {**f, 'stateIds': []}), 'verifier': 'unverified'}]}
              for f in review.get('findings', [])]
-    _suggest(answers(reports), items, app)
+    if suggest:
+        _suggest(answers(reports), items, app)
     _sharing_notes(reports, items)
     return {'run': run_id, 'app': app, 'items': items, 'states': [], 'blockers': []}
 
@@ -266,9 +321,11 @@ def discover_captures(reports):
     root = Path(reports) / 'ui-review'
     captures = []
     for path in root.glob('**/capture.json'):
-        capture = _optional(path)
-        states = capture.get('states') if isinstance(capture, dict) else None
-        if not isinstance(states, list) or not states:
+        capture = _optional(path) or {}
+        states = capture.get('states')
+        # A state is found by its identifier everywhere, so a capture without one cannot be shown.
+        if not isinstance(states, list) or not states or not all(
+                isinstance(state, dict) and isinstance(state.get('id'), str) for state in states):
             continue
         relative = path.parent.relative_to(root).as_posix()
         coverage = _optional(path.parent / 'coverage.json') or {}
@@ -288,12 +345,12 @@ def discover_captures(reports):
         status = 'complete' if complete and verified else 'partial' if missing or unavailable or problems else 'unverified'
         captures.append({'id': relative, 'app': capture.get('app') or _app_from_path(relative),
                          'profile': capture.get('profile') or 'chromium',
-                         'states': len(states) - len(unavailable), 'updated': _updated(path),
+                         'states': len(states) - len(unavailable), **_written(path),
                          'status': status, 'required': len(scenarios), 'missing': missing,
                          'unavailable': unavailable, 'problems': problems,
-                         'build': provenance.get('build', ''), 'catalog': capture.get('catalogSha256', ''),
+                         'build': str(provenance.get('build') or ''), 'catalog': capture.get('catalogSha256', ''),
                          'verifiedAtCapture': verified})
-    return sorted(captures, key=lambda capture: capture['updated'], reverse=True)
+    return sorted(captures, key=lambda capture: capture['modified'], reverse=True)
 
 
 def _capture_image(directory, name):
@@ -316,8 +373,8 @@ def latest_captures(reports, captures=None):
 
 def screens(reports, profile, selected=()):
     """Every state of the newest capture of each application under one profile, in catalog order."""
-    latest = latest_captures(reports)
     available = discover_captures(reports)
+    latest = latest_captures(reports, available)
     notes = (_optional(board_dir(reports) / 'screen-notes.json') or {}).get('notes', {})
     for identifier in selected:
         chosen = next((c for c in available if c['id'] == identifier and c['profile'] == profile), None)
@@ -335,7 +392,7 @@ def screens(reports, profile, selected=()):
         if not definitions:
             definitions = {s['id']: s for s in (_optional(directory / 'coverage.json') or {}).get('scenarios', [])}
         previous = next((c for c in available if c['app'] == app and c['profile'] == profile
-                         and c['status'] == 'complete' and c['updated'] < meta['updated']), None)
+                         and c['status'] == 'complete' and c['modified'] < meta['modified']), None)
         prior_dir = Path(reports) / 'ui-review' / previous['id'] if previous else None
         prior = (_optional(prior_dir / 'capture.json') or {}) if prior_dir else {}
         prior_states = {s['id']: s for s in prior.get('states', [])}
@@ -345,9 +402,10 @@ def screens(reports, profile, selected=()):
             shot = state.get('screenshot')
             if not _capture_image(directory, shot):
                 continue
-            relative = (directory / shot).resolve().relative_to(Path(reports).resolve()).as_posix()
             definition = definitions.get(state['id'], {})
-            width = (state.get('viewport') or {}).get('width') or definition.get('width')
+            viewport = state.get('viewport') if isinstance(state.get('viewport'), dict) else {}
+            viewport = {side: _number(viewport.get(side)) for side in ('width', 'height')}
+            width = viewport['width'] or _number(definition.get('width'))
             category = definition.get('category', '')
             group = state_group(state['id']) if app == 'designer' else human_title(category or 'Other states')
             if group == 'Other states' and category and category != 'authoring':
@@ -359,11 +417,12 @@ def screens(reports, profile, selected=()):
             identity = screen_identity(capture, state, digest)
             states.append({'id': state['id'], 'title': state.get('title') or definition.get('title') or human_title(state['id']),
                            'description': state.get('description') or definition.get('description', ''),
-                           'group': group, 'width': width, 'viewport': state.get('viewport'), 'required': state['id'] in definitions,
+                           'group': group, 'width': width, 'viewport': viewport if all(viewport.values()) else None,
+                           'required': state['id'] in definitions,
                            'note': state.get('note', ''), 'diagnostic': state['id'].endswith('-unreached'),
                            'change': change, 'previous': image_url(reports, before_image) if before_image else None,
                            'imageSha256': digest, 'duplicateOf': seen_images.get(digest), 'evidenceId': identity, 'human': notes.get(identity),
-                           'src': '/image?path=' + relative})
+                           'src': image_url(reports, directory / shot)})
             seen_images.setdefault(digest, state['id'])
         present = {s['id'] for s in states}
         absent = dict.fromkeys([*meta['missing'], *meta['unavailable'], *(s for s in prior_states if s not in present)])
@@ -375,7 +434,7 @@ def screens(reports, profile, selected=()):
             definition = definitions.get(identifier, {})
             states.append({'id': identifier, 'title': definition.get('title') or human_title(identifier),
                            'group': human_title(definition.get('category', 'Other states')),
-                           'width': definition.get('width'), 'src': None,
+                           'width': _number(definition.get('width')), 'src': None,
                            'change': 'missing' if identifier in definitions or identifier in meta['unavailable'] else 'removed',
                            'previous': image_url(reports, before_image) if before_image else None,
                            'note': 'No image in this capture. This state was not inspected.'})
@@ -389,7 +448,7 @@ def screens(reports, profile, selected=()):
             row['required'] += 1
             row['captured'] += bool(screen.get('src'))
             row['inspected'] += (screen.get('human') or {}).get('status') == 'inspected'
-            width = str(screen.get('width') or definition.get('width') or 'unspecified')
+            width = str(screen.get('width') or _number(definition.get('width')) or 'unspecified')
             cell = row['widths'].setdefault(width, {'required': 0, 'captured': 0})
             cell['required'] += 1
             cell['captured'] += bool(screen.get('src'))
@@ -407,7 +466,7 @@ def human_title(identifier):
 
 def image_digest(directory, capture, name):
     digest = capture.get('files', {}).get(name)
-    return digest if isinstance(digest, str) else hashlib.sha256((directory / name).read_bytes()).hexdigest()
+    return digest if isinstance(digest, str) else file_digest(directory / name)
 
 
 def screen_identity(capture, state, screenshot_digest):
@@ -436,7 +495,7 @@ def record_screen_note(reports, body):
     if status not in ('inspected', 'attention', 'bookmark', None) or not isinstance(note, str) or len(note) > 10000:
         raise ValueError('Invalid screen note')
     path = board_dir(reports) / 'screen-notes.json'
-    store = _optional(path) or {'notes': {}}
+    store = _stored(path, 'notes')
     if body.get('clear'):
         store['notes'].pop(identity, None)
     else:
@@ -485,11 +544,14 @@ def decision_problems(reports, decision):
 def _decision_image(reports, step, captures, manifests):
     """Resolve a decision's screen, without rewriting its reviewed caption or evidence."""
     root = Path(reports).resolve()
-    original = root / step.get('path', '')
+    # A step names its screen by the path of a retained screenshot, by a reference, or by both.
+    path = step.get('path') if isinstance(step.get('path'), str) else ''
+    reference = step.get('screen') if isinstance(step.get('screen'), dict) else {}
+    original = root / path
     exists = original.is_file() and original.resolve().is_relative_to(root)
     image = {'src': image_url(reports, original) if exists else None,
-             'label': step.get('title') or original.stem, 'caption': step.get('caption', ''),
-             'originalSrc': image_url(reports, original) if exists else None}
+             'label': step.get('title') or (original.stem if path else reference.get('state')) or 'Screen',
+             'caption': step.get('caption', ''), 'originalSrc': image_url(reports, original) if exists else None}
 
     def manifest(directory):
         if directory not in manifests:
@@ -498,7 +560,6 @@ def _decision_image(reports, step, captures, manifests):
 
     old = manifest(original.parent) if exists else {}
     state = next((s for s in old.get('states', []) if s.get('screenshot') == original.name), None)
-    reference = step.get('screen') or {}
     identifier = reference.get('state') or (state or {}).get('id')
     def unavailable(reason):
         if exists:
@@ -514,17 +575,17 @@ def _decision_image(reports, step, captures, manifests):
         return (image, None) if exists else unavailable('No complete verified capture on this machine; screenshots are not synchronized.')
     directory = root / 'ui-review' / latest['id']
     if not reference and exists:
-        if latest['updated'] < _updated(original.parent / 'capture.json') or directory == original.parent:
+        if latest['modified'] < (original.parent / 'capture.json').stat().st_mtime or directory == original.parent:
             return image, None
     current = manifest(directory)
     selected = next((s for s in current.get('states', []) if s['id'] == identifier), None)
     shot = _capture_image(directory, selected.get('screenshot')) if selected else None
     if not shot:
         return unavailable('latest capture has no matching screen; historical evidence retained')
-    digest = hashlib.sha256(shot.read_bytes()).hexdigest()
+    digest = file_digest(shot)
     if current.get('files', {}).get(shot.name) != digest:
         return unavailable('newer screenshot checksum is missing or invalid')
-    original_digest = reference.get('imageSha256') or (hashlib.sha256(original.read_bytes()).hexdigest() if exists else None)
+    original_digest = reference.get('imageSha256') or (file_digest(original) if exists else None)
     changed = digest != original_digest
     image.update(src=image_url(reports, shot), capture=latest['id'], state=identifier,
                  imageSha256=digest, changed=changed)
@@ -546,14 +607,14 @@ def decisions(reports, captures=None):
     value = _optional(board_dir(reports) / 'decisions.json') or {'decisions': []}
     captures = discover_captures(reports) if captures is None else captures
     manifests = {}
-    conflicts = _optional(board_dir(reports) / 'sharing/conflicts.json') or []
+    conflicts = _optional(board_dir(reports) / 'sharing/conflicts.json', list) or []
     out = []
     for decision in value.get('decisions', []):
         steps = decision.get('steps') or [{'path': path, 'title': Path(path).stem} for path in decision.get('evidence', [])]
         steps = [step for step in steps if isinstance(step, dict)]
         images, problems = [], decision_problems(reports, decision)
         for step in steps:
-            if not isinstance(step.get('path'), str):
+            if not isinstance(step.get('path'), str) and not isinstance(step.get('screen'), dict):
                 continue
             image, problem = _decision_image(reports, step, captures, manifests)
             if image:
@@ -573,7 +634,7 @@ def _sharing_notes(reports, items):
     """Use the existing evidence-note area only for actual synchronization limitations."""
     folder = board_dir(reports)
     status = _optional(folder / 'sharing/status.json') or {}
-    conflicts = _optional(folder / 'sharing/conflicts.json') or []
+    conflicts = _optional(folder / 'sharing/conflicts.json', list) or []
     host = _optional(Path(reports) / 'test-monitor/machine.json') or {}
     for item in items:
         identifier = item.get('issue') or item['id']
@@ -663,7 +724,7 @@ def _locate(reports, item_id):
     else:
         run_id = item_id.rsplit('/', 1)[0]
         try:
-            contents = run_contents(reports, run_id)
+            contents = run_contents(reports, run_id, suggest=False)
         except (OSError, ValueError, KeyError):
             contents = None
         found = next((i for i in contents['items'] if i['id'] == item_id), None) if contents else None
@@ -671,7 +732,7 @@ def _locate(reports, item_id):
             return found, contents['app']
         run_id = item_id.split('/state/', 1)[0]
         try:
-            contents = run_contents(reports, run_id) if '/state/' in item_id else None
+            contents = run_contents(reports, run_id, suggest=False) if '/state/' in item_id else None
         except (OSError, ValueError, KeyError):
             contents = None
         found = next((s for s in contents['states'] if s['id'] == item_id), None) if contents else None
@@ -717,7 +778,7 @@ def _record_answer(reports, body):
     item_id = body['id']
     item, app = _locate(reports, item_id)
     own = bool(item.get('selfIdentified'))
-    store = answers(reports)
+    store = _stored(board_dir(reports) / ANSWERS, 'issues', 'links')
     current = item_id if own else store['links'].get(item_id, {}).get('issue')
     if body.get('clear'):
         if own:
@@ -752,6 +813,27 @@ def _record_answer(reports, body):
     return store
 
 
+class Shared:
+    """An operation that callers who arrive while it runs share, rather than each running it again."""
+
+    def __init__(self, operation):
+        self.operation, self.lock, self.running = operation, threading.Lock(), None
+
+    def __call__(self):
+        with self.lock:
+            outcome, first = self.running or Future(), self.running is None
+            self.running = outcome
+        if first:
+            try:
+                outcome.set_result(self.operation())
+            except BaseException as error:
+                outcome.set_exception(error)
+            finally:
+                with self.lock:
+                    self.running = None
+        return outcome.result()
+
+
 def make_handler(reports):
     reports = Path(reports).resolve()
     from org.metadatacenter.test_history_view import HistoryView, SnapshotExpired
@@ -762,6 +844,11 @@ def make_handler(reports):
     shared = reports == home / '.cedar/reports'
     from org.metadatacenter.util.InvocationContext import invocation_environment
     environment = dict(invocation_environment())
+
+    def exchange():
+        from org.metadatacenter.test_history_sync import sync_now
+        return sync_now(home, environment)
+    exchange = Shared(exchange)
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, code, body, kind='application/json; charset=utf-8', cache='no-store', encoding=None):
@@ -789,7 +876,45 @@ def make_handler(reports):
                 return self.respond(200, gzip.compress(body, compresslevel=1, mtime=0), encoding='gzip')
             return self.respond(200, body)
 
+        def addressed(self):
+            """Whether the request names this machine as its host.
+
+            A page from elsewhere reaches a loopback server through a name of its own that resolves
+            to 127.0.0.1. The browser then sends that name, and treats the answer as the page's.
+            """
+            try:
+                return urlparse('//' + self.headers.get('Host', '')).hostname in LOOPBACK
+            except ValueError:
+                return False
+
+        def from_board(self):
+            """Whether a request that writes comes from this board's page or from a local program.
+
+            A browser sends the origin of the page with every such request. A program sends none and
+            says that it sends JSON, which a browser would not let a foreign page do unasked.
+            """
+            origin = self.headers.get('Origin')
+            if origin is None:
+                return self.headers.get('Content-Type', '').partition(';')[0].strip().lower() == 'application/json'
+            return origin.lower() == 'http://' + self.headers.get('Host', '').lower()
+
+        def body(self):
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                length = -1
+            if length < 0:
+                raise ValueError('Invalid content length')
+            if length > BODY_LIMIT:
+                raise ValueError('Answer too large')
+            value = json.loads(self.rfile.read(length) or b'{}')
+            if not isinstance(value, dict):
+                raise ValueError('An answer must be a JSON object')
+            return value
+
         def do_GET(self):
+            if not self.addressed():
+                return self.fail(403, 'The board answers only on this machine')
             url = urlparse(self.path)
             query = parse_qs(url.query)
             try:
@@ -805,15 +930,31 @@ def make_handler(reports):
                 if url.path == '/api/test-evidence':
                     result = history.evidence(query.get('version', [''])[0], query.get('id', [''])[0])
                     return self.history_response(json.dumps(result, separators=(',', ':')).encode())
-                if url.path == '/api/tests':
-                    from org.metadatacenter.test_monitor import inventory, compact_inventory
-                    # A custom report root is isolated from this machine's estate evidence.
-                    home = reports.parent.parent
-                    ci = None if reports == home / '.cedar/reports' else reports / 'local-ci'
-                    result = inventory(home, reports, ci, query.get('machine', [None])[0])
-                    if query.get('compact') == ['1']:
-                        result = compact_inventory(result)
-                    return self.respond(200, json.dumps(result, separators=(',', ':')).encode())
+                if url.path == '/api/test-rows':
+                    try:
+                        page = int(query.get('page', ['0'])[0])
+                        page_size = int(query.get('pageSize', ['100'])[0])
+                    except ValueError as error:
+                        raise ValueError('Invalid page parameter') from error
+                    result = history.rows(
+                        query.get('version', [''])[0],
+                        view=query.get('view', ['attention'])[0],
+                        category=query.get('category', ['all'])[0],
+                        query=query.get('q', [''])[0],
+                        page=page,
+                        page_size=page_size,
+                    )
+                    return self.history_response(json.dumps(result, separators=(',', ':')).encode())
+                if url.path == '/api/test-runs':
+                    result = history.runs(
+                        query.get('version', [''])[0],
+                        category=query.get('category', ['all'])[0],
+                        query=query.get('q', [''])[0],
+                    )
+                    return self.history_response(json.dumps(result, separators=(',', ':')).encode())
+                if url.path == '/api/test-run':
+                    result = history.run_evidence(query.get('version', [''])[0], query.get('id', [''])[0])
+                    return self.history_response(json.dumps(result, separators=(',', ':')).encode())
                 if url.path == '/api/index':
                     captures = discover_captures(reports)
                     latest = latest_captures(reports, captures)
@@ -835,30 +976,30 @@ def make_handler(reports):
                 return self.fail(409, str(error))
             except (OSError, ValueError, KeyError) as error:
                 return self.fail(400, str(error))
+            except Exception as error:
+                return self.fail(500, f'{type(error).__name__}: {error}')
             self.fail(404, 'Not found')
 
         def do_POST(self):
             endpoint = urlparse(self.path).path
             if endpoint not in ('/api/answer', '/api/screen-note', '/api/test-sync'):
                 return self.fail(404, 'Not found')
-            origin = self.headers.get('Origin')
-            if origin and urlparse(origin).hostname not in ('127.0.0.1', 'localhost', '::1'):
+            if not self.addressed() or not self.from_board():
                 return self.fail(403, 'Answers are accepted from this board only')
-            if endpoint == '/api/test-sync':
-                if not shared:
-                    return self.fail(404, 'This report root does not share history')
-                from org.metadatacenter.test_history_sync import sync_now
-                return self.respond(200, json.dumps(sync_now(home, environment)).encode())
+            if endpoint == '/api/test-sync' and not shared:
+                return self.fail(404, 'This report root does not share history')
             try:
-                length = int(self.headers.get('Content-Length', '0'))
-                if length > 20000:
-                    raise ValueError('Answer too large')
-                body = json.loads(self.rfile.read(length) or b'{}')
-                with _BOARD_WRITES:
-                    stored = (record_screen_note if endpoint == '/api/screen-note' else record_answer)(reports, body)
+                body = self.body()
+                if endpoint == '/api/test-sync':
+                    result = exchange()
+                else:
+                    with _BOARD_WRITES:
+                        result = (record_screen_note if endpoint == '/api/screen-note' else record_answer)(reports, body)
             except (ValueError, TypeError) as error:
                 return self.fail(400, str(error))
-            self.respond(200, json.dumps(stored).encode())
+            except Exception as error:
+                return self.fail(500, f'{type(error).__name__}: {error}')
+            self.respond(200, json.dumps(result).encode())
 
         def log_message(self, *args):
             pass

@@ -411,6 +411,20 @@ sys.exit(worker.work(sys.argv[2]))
     assert 'private diagnostic' not in json.dumps(status)
 
 
+def test_an_inspection_keeps_the_profile_it_loads_to_itself(tmp_path, monkeypatch):
+    from org.metadatacenter.util.InvocationContext import invocation_environment
+
+    def inspect(home, target, verify_runtime):
+        invocation_environment()['CEDAR_FROM_PROFILE'] = 'server'
+        return {'home': home, 'inherited': invocation_environment()['CEDAR_FROM_CALLER'], 'verified': verify_runtime}
+
+    monkeypatch.setenv('CEDAR_FROM_CALLER', 'yes')
+    monkeypatch.setattr(server, '_inspect_checkout', inspect)
+    assert server.inspect_checkout(tmp_path, 'staging', True) == {
+        'home': tmp_path, 'inherited': 'yes', 'verified': True}
+    assert 'CEDAR_FROM_PROFILE' not in invocation_environment()
+
+
 def test_server_profile_and_status_require_correct_origins_and_current_binaries(tmp_path, monkeypatch):
     from org.metadatacenter.util.ModeManager import ModeManager
     from org.metadatacenter.util.ProcessRunner import CommandOutput
@@ -418,6 +432,9 @@ def test_server_profile_and_status_require_correct_origins_and_current_binaries(
     from org.metadatacenter.worker.NativeWorker import NativeWorker
 
     host = server.DOMAINS['staging']
+    # Keep the workstation's Keycloak installation and placeholders out of the mock server.
+    for name in (*ModeManager.SERVER_SECRETS, 'CEDAR_KEYCLOAK_HOME'):
+        monkeypatch.delenv(name, raising=False)
     for name, value in {
         'CEDAR_HOME': str(tmp_path), 'CEDAR_HOST': host,
         'CEDAR_FRONTEND_BEHAVIOR': 'server', 'CEDAR_FRONTEND_TARGET': 'server',

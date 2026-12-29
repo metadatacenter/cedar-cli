@@ -2,14 +2,19 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 from contextlib import contextmanager
 from contextvars import ContextVar
 import datetime as dt
+import http.client
 import json
-import os
 from pathlib import Path
 import re
 import urllib.error
 import urllib.request
 
 from org.metadatacenter.util.Util import Util
+from org.metadatacenter.util.DockerImages import DockerImages
+
+
+class TrainStateNotFound(ValueError):
+    """The state server confirmed a missing record with HTTP 404."""
 
 
 class BuildTrain:
@@ -26,7 +31,7 @@ class BuildTrain:
 
     @classmethod
     def validate(cls, version):
-        if not version or not cls.VERSION_RE.fullmatch(version):
+        if not isinstance(version, str) or not cls.VERSION_RE.fullmatch(version):
             raise ValueError(
                 f'invalid train {version!r}; expected 2.9.3-dev.YYYYMMDD.HHMM'
             )
@@ -57,13 +62,18 @@ class BuildTrain:
         url = cls.state_url(relative_path)
         try:
             with opener(url, timeout=15) as response:
-                return json.load(response)
+                payload = json.load(response)
         except urllib.error.HTTPError as error:
             if error.code == 404:
-                raise ValueError(f'build-train state does not exist: {relative_path}') from error
+                raise TrainStateNotFound(f'build-train state does not exist: {relative_path}') from error
             raise ValueError(f'cannot read build-train state: HTTP {error.code}') from error
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
-            raise ValueError(f'cannot read build-train state: {error}') from error
+        except (http.client.HTTPException, OSError, ValueError) as error:
+            raise ValueError(
+                f'cannot read build-train state: {relative_path} ({type(error).__name__})'
+            ) from error
+        if not isinstance(payload, dict):
+            raise ValueError(f'expected a build-train state object: {relative_path}')
+        return payload
 
     @classmethod
     def state_url(cls, relative_path):
@@ -139,9 +149,12 @@ class DockerTrain(BuildTrain):
         if not path.is_relative_to(directory / 'docker'):
             raise ValueError('Candidate state must be a Docker verification record')
         try:
-            return json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError) as error:
+            payload = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
             raise ValueError(f'Cannot read verified candidate: {relative_path}') from error
+        if not isinstance(payload, dict):
+            raise ValueError(f'Invalid verified candidate: {relative_path}')
+        return payload
 
     @classmethod
     def current(cls, environment=None, opener=None):
@@ -156,8 +169,16 @@ class DockerTrain(BuildTrain):
     def completion(cls, version, opener=None):
         version = cls.validate(version)
         payload = cls._read(f'docker/completed/{version}.json', opener=opener)
-        if payload.get('version') != version:
+        cls.validate_completion(version, payload)
+        return payload
+
+    @staticmethod
+    def validate_completion(version, payload):
+        """Return the unique image names after checking their train tags and digests."""
+        if not isinstance(payload, dict) or payload.get('version') != version:
             raise ValueError(f'Docker completion record does not describe {version}')
+        if 'plan' in payload and payload['plan'] != f'docker/trains/{version}.json':
+            raise ValueError(f'Docker completion record names the wrong plan for {version}')
         images = payload.get('images')
         if not isinstance(images, list) or not images:
             raise ValueError(f'Docker completion record for {version} has no images')
@@ -171,10 +192,11 @@ class DockerTrain(BuildTrain):
             digest = image.get('digest')
             if not isinstance(name, str) or not name.startswith('cedar-'):
                 raise ValueError(f'Docker completion record for {version} has an invalid image name')
-            if not isinstance(reference, str) or reference.rsplit(':', 1)[-1] != version:
+            if not isinstance(reference, str) or not reference.endswith(f'/{name}:{version}'):
                 raise ValueError(
                     f'Docker completion record for {version} has an invalid image reference'
                 )
+            DockerImages.validate_image_prefix(reference.rpartition('/')[0])
             if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
                 raise ValueError(
                     f'Docker completion record for {version} has an invalid image digest'
@@ -183,7 +205,7 @@ class DockerTrain(BuildTrain):
                 raise ValueError(f'Docker completion record for {version} has duplicate images')
             names.add(name)
             references.add(reference)
-        return payload
+        return names
 
     @classmethod
     def completed(cls, version, opener=None):

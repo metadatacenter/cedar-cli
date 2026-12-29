@@ -1,11 +1,13 @@
 """CEDAR release planning."""
 from __future__ import annotations
+from org.metadatacenter.docker_support.policy import CORE_IMAGE_COUNT
 from org.metadatacenter.util.BuildTrain import BuildTrain
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 import copy
+import functools
 import datetime as dt
 import re
-import urllib.request
+import urllib.parse
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
 )
@@ -39,6 +41,7 @@ from org.metadatacenter.release_support.policy import (
 from org.metadatacenter.release_support.transport import (
     HttpClient,
     TrainState,
+    required,
 )
 
 
@@ -52,10 +55,8 @@ class ReleasePlanner:
             PUBLIC_NPM_REGISTRY.rstrip("/") + "/"
             + urllib.parse.quote(name, safe="")
         )
-        result = self.http.read_json(package_url)
-        assert result is not None
-        metadata, _ = result
-        record = metadata.get("versions", {}).get(version)
+        metadata, _ = required(self.http.read_json(package_url), package_url)
+        record = (metadata.get("versions") or {}).get(version)
         if not isinstance(record, dict):
             raise ReleaseError(f"npmjs does not contain {name}@{version}")
         return record
@@ -73,8 +74,7 @@ class ReleasePlanner:
             # Immutable trains captured before the ops reorganization retain the old layout.
             url = url.replace(f"/ops/build/{filename}", f"/ops/{filename}")
             result = self.http.read_json(url)
-        assert result is not None
-        config, content = result
+        config, content = required(result, url)
         return config, url, _sha256(content)
 
     def _repository_json(
@@ -89,9 +89,7 @@ class ReleasePlanner:
             f"https://raw.githubusercontent.com/metadatacenter/{repository}/"
             f"{revision}/{relative}"
         )
-        result = self.http.read_json(url)
-        assert result is not None
-        value, content = result
+        value, content = required(self.http.read_json(url), url)
         return value, url, _sha256(content)
 
     @staticmethod
@@ -288,7 +286,7 @@ class ReleasePlanner:
 
     @staticmethod
     def _distribution(identity: str, record: dict) -> tuple[str, str]:
-        distribution = record.get("dist", {})
+        distribution = record.get("dist") or {}
         tarball_url = distribution.get("tarball")
         integrity = distribution.get("integrity")
         if not isinstance(tarball_url, str) or not isinstance(integrity, str):
@@ -321,10 +319,10 @@ class ReleasePlanner:
         planned_names = [item.get("image") for item in planned if isinstance(item, dict)]
         verified_names = [item.get("image") for item in verified if isinstance(item, dict)]
         if (
-            len(planned_names) != 27 or len(set(planned_names)) != 27
+            len(planned_names) != CORE_IMAGE_COUNT or len(set(planned_names)) != CORE_IMAGE_COUNT
             or verified_names != planned_names
         ):
-            raise ReleaseError("Docker train is not complete for all 27 planned images")
+            raise ReleaseError(f"Docker train is not complete for all {CORE_IMAGE_COUNT} planned images")
         for item in verified:
             if not re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest", "")):
                 raise ReleaseError(
@@ -445,8 +443,7 @@ class ReleasePlanner:
             raise ReleaseError("npm completion CEE record has no tarball and integrity")
         if not isinstance(dev_tarball_sha256, str) or not SHA256_RE.fullmatch(dev_tarball_sha256):
             raise ReleaseError("npm completion CEE record has no valid tarball SHA-256")
-        dev_tarball = self.http.read(dev_url)
-        assert dev_tarball is not None
+        dev_tarball = required(self.http.read(dev_url), dev_url)
         _verify_integrity(f"{DEV_CEE_NAME}@{dev_version}", dev_tarball, dev_integrity)
         if _sha256(dev_tarball) != dev_tarball_sha256:
             raise ReleaseError("train CEE tarball does not match its recorded SHA-256")
@@ -455,8 +452,7 @@ class ReleasePlanner:
         public_url, public_integrity = self._distribution(
             f"{PUBLIC_CEE_NAME}@{cee_version}", public_record
         )
-        public_tarball = self.http.read(public_url)
-        assert public_tarball is not None
+        public_tarball = required(self.http.read(public_url), public_url)
         _verify_integrity(
             f"{PUBLIC_CEE_NAME}@{cee_version}", public_tarball, public_integrity
         )
@@ -472,6 +468,9 @@ class ReleasePlanner:
         if len(token_components) > 1:
             raise ReleaseError('Train repeats the CEE design-token component')
         token_spec = token_components[0]['version'] if token_components else None
+        # CEE, CED and CEVCD are usually built against one model, downloaded here once for all.
+        model_runtime = functools.lru_cache(maxsize=None)(
+            lambda version: load_model_runtime(self.http, version))
         cee_proof = compare_cee_packages(
             dev_tarball,
             dev_version,
@@ -479,7 +478,7 @@ class ReleasePlanner:
             cee_version,
             development_allow_scripts=development_allow_scripts,
             development_design_tokens_spec=token_spec,
-            model_runtime_loader=lambda version: load_model_runtime(self.http, version),
+            model_runtime_loader=model_runtime,
         )
         # The CED and CEVCD loop below reuses the names this record is built from, so the record is
         # complete before that loop runs.
@@ -532,7 +531,7 @@ class ReleasePlanner:
                 raise ReleaseError(f"Train has no retained copy of {identity}")
             if not str(retained.get('tarball', '')).startswith(retained_registry):
                 raise ReleaseError(f"Train's retained copy of {identity} is outside {retained_registry}")
-            payload = self.http.read(retained['tarball'])
+            payload = required(self.http.read(retained['tarball']), retained['tarball'])
             _verify_integrity(published['name'], payload, retained['integrity'])
             if _sha256(payload) != retained['tarballSha256']:
                 raise ReleaseError('Train component tarball hash mismatch')
@@ -564,16 +563,14 @@ class ReleasePlanner:
             identity = f"{component.public_name}@{version}"
             public = self._public_record(version, component.public_name)
             public_url, public_integrity = self._distribution(identity, public)
-            public_tarball = self.http.read(public_url)
-            assert public_tarball is not None
+            public_tarball = required(self.http.read(public_url), public_url)
             _verify_integrity(identity, public_tarball, public_integrity)
             fetched[component.public_name] = {
                 "version": version, "tarball": public_url, "integrity": public_integrity,
                 "tarballSha256": _sha256(public_tarball)}
             proof = compare_component_packages(
                 component, dev_tarball, planned['version'], public_tarball, version,
-                model_runtime_loader=lambda model_version: load_model_runtime(
-                    self.http, model_version),
+                model_runtime_loader=model_runtime,
             )
             package = {
                 "name": component.public_name,

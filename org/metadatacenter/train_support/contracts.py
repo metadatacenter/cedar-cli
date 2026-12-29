@@ -145,6 +145,9 @@ _MANIFEST_DIFF_LINE_RE = re.compile(
 _LOCK_PACKAGE_NAME_DIFF_RE = re.compile(
     r'^[+-]\s*"name"\s*:\s*"(?:@org\.metadatacenter/)?cedar-(?:model-typescript-library|embeddable-[a-z-]+)"\s*,?\s*$'
 )
+# The line a release moves in every POM. Any other version, a dependency's or a plugin's, can change
+# what a Java contract compiles.
+_SNAPSHOT_VERSION_DIFF_LINE_RE = re.compile(r"^[+-]\s*<version>\d+\.\d+\.\d+-SNAPSHOT</version>\s*$")
 _CEE_LOAD_TRACE_PATH = (
     "src/app/modules/shared/components/cedar-embeddable-metadata-editor/"
     "cedar-embeddable-metadata-editor.component.ts"
@@ -187,7 +190,7 @@ def _is_non_contract_file_change(file_entry: dict) -> bool:
         if not changed_lines:
             return True
         if name == "pom.xml":
-            return all("<version>" in line for line in changed_lines)
+            return all(_SNAPSHOT_VERSION_DIFF_LINE_RE.match(line) for line in changed_lines)
         return all(
             _MANIFEST_DIFF_LINE_RE.match(line)
             or (name in ("package-lock.json", "package-dist.json") and _LOCK_PACKAGE_NAME_DIFF_RE.match(line))

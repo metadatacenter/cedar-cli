@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from org.metadatacenter.train_support import preflight
-from org.metadatacenter.util.BuildTrain import BuildTrain
+from org.metadatacenter.util.BuildTrain import BuildTrain, TrainStateNotFound
 from org.metadatacenter.util.Util import Util
 
 REST_HEAD = "a" * 40
@@ -169,8 +169,7 @@ class PhaseTest(unittest.TestCase):
                  "_mcp_ci_preflight", "_ci_env_preflight", "_test_tag_preflight")
         mocks = {}
         with ExitStack() as stack:
-            stack.enter_context(patch.object(BuildTrain, "_read", side_effect=ValueError(
-                "build-train state does not exist")))
+            stack.enter_context(patch.object(BuildTrain, "_read", side_effect=TrainStateNotFound()))
             stack.enter_context(patch.object(preflight, "_configuration_summary",
                                              return_value=(43, "model", "cee", 7, 3)))
             stack.enter_context(patch.object(preflight._survey_component, "_open_work", return_value=[]))

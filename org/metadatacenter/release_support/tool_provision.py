@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -109,9 +110,12 @@ def provision_npm_tools(cedar_home: str | Path, environment: dict, *,
     try:
         for name in ("package.json", "package-lock.json"):
             shutil.copy2(source / name, work / name)
-        result = (runner or subprocess.run)(
-            ["npm", "ci", "--no-audit", "--no-fund", "--loglevel=error"],
-            cwd=work, env=environment, text=True, capture_output=True, check=False)
+        try:
+            result = (runner or subprocess.run)(
+                ["npm", "ci", "--no-audit", "--no-fund", "--loglevel=error"],
+                cwd=work, env=environment, text=True, capture_output=True, check=False)
+        except OSError as error:
+            raise ToolProvisionError(f"npm could not be run for the pinned npm tools: {error}") from error
         if result.returncode:
             detail = (result.stderr or result.stdout or "").strip().splitlines()[-1:] or [""]
             raise ToolProvisionError(f"npm ci for the pinned npm tools failed: {detail[0]}")
@@ -139,6 +143,56 @@ def python_candidates(version: str) -> list[str]:
     ]
 
 
+def _uv_python(root: Path, shims: Path, version: str, environment: dict, run: Runner) -> str:
+    """The managed interpreter of the declared version, which ``uv`` installs only when absent.
+
+    ``uv`` is asked for a managed Python alone. Left to itself it answers with the virtual
+    environment it stands in, which belongs to whoever made it.
+    """
+    managed = root / "uv-python"
+    current = shims / "python3"
+    if current.is_symlink() and current.exists() and Path(os.readlink(current)).is_relative_to(managed):
+        return os.readlink(current)
+    uv_environment = {**environment, "UV_PYTHON_INSTALL_DIR": str(managed),
+                      "UV_PYTHON_PREFERENCE": "only-managed"}
+
+    def uv(*arguments):
+        return run(["uv", "python", *arguments, version], env=uv_environment,
+                   text=True, capture_output=True, check=False)
+
+    try:
+        found = uv("find", "--system")
+        if found.returncode or not (found.stdout or "").strip():
+            installed = uv("install")
+            found = uv("find", "--system") if installed.returncode == 0 else installed
+    except OSError as error:
+        raise ToolProvisionError(
+            f"no Python {version} is installed and uv is unavailable to install one: {error}") from error
+    if found.returncode or not (found.stdout or "").strip():
+        detail = (found.stderr or "").strip().splitlines()[-1:]
+        raise ToolProvisionError(f"no Python {version} is installed and uv could not install one"
+                                 + (f": {detail[0]}" if detail else ""))
+    return found.stdout.strip().splitlines()[-1]
+
+
+def _points_at(link: Path, target: str) -> bool:
+    """Whether `link` is a link to `target`. macOS refuses to read one that is being replaced."""
+    try:
+        return os.readlink(link) == target
+    except OSError:
+        return False
+
+
+def _link(link: Path, target: str) -> None:
+    """Point `link` at `target` in one step, under a name no concurrent command shares."""
+    temporary = link.with_name(f".{link.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.new")
+    try:
+        temporary.symlink_to(target)
+        os.replace(temporary, link)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def provision_python(cedar_home: str | Path, environment: dict, *,
                      toolchain: Toolchain = TOOLCHAIN, runner: Runner | None = None,
                      exists: Callable[[str], bool] | None = None) -> Path:
@@ -152,31 +206,18 @@ def provision_python(cedar_home: str | Path, environment: dict, *,
     exists = exists or (lambda path: Path(path).is_file())
     version = toolchain.python_version
     root = toolchain_root(cedar_home)
+    shims = root / f"python-{version}" / "bin"
     interpreter = next((path for path in python_candidates(version) if exists(path)), None)
     if interpreter is None:
-        uv_environment = {**environment, "UV_PYTHON_INSTALL_DIR": str(root / "uv-python")}
-        try:
-            install = run(["uv", "python", "install", version], env=uv_environment,
-                          text=True, capture_output=True, check=False)
-            found = run(["uv", "python", "find", version], env=uv_environment,
-                        text=True, capture_output=True, check=False) if install.returncode == 0 else install
-        except OSError as error:
-            raise ToolProvisionError(
-                f"no Python {version} is installed and uv is unavailable to install one: {error}") from error
-        if found.returncode or not (found.stdout or "").strip():
-            raise ToolProvisionError(f"no Python {version} is installed and uv could not install one")
-        interpreter = found.stdout.strip().splitlines()[-1]
-    shims = root / f"python-{version}" / "bin"
-    shims.mkdir(parents=True, exist_ok=True)
-    for name in ("python3", "python"):
-        link = shims / name
-        if link.is_symlink() and os.readlink(link) == interpreter:
-            continue
-        temporary = shims / f".{name}.new"
-        if temporary.is_symlink() or temporary.exists():
-            temporary.unlink()
-        temporary.symlink_to(interpreter)
-        os.replace(temporary, link)
+        interpreter = _uv_python(root, shims, version, environment, run)
+    try:
+        shims.mkdir(parents=True, exist_ok=True)
+        for name in ("python3", "python"):
+            link = shims / name
+            if not _points_at(link, interpreter):
+                _link(link, interpreter)
+    except OSError as error:
+        raise ToolProvisionError(f"Python {version} could not be linked under {shims}: {error}") from error
     return shims
 
 

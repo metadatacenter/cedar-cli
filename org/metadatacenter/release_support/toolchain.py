@@ -1,9 +1,10 @@
 """CEDAR release toolchain."""
 from __future__ import annotations
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import os
 import platform
 import re
+import shutil
 import subprocess
 from org.metadatacenter.release_support.node_provision import NodeProvisionError, provision_node
 from org.metadatacenter.release_support.policy import (
@@ -17,6 +18,36 @@ from org.metadatacenter.release_support.toolchain_manifest import TOOLCHAIN, ver
 # What a release resolves, and what the workstation commands (build, native, local CI) add to it.
 RELEASE_TOOLS = ("java", "node")
 WORKSTATION_TOOLS = ("java", "node", "python", "maven", "npm-tools", "chrome", "playwright-image")
+MACOS_DOCKER_APPLICATION_BIN = "/Applications/Docker.app/Contents/Resources/bin"
+
+
+def docker_candidate_directories(environment: dict, *, system: str | None = None) -> tuple[str, ...]:
+    """Standard macOS directories where Docker Desktop installs the `docker` CLI."""
+    if (system or platform.system()) != "Darwin":
+        return ()
+    candidates = []
+    home = environment.get("HOME")
+    if home:
+        candidates.append(str(Path(home) / ".docker" / "bin"))
+    candidates.append(MACOS_DOCKER_APPLICATION_BIN)
+    return tuple(candidates)
+
+
+def ensure_docker_on_path(environment: dict, *, system: str | None = None, exists=None) -> str | None:
+    """Append a standard macOS Docker Desktop bin directory when `docker` is missing from PATH."""
+    if shutil.which("docker", path=environment.get("PATH", "")) is not None:
+        return None
+    check = exists or (lambda path: Path(path).is_file())
+    for directory in docker_candidate_directories(environment, system=system):
+        if not check(str(Path(directory) / "docker")):
+            continue
+        current = environment.get("PATH", "")
+        entries = [entry for entry in current.split(os.pathsep) if entry]
+        if directory not in entries:
+            entries.append(directory)
+            environment["PATH"] = os.pathsep.join(entries)
+        return directory
+    return None
 
 
 def java_remediation() -> str:
@@ -99,6 +130,13 @@ class ToolchainResolver:
         current = self.environment.get("PATH", "")
         self.environment["PATH"] = f"{directory}{os.pathsep}{current}" if current else directory
 
+    def _append_path(self, directory: str) -> None:
+        current = self.environment.get("PATH", "")
+        entries = [entry for entry in current.split(os.pathsep) if entry]
+        if directory not in entries:
+            entries.append(directory)
+            self.environment["PATH"] = os.pathsep.join(entries)
+
     def resolve(self) -> list[str]:
         """Substitute what the release needs and report each substitution in one line."""
         steps = {
@@ -166,17 +204,32 @@ class ToolchainResolver:
         """Hold the local Playwright image tag to the pinned digest, when Docker is here at all.
 
         A host without Docker runs no container tests, so its absence is not worth a note here;
-        `cedarcli check toolchain` still reports it.
+        `cedarcli check toolchain` still reports it. On macOS, Docker Desktop puts its CLI directory
+        on PATH only in login shells, so non-interactive sessions fall back to the standard Docker
+        Desktop CLI directories before concluding Docker is absent.
         """
+        notes = []
         code, _, _ = self._capture(["docker", "version", "--format", "{{.Server.Version}}"])
+        if code != 0 and shutil.which("docker", path=self.environment.get("PATH", "")) is None:
+            for directory in docker_candidate_directories(self.environment, system=self.system):
+                binary = str(Path(directory) / "docker")
+                if not self.exists(binary):
+                    continue
+                candidate_code, _, _ = self._capture(
+                    [binary, "version", "--format", "{{.Server.Version}}"])
+                if candidate_code == 0:
+                    self._append_path(directory)
+                    notes.append(f"Docker from {directory}; the shell offered no docker on PATH")
+                    code = 0
+                    break
         if code != 0:
-            return []
+            return notes
         try:
             self.provision_playwright_image(dict(self.environment))
         except Exception as error:  # a provisioner reports its own reason; any failure is a note
-            return [f"Playwright image {TOOLCHAIN.playwright_image} could not be held to "
-                    f"{TOOLCHAIN.playwright_image_digest}: {error}"]
-        return []
+            notes.append(f"Playwright image {TOOLCHAIN.playwright_image} could not be held to "
+                         f"{TOOLCHAIN.playwright_image_digest}: {error}")
+        return notes
 
     def _provisioned(self, label, provision, offered, *, after=None, source=None,
                      quiet_when_present=False) -> list[str]:
@@ -199,15 +252,20 @@ class ToolchainResolver:
     def _resolve_java(self) -> list[str]:
         code, _, stderr = self._capture(["java", "-version"])
         major = self._java_major(stderr) if code == 0 else None
-        if major == REQUIRED_JAVA_MAJOR:
+        compiles = self._has_compiler(shutil.which("java", path=self.environment.get("PATH")))
+        if major == REQUIRED_JAVA_MAJOR and compiles:
             return []
         home = self._java_home()
         if not home:
             return []
         self.environment["JAVA_HOME"] = home
         self._prepend_path(str(Path(home) / "bin"))
-        offered = f"Java {major}" if major else "no working java"
+        offered = f"Java {major}{'' if compiles else ' without a compiler'}" if major else "no working java"
         return [f"Java {REQUIRED_JAVA_MAJOR} from {home}; the shell offered {offered}"]
+
+    def _has_compiler(self, java: str | None) -> bool:
+        """Whether a java belongs to a JDK. One that cannot be located is given the benefit of it."""
+        return java is None or self.exists(str(Path(os.path.realpath(java)).with_name("javac")))
 
     def _java_home(self) -> str | None:
         if self.system == "Darwin":
@@ -218,7 +276,7 @@ class ToolchainResolver:
             candidates = list(self.jvms())
         for candidate in candidates:
             java = str(Path(candidate) / "bin" / "java")
-            if not self.exists(java):
+            if not self.exists(java) or not self._has_compiler(java):
                 continue
             code, _, stderr = self._capture([java, "-version"])
             if code == 0 and self._java_major(stderr) == REQUIRED_JAVA_MAJOR:

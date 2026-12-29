@@ -5,7 +5,8 @@ from org.metadatacenter.model.DockerComponentTarget import (
     DockerFrontendTarget,
     DockerMicroserviceTarget,
 )
-from org.metadatacenter.util.ModeManager import ModeError, ModeManager
+from org.metadatacenter.util.CliResult import exit_on_failure, exit_on_mode_error
+from org.metadatacenter.util.ModeManager import ModeManager
 from org.metadatacenter.worker.DockerWorker import DockerWorker
 
 app = typer.Typer(no_args_is_help=True)
@@ -14,16 +15,8 @@ console = Console()
 
 @app.callback()
 def require_docker_mode():
-    try:
+    with exit_on_mode_error(console):
         ModeManager.require_surface("docker", check_runtime=False)
-    except ModeError as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)
-
-
-def exit_on_failure(returncode):
-    if returncode:
-        raise typer.Exit(code=returncode)
 
 
 @app.command("all", help="Stop the active Docker deployment without removing named data volumes.")

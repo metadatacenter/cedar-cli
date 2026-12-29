@@ -3,7 +3,10 @@ import io
 import json
 import os
 import datetime as _train_status_dt
+import shutil
+import subprocess
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
@@ -12,9 +15,11 @@ from unittest.mock import patch
 from typer.testing import CliRunner
 
 from org.metadatacenter import build, publish, smoke_gate
-from org.metadatacenter.util.BuildTrain import BuildTrain, DockerTrain, NpmTrain
+from org.metadatacenter.train_support import status as train_status, workflow as train_workflow
+from org.metadatacenter.util.BuildTrain import BuildTrain, DockerTrain, NpmTrain, TrainStateNotFound
 from org.metadatacenter.util.Util import Util
 from org.metadatacenter.worker.BuildTrainWorker import BuildTrainWorker
+from tests.train_fixtures import completed_stage
 
 
 class Response(io.BytesIO):
@@ -164,7 +169,7 @@ class BuildTrainTest(unittest.TestCase):
         self.assertIn('No such option', result.output)
 
     @patch("org.metadatacenter.train_support.preflight._preflight", return_value=((44, 'model', 'cee', 7, 3), None))
-    @patch.object(BuildTrain, '_read', side_effect=ValueError('build-train state does not exist'))
+    @patch.object(BuildTrain, '_read', side_effect=TrainStateNotFound())
     @patch("org.metadatacenter.train_support.workflow._workflow_run", return_value={
         'databaseId': 42, 'status': 'completed', 'conclusion': 'failure'})
     @patch('org.metadatacenter.worker.BuildTrainWorker.subprocess.run')
@@ -180,7 +185,7 @@ class BuildTrainTest(unittest.TestCase):
         self.assertIn('actions/runs/42', result.output)
 
     @patch("org.metadatacenter.train_support.preflight._preflight")
-    @patch.object(BuildTrain, '_read', return_value={})
+    @patch.object(BuildTrain, '_read', side_effect=completed_stage)
     @patch('org.metadatacenter.worker.BuildTrainWorker.subprocess.run')
     def test_completed_train_is_never_dispatched_again(self, run, _read, _preflight):
         result = self.runner.invoke(publish.app, ['train', '--resume', '2.9.3-dev.20260824.1847'])
@@ -199,7 +204,7 @@ class BuildTrainTest(unittest.TestCase):
 
     def test_completion_record_wins_over_cancelled_duplicate_workflow(self):
         with (
-            patch.object(BuildTrain, '_read', return_value={}),
+            patch.object(BuildTrain, '_read', side_effect=completed_stage),
             patch('org.metadatacenter.train_support.workflow._workflow_run', return_value={'databaseId': 2}),
             patch('org.metadatacenter.train_support.workflow._workflow_progress',
                   return_value={'status': 'completed', 'conclusion': 'cancelled'}),
@@ -218,7 +223,7 @@ class BuildTrainTest(unittest.TestCase):
             patch.object(BuildTrain, 'allocate', return_value='2.9.3-dev.20260824.1847'),
             patch.object(
                 BuildTrain, '_read',
-                side_effect=ValueError('build-train state does not exist'),
+                side_effect=TrainStateNotFound(),
             ),
             patch("org.metadatacenter.train_support.preflight._configuration_summary",
                 return_value=(44, 'cedar-model-typescript-library',
@@ -273,13 +278,14 @@ class BuildTrainTest(unittest.TestCase):
         def state(path):
             if path in {f'trains/{version}.json', f'completed/{version}.json'}:
                 return {'version': version}
-            raise ValueError('build-train state does not exist')
+            raise TrainStateNotFound()
 
         subprocess_result = type('Result', (), {
             'returncode': 0, 'stdout': '', 'stderr': '',
         })()
         with (
             patch.object(BuildTrain, '_read', side_effect=state),
+            patch.object(train_workflow, '_workflow_run', return_value=None),
             patch("org.metadatacenter.train_support.preflight._configuration_summary",
                 return_value=(44, 'cedar-model-typescript-library',
                               'cedar-embeddable-editor', 7, 3),
@@ -353,7 +359,7 @@ class BuildTrainTest(unittest.TestCase):
         read.side_effect = lambda path: (
             {'version': '2.9.3-dev.20260824.1847'}
             if path.startswith(('trains/', 'completed/', 'npm/'))
-            else (_ for _ in ()).throw(ValueError('build-train state does not exist'))
+            else (_ for _ in ()).throw(TrainStateNotFound())
         )
         result = self.runner.invoke(publish.app, [
             'train-status', '2.9.3-dev.20260824.1847',
@@ -377,7 +383,7 @@ class BuildTrainTest(unittest.TestCase):
     def _recorded_except_docker(path):
         if path.startswith(('trains/', 'completed/', 'npm/')):
             return {'version': '2.9.3-dev.20260824.1847'}
-        raise ValueError('build-train state does not exist')
+        raise TrainStateNotFound()
 
     @staticmethod
     def _concluded(seconds_ago):
@@ -415,9 +421,32 @@ class BuildTrainTest(unittest.TestCase):
         self.assertNotIn('Decision: completing', result.output)
         self.assertIn('source state is recorded and publication is incomplete', result.output)
 
+    def test_a_clock_behind_github_s_does_not_read_as_stopped_long_ago(self):
+        self.assertTrue(train_status._finishing(self._concluded(-20)))
+        self.assertTrue(train_status._finishing(self._concluded(20)))
+        self.assertFalse(train_status._finishing(self._concluded(3600)))
+        self.assertFalse(train_status._finishing(self._concluded(-3600)))
+
+    def test_progress_says_when_the_workflow_ended(self):
+        ended = '2026-08-24T18:47:00Z'
+        answers = {
+            'jobs': {'total_count': 0, 'jobs': []},
+            'run': {'status': 'completed', 'conclusion': 'success', 'updated_at': ended,
+                    'html_url': 'https://github.com/run/13', 'run_attempt': 1},
+        }
+
+        def api(command, **_kwargs):
+            body = answers['jobs' if '/jobs' in ' '.join(command) else 'run']
+            return subprocess.CompletedProcess(command, 0, json.dumps(body), '')
+
+        with patch('subprocess.run', side_effect=api):
+            progress = train_workflow._workflow_progress(13)
+
+        self.assertEqual(ended, progress['updatedAt'])
+
     @staticmethod
     def _complete_train(path):
-        return {'version': '2.9.3-dev.20260824.1847', 'repositories': {'repo-one': 'a' * 40}}
+        return {**completed_stage(path), 'repositories': {'repo-one': 'a' * 40}}
 
     def _train_status_with_survey(self, survey_result):
         with patch.object(BuildTrain, '_read', side_effect=self._complete_train), \
@@ -490,7 +519,7 @@ class BuildTrainTest(unittest.TestCase):
         def state(path):
             if path == f'trains/{version}.json':
                 return {'version': version}
-            raise ValueError('build-train state does not exist')
+            raise TrainStateNotFound()
 
         workflow = {'databaseId': 12, 'status': 'completed', 'conclusion': 'failure'}
         progress = {
@@ -516,7 +545,7 @@ class BuildTrainTest(unittest.TestCase):
     def test_failure_before_source_state_requires_a_new_train(self):
         version = '2.9.3-dev.20260824.1847'
         with patch.object(
-                BuildTrain, '_read', side_effect=ValueError('build-train state does not exist')), \
+                BuildTrain, '_read', side_effect=TrainStateNotFound()), \
                 patch("org.metadatacenter.train_support.workflow._workflow_run", return_value=None):
             result = self.runner.invoke(publish.app, ['train-status', version])
 
@@ -540,7 +569,7 @@ class BuildTrainTest(unittest.TestCase):
             'status': 'completed', 'conclusion': 'success', 'url': 'https://example/run/13',
             'jobs': running['jobs'],
         }
-        with patch.object(BuildTrain, '_read', return_value={'version': version}), \
+        with patch.object(BuildTrain, '_read', side_effect=completed_stage), \
                 patch("org.metadatacenter.train_support.workflow._workflow_run", return_value=workflow), \
                 patch("org.metadatacenter.train_support.workflow._workflow_progress", side_effect=[running, complete]), \
                 patch('org.metadatacenter.worker.BuildTrainWorker.time.sleep') as sleep:
@@ -572,7 +601,7 @@ class BuildTrainTest(unittest.TestCase):
                 'steps': [],
             }],
         }
-        with patch.object(BuildTrain, '_read', return_value={'version': version}), \
+        with patch.object(BuildTrain, '_read', side_effect=completed_stage), \
                 patch("org.metadatacenter.train_support.workflow._workflow_run", return_value=workflow), \
                 patch("org.metadatacenter.train_support.workflow._workflow_progress",
                     side_effect=[running, running, complete]), \
@@ -695,6 +724,22 @@ class OpenWorkRefusalTest(unittest.TestCase):
 
         self.assertEqual(1, len(active))
         self.assertIn('in_progress', active[0])
+
+    @unittest.skipUnless(shutil.which('jq'), 'jq evaluates the filter given to gh')
+    def test_every_run_that_has_not_finished_is_active(self):
+        states = ['queued', 'in_progress', 'waiting', 'pending', 'requested', 'completed']
+        runs = [{'databaseId': number, 'status': state, 'displayTitle': 'Build train'}
+                for number, state in enumerate(states)]
+        real = subprocess.run
+
+        def gh(command, **_options):
+            return real(['jq', '-r', command[command.index('--jq') + 1]],
+                        input=json.dumps(runs), text=True, capture_output=True, check=True)
+
+        with patch('org.metadatacenter.train_support.workflow.subprocess.run', side_effect=gh):
+            active = BuildTrainWorker._active_workflow_runs()
+
+        self.assertEqual(states[:-1], [line.split('\t')[1] for line in active])
 
     def test_local_train_preflight_checks_the_exact_develop_commit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -841,8 +886,7 @@ class PreflightReportTest(unittest.TestCase):
         with (
             patch("org.metadatacenter.train_support.workflow._newest_dispatched_train", return_value=version),
             patch("org.metadatacenter.train_support.workflow._workflow_run", return_value=None),
-            patch.object(BuildTrain, '_read', side_effect=ValueError(
-                'build-train state does not exist')),
+            patch.object(BuildTrain, '_read', side_effect=TrainStateNotFound()),
         ):
             result = self.runner.invoke(publish.app, ['train-status'])
         self.assertEqual(0, result.exit_code, result.output)
@@ -859,8 +903,7 @@ class PreflightReportTest(unittest.TestCase):
 
     def test_the_local_phase_reports_every_finding_and_asks_nothing_remote(self):
         with (
-            patch.object(BuildTrain, '_read', side_effect=ValueError(
-                'build-train state does not exist')),
+            patch.object(BuildTrain, '_read', side_effect=TrainStateNotFound()),
             patch("org.metadatacenter.train_support.preflight._configuration_summary",
                          return_value=(43, 'model', 'cee', 7, 3)),
             patch("org.metadatacenter.train_support.preflight._local_configuration_preflight", side_effect=ValueError(
@@ -895,8 +938,7 @@ class PreflightReportTest(unittest.TestCase):
     def test_a_rehearsal_asks_the_remote_phase_after_a_local_finding(self):
         """A remote finding can take minutes to clear, so a rehearsal names it beside the local one."""
         with (
-            patch.object(BuildTrain, '_read', side_effect=ValueError(
-                'build-train state does not exist')),
+            patch.object(BuildTrain, '_read', side_effect=TrainStateNotFound()),
             patch("org.metadatacenter.train_support.preflight._configuration_summary",
                          return_value=(43, 'model', 'cee', 7, 3)),
             patch("org.metadatacenter.train_support.preflight._local_configuration_preflight", side_effect=ValueError(
@@ -943,8 +985,7 @@ class PreflightReportTest(unittest.TestCase):
 
     def test_the_remote_phase_reports_every_finding_together(self):
         with (
-            patch.object(BuildTrain, '_read', side_effect=ValueError(
-                'build-train state does not exist')),
+            patch.object(BuildTrain, '_read', side_effect=TrainStateNotFound()),
             patch("org.metadatacenter.train_support.preflight._configuration_summary",
                          return_value=(43, 'model', 'cee', 7, 3)),
             patch("org.metadatacenter.train_support.preflight._local_configuration_preflight"),
@@ -974,8 +1015,7 @@ class PreflightReportTest(unittest.TestCase):
 
     def test_an_unreadable_configuration_stops_before_every_other_check(self):
         with (
-            patch.object(BuildTrain, '_read', side_effect=ValueError(
-                'build-train state does not exist')),
+            patch.object(BuildTrain, '_read', side_effect=TrainStateNotFound()),
             patch("org.metadatacenter.train_support.preflight._configuration_summary",
                          side_effect=ValueError('cannot read build-train configuration: no such file')),
             patch("org.metadatacenter.train_support.preflight._local_configuration_preflight") as local_config,
@@ -997,8 +1037,7 @@ class PreflightReportTest(unittest.TestCase):
 
     def test_github_dependent_checks_are_skipped_once_the_cli_has_failed(self):
         with (
-            patch.object(BuildTrain, '_read', side_effect=ValueError(
-                'build-train state does not exist')),
+            patch.object(BuildTrain, '_read', side_effect=TrainStateNotFound()),
             patch("org.metadatacenter.train_support.preflight._configuration_summary",
                          return_value=(43, 'model', 'cee', 7, 3)),
             patch("org.metadatacenter.train_support.preflight._local_configuration_preflight"),
@@ -1194,7 +1233,7 @@ class PreflightReportTest(unittest.TestCase):
         from rich.console import Console
         buffer = io.StringIO()
         with (
-            patch.object(BuildTrain, '_read', return_value={'version': version}),
+            patch.object(BuildTrain, '_read', side_effect=completed_stage),
             patch("org.metadatacenter.train_support.workflow._workflow_run", return_value=workflow),
             patch("org.metadatacenter.train_support.workflow._workflow_progress", side_effect=[running, complete]),
             patch('org.metadatacenter.worker.BuildTrainWorker.time.sleep'),
@@ -1567,6 +1606,25 @@ class MainAheadSurveyTest(unittest.TestCase):
 
         self.assertEqual('missing', verdicts[0].state)
         self.assertFalse(verdicts[0].unmerged)
+
+    def test_repositories_are_surveyed_together_and_reported_in_order(self):
+        names = [f'cedar-{letter}' for letter in 'abcd']
+        together = threading.Barrier(4, timeout=10)
+        answer = self._git_for({name: {'main': [f'{name}.html'], 'develop': []} for name in names})
+
+        def git(root, *arguments):
+            if arguments[0] == 'fetch':
+                together.wait()
+            return answer(root, *arguments)
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._home(directory, names)
+            with patch.object(Util, 'cedar_home', directory), \
+                    patch("org.metadatacenter.train_support.git._git", side_effect=git):
+                verdicts = BuildTrainWorker.main_ahead_survey(names)
+
+        self.assertEqual([(name, (f'{name}.html',)) for name in names],
+                         [(verdict.repository, verdict.paths) for verdict in verdicts])
 
     def test_the_report_fails_when_any_repository_is_ahead(self):
         ahead = BuildTrainWorker.BranchDivergence('cedar-a', ('app/fix.html',), 'app/fix.html',

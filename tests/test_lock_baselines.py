@@ -102,6 +102,23 @@ class LockBaselineTest(unittest.TestCase):
         self.assertIn("counts 0/0/7/0 -> 1/2/0/0", buffer.getvalue())
         self.assertIn("commit it in cedar-development", buffer.getvalue())
 
+    def test_refresh_fails_while_a_bound_lock_is_absent_and_still_writes_the_rest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self._estate(directory, {("cedar-a", "package-lock.json"): '{"a": 2}\n'}, [
+                self._baseline("cedar-a", "package-lock.json", '{"a": 1}\n'),
+                self._baseline("cedar-gone", "package-lock.json", '{"b": 1}\n'),
+            ])
+            with patch.object(Util, "cedar_home", directory), patch(
+                    "org.metadatacenter.worker.LockBaselineWorker.console", Console(file=io.StringIO(), width=200)):
+                code = LockBaselineWorker.refresh(auditor=lambda _d: {s: 0 for s in (
+                    "low", "moderate", "high", "critical")})
+            written = json.loads(config.read_text(encoding="utf-8"))
+            left = [path.name for path in config.parent.iterdir()]
+
+        self.assertEqual(1, code)
+        self.assertEqual(digest('{"a": 2}\n'), written["auditBaselines"][0]["sha256"])
+        self.assertEqual(["frontend-train.json"], left)
+
     def test_refresh_can_be_limited_to_one_repository(self):
         with tempfile.TemporaryDirectory() as directory:
             config = self._estate(directory, {

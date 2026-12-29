@@ -9,16 +9,19 @@ before it would leave the smoke covering an older head.
 """
 from __future__ import annotations
 
+import http.client
+import json
 import re
 import socket
 import subprocess
+import sys
 import time
-import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 from org.metadatacenter.release_support.errors import ReleaseError
+from org.metadatacenter.util import atomic_file
 
 BASELINES = "ops/build/frontend-train.json"
 
@@ -75,12 +78,16 @@ def run_follow_through(cedar_home: Path, release_version: str, steps, *, start: 
     selected = steps[names.index(start):] if start else steps
     for step in selected:
         say(f"Follow-through: {step.name}, {step.summary}")
-        if step.name == "baselines":
-            code = _refresh_baselines(cedar_home, release_version, run, git, say)
-        elif step.name == "keycloak":
-            code = refresh_keycloak(run, keycloak, say)
-        else:
-            code = run(list(step.arguments))
+        try:
+            if step.name == "baselines":
+                code = _refresh_baselines(cedar_home, release_version, run, git, say)
+            elif step.name == "keycloak":
+                code = refresh_keycloak(run, keycloak, say)
+            else:
+                code = run(list(step.arguments))
+        except ReleaseError as error:
+            say(str(error))
+            code = 1
         if code and step.advisory:
             say(f"Follow-through: {step.name} reported findings; the steps after it continue")
         elif code:
@@ -92,34 +99,116 @@ def run_follow_through(cedar_home: Path, release_version: str, steps, *, start: 
 
 
 def _refresh_baselines(cedar_home: Path, release_version: str, run, git, say) -> int:
-    """Refresh the baselines, and commit them only when no advisory count moved.
-
-    The commit takes the one file and nothing else, so a file someone else is editing is refused
-    before the refresh writes to it. A moved advisory count needs a dependency review, which is
-    not this command's to give.
-    """
+    """Keep the retry record outside the checkout, including across CLI restarts."""
     development = Path(cedar_home) / "cedar-development"
-    if git(development, "status", "--porcelain=v1", "--", BASELINES):
-        say(f"cedar-development {BASELINES} holds uncommitted changes that are not this command's; "
-            "commit or set them aside first")
-        return 1
-    code, output = run(["publish", "baselines", "--refresh"], capture=True)
-    if code:
-        return code
-    moved = baseline_count_changes(output)
-    if moved:
-        say("Advisory counts moved, which needs a dependency review before the refresh is committed: "
-            + "; ".join(moved))
-        return 1
-    if not git(development, "status", "--porcelain=v1", "--", BASELINES):
-        say("No lock baseline changed")
+    journal = Path(cedar_home) / ".cedar" / "follow-through-baselines.json"
+
+    def refresh():
+        code, output = run(["publish", "baselines", "--refresh"], capture=True)
+        if code:
+            return code
+        moved = baseline_count_changes(output)
+        if moved:
+            say("Advisory counts moved, which needs a dependency review before the refresh is committed: "
+                + "; ".join(moved))
+            return 1
         return 0
+
+    def remember(commit):
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        atomic_file.write_json(journal, {"release": release_version, **commit}, durable=True)
+
     message = (f"Refresh the npm lock baselines after CEDAR {release_version}\n\n"
                "Returning the consumers to the development packages that follow the release\n"
                "rewrote these locks. Each digest is refreshed, and no advisory count changed.\n")
-    git(development, "commit", "--quiet", "-m", message, "--", BASELINES)
-    git(development, "push", "--quiet", "origin", "develop")
-    return 0
+    try:
+        pending = None
+        if journal.exists():
+            pending = json.loads(journal.read_bytes())
+            if not isinstance(pending, dict) or pending.get("release") != release_version:
+                raise ReleaseError(f"Resolve the pending baseline refresh in {journal} first")
+            say("Verifying the baseline commit recorded by an earlier attempt")
+        code, commit = refresh_baseline_commit(development, git, refresh, message, pending, remember)
+        if code:
+            return code
+        if commit:
+            journal.unlink()
+        else:
+            say("No lock baseline changed")
+        return 0
+    except (OSError, ValueError, ReleaseError) as error:
+        say(str(error))
+        return 1
+
+
+def refresh_baseline_commit(development: Path, git, refresh, message: str, pending, remember):
+    """Share the exact same ownership and remote checks across npm and follow-through.
+
+    Only a recorded single-parent change to BASELINES can be retried. A lost push response
+    leaves that record intact, so a retry can also prove that the push already took effect.
+    """
+    ref = "refs/heads/develop"
+
+    def local(*args):
+        return git(development, *args)
+
+    def remote_tip():
+        answer = local("ls-remote", "--refs", "origin", ref).split()
+        if len(answer) != 2 or answer[1] != ref or not re.fullmatch(r"[0-9a-f]{40}", answer[0]):
+            raise ReleaseError("Cannot determine origin develop of cedar-development")
+        return answer[0]
+
+    def head():
+        if local("rev-parse", "--abbrev-ref", "HEAD") != "develop":
+            raise ReleaseError("cedar-development is not on develop")
+        return local("rev-parse", "HEAD")
+
+    def dirty():
+        return local("status", "--porcelain=v1", "--", BASELINES)
+
+    if dirty():
+        raise ReleaseError(f"cedar-development {BASELINES} holds uncommitted changes that are not "
+                           "this command's; commit or set them aside first")
+    remote = remote_tip()
+    if pending is None:
+        base = remote
+        if head() != base:
+            local("fetch", "origin", "develop")
+            if local("merge-base", "HEAD", base) != head():
+                raise ReleaseError("cedar-development has unrelated local commits on develop")
+            local("merge", "--ff-only", base)
+        if head() != base or dirty():
+            raise ReleaseError("cedar-development moved before the baseline refresh")
+        code = refresh()
+        if code:
+            return code, None
+        if head() != base or remote_tip() != base:
+            raise ReleaseError("cedar-development moved during the baseline refresh")
+        if not dirty():
+            return 0, None
+        blob = local("hash-object", "--", BASELINES)
+        local("commit", "--quiet", "-m", message, "--", BASELINES)
+        commit = head()
+    else:
+        if not isinstance(pending, dict) or not all(
+                re.fullmatch(r"[0-9a-f]{40}", str(pending.get(key))) for key in ("base", "commit", "blob")):
+            raise ReleaseError("Invalid pending baseline commit record")
+        base, commit, blob = pending["base"], pending["commit"], pending["blob"]
+
+    if (head() != commit or local("show", "-s", "--format=%P", commit) != base
+            or local("diff", "--name-only", base, commit) != BASELINES
+            or local("rev-parse", f"{commit}:{BASELINES}") != blob or dirty()):
+        raise ReleaseError("cedar-development does not hold just the generated baseline commit on its remote base")
+    if pending is None:
+        remember({"base": base, "commit": commit, "blob": blob})
+    remote = remote_tip()
+    if remote == base:
+        # The parent check above makes this a fast-forward. The lease also rejects a racing rewind.
+        local("push", "--quiet", f"--force-with-lease={ref}:{base}", "origin", f"{commit}:{ref}")
+        remote = remote_tip()
+    if remote != commit:
+        raise ReleaseError("origin develop of cedar-development does not hold the baseline commit")
+    return 0, commit
 
 
 class KeycloakWait:
@@ -159,7 +248,7 @@ class KeycloakWait:
         try:
             with urllib.request.urlopen(self.realm, timeout=5) as response:
                 return response.status == 200
-        except (urllib.error.URLError, OSError):
+        except (OSError, http.client.HTTPException):
             return False
 
     def stopped(self) -> bool:
@@ -212,6 +301,7 @@ def _cli_runner(cedar_home: Path):
                                    text=True, capture_output=capture)
         if capture:
             print(completed.stdout, end="")
+            print(completed.stderr, end="", file=sys.stderr)
             return completed.returncode, completed.stdout
         return completed.returncode
     return run

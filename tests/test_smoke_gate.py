@@ -1,14 +1,19 @@
 import datetime as dt
 import hashlib
 import json
+import io
 import os
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+
+from rich.console import Console
 
 from org.metadatacenter import smoke_gate
 from org.metadatacenter.smoke_gate import (
@@ -23,6 +28,13 @@ from org.metadatacenter.smoke_gate import (
     sources_digest,
     stack_findings,
 )
+
+
+def setUpModule():
+    # The fakes answer at once, so a run need not wait out the interval between its looks.
+    poll = patch.object(smoke_gate, "PREFLIGHT_POLL_SECONDS", 0.005)
+    poll.start()
+    unittest.addModuleCleanup(poll.stop)
 
 
 class FakeResult:
@@ -591,22 +603,26 @@ class RunSmokeTest(unittest.TestCase):
             home = fake_home(directory)
             runner = runner_for(home)
             self.assertEqual(0, run_smoke(home, runner=runner, clock=clock(), environment={"PATH": "/usr/bin"}))
-            budgets = {tuple(args[:3]): kwargs.get("timeout") for args, kwargs in runner.calls if args[:2] == ["npm", "run"]}
-            self.assertEqual(smoke_gate.REST_BUDGET_SECONDS, budgets[("npm", "run", "smoke:rest")])
+            budgets = {args[2]: kwargs.get("timeout") for args, kwargs in runner.calls if args[:2] == ["npm", "run"]}
+            # split-tier.mjs ends each of its own units, so the gate gives that tier no budget.
+            self.assertEqual({"smoke:rest": smoke_gate.REST_BUDGET_SECONDS, "smoke": 1800, "smoke:search": 1800,
+                              "smoke:workspace:modern:full": None}, budgets)
             self.assertFalse(read_report(home, HEADS)["tiers"]["rest"]["timedOut"])
 
-    def test_rest_tier_that_overruns_its_budget_fails(self):
+    def test_a_tier_that_overruns_its_budget_fails_and_the_others_still_run(self):
         def stalled(args, kwargs):
             raise subprocess.TimeoutExpired(args, kwargs["timeout"])
-        with tempfile.TemporaryDirectory() as directory:
-            home = fake_home(directory)
-            runner = runner_for(home, rest=stalled)
-            self.assertEqual(1, run_smoke(home, runner=runner, clock=clock(), environment={"PATH": "/usr/bin"}))
-            rest = read_report(home, HEADS)["tiers"]["rest"]
-            self.assertEqual("FAIL", rest["verdict"])
-            self.assertEqual(124, rest["exitCode"])
-            self.assertTrue(rest["timedOut"])
-            self.assertEqual(4, len(runner.commands("npm", "run")))
+        for tier in ("rest", "browser", "search"):
+            with self.subTest(tier=tier), tempfile.TemporaryDirectory() as directory:
+                home = fake_home(directory)
+                runner = runner_for(home, **{tier: stalled})
+                self.assertEqual(1, run_smoke(home, runner=runner, clock=clock(), environment={"PATH": "/usr/bin"}))
+                record = read_report(home, HEADS)["tiers"][tier]
+                self.assertEqual("FAIL", record["verdict"])
+                self.assertEqual(124, record["exitCode"])
+                self.assertTrue(record["timedOut"])
+                self.assertEqual(smoke_gate.BUDGET_SECONDS[tier], record["budgetSeconds"])
+                self.assertEqual(4, len(runner.commands("npm", "run")))
 
     def test_rest_rerun_cannot_reuse_an_older_passing_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -616,7 +632,7 @@ class RunSmokeTest(unittest.TestCase):
             for code in (0, 75):
                 self.assertEqual(1, run_smoke(home, runner=runner_for(home, rest=FakeResult(code)),
                                              clock=clock(), environment={"PATH": "/usr/bin"}))
-                rest = read_report(home, HEADS)["tiers"]["rest"]
+                rest = json.loads((smoke_gate.reports_dir(home) / "latest.json").read_text())["tiers"]["rest"]
                 self.assertNotEqual(previous, rest["report"])
                 self.assertFalse(rest["evidenceValid"])
                 self.assertIn("reportError", rest)
@@ -683,7 +699,7 @@ class RunSmokeTest(unittest.TestCase):
             for code in (0, 75):
                 self.assertEqual(1, run_smoke(home, runner=runner_for(home, search=FakeResult(code)),
                                              clock=clock(), environment={"PATH": "/usr/bin"}))
-                search = read_report(home, HEADS)["tiers"]["search"]
+                search = json.loads((smoke_gate.reports_dir(home) / "latest.json").read_text())["tiers"]["search"]
                 self.assertNotEqual(previous, search["report"])
                 self.assertFalse(search["evidenceValid"])
                 self.assertIn("reportError", search)
@@ -720,6 +736,73 @@ class RunSmokeTest(unittest.TestCase):
             self.assertEqual("PASS", report["tiers"]["split"]["verdict"])
             self.assertEqual(270.0, report["durationSeconds"])
             self.assertTrue(report["tiers"]["search"]["evidenceValid"])
+
+    def recorded(self, home, name="latest"):
+        path = smoke_gate.reports_dir(home) / f"{sources_digest(HEADS) if name == 'exact' else name}.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def run_with(self, home, **overrides):
+        return run_smoke(home, runner=runner_for(home, **overrides), clock=clock(), environment={"PATH": "/usr/bin"})
+
+    def test_a_clean_pass_keeps_standing_for_its_heads_after_a_worse_run_of_them(self):
+        worse = {"a failed tier": (1, dict(browser=browser_runner(exit_code=1))),
+                 "uncommitted changes": (0, dict(dirty=("cedar-a",)))}
+        for name, (code, overrides) in worse.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                home = fake_home(directory)
+                self.assertEqual(0, self.run_with(home))
+                standing = self.recorded(home, "exact")
+                self.assertEqual(code, self.run_with(home, **overrides))
+                self.assertEqual(standing, self.recorded(home, "exact"))
+                self.assertEqual([], evaluate(read_report(home, HEADS), HEADS))
+                self.assertTrue(evaluate(self.recorded(home), HEADS), "the later run is still the latest")
+
+    def test_a_record_that_is_not_a_clean_pass_is_replaced_by_the_next_run(self):
+        for earlier in (dict(browser=browser_runner(exit_code=1)), dict(dirty=("cedar-a",))):
+            for later in ({}, dict(split=FakeResult(1))):
+                with self.subTest(earlier=earlier, later=later), tempfile.TemporaryDirectory() as directory:
+                    home = fake_home(directory)
+                    self.run_with(home, **earlier)
+                    self.run_with(home, **later)
+                    self.assertEqual(self.recorded(home), self.recorded(home, "exact"))
+        with tempfile.TemporaryDirectory() as directory:
+            home = fake_home(directory)
+            smoke_gate.reports_dir(home).mkdir(parents=True)
+            for damaged in ("{", "[]"):
+                (smoke_gate.reports_dir(home) / f"{sources_digest(HEADS)}.json").write_text(damaged, encoding="utf-8")
+                self.assertEqual(1, self.run_with(home, browser=browser_runner(exit_code=1)))
+                self.assertEqual("FAIL", self.recorded(home, "exact")["verdict"])
+
+    def test_a_record_that_cannot_be_written_leaves_the_earlier_one_whole(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = fake_home(directory)
+            self.run_with(home)
+            before = self.recorded(home)
+            with patch("org.metadatacenter.util.atomic_file.os.replace", side_effect=OSError("disk full")), \
+                    self.assertRaises(OSError):
+                self.run_with(home)
+            self.assertEqual(before, self.recorded(home))
+
+    def test_a_split_report_of_another_shape_fails_the_tier_and_not_the_run(self):
+        for content in ("[]", "null", '"text"', '{"steps": [1]}', '{"steps": 3}'):
+            def answer(args, _kwargs):
+                Path(next(a.split("=", 1)[1] for a in args if a.startswith("--report="))).write_text(content)
+                return FakeResult(0)
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as directory:
+                home = fake_home(directory)
+                self.assertEqual(1, self.run_with(home, split=answer))
+                split = self.recorded(home)["tiers"]["split"]
+                self.assertEqual("FAIL", split["verdict"])
+                self.assertIn("reportError", split)
+
+    def test_the_stack_s_status_is_read_once_before_the_tiers_and_once_after(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = fake_home(directory)
+            runner = runner_for(home)
+            self.assertEqual(0, run_smoke(home, runner=runner, clock=clock(), environment={"PATH": "/usr/bin"}))
+            order = [args[-1] if args[-1] == "status-tsv" else args[0] for args, _ in runner.calls
+                     if args[-1] == "status-tsv" or args[0] == "npm"]
+        self.assertEqual(["status-tsv", *["npm"] * 4, "status-tsv"], order)
 
     def test_the_split_record_names_the_failing_script_and_step(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -958,7 +1041,7 @@ class RunSmokeTest(unittest.TestCase):
             split = runner.commands("npm", "run", "smoke:workspace:modern:full")[0]
             self.assertFalse(any(arg.startswith("--lanes") for arg in split),
                              "without the option the runner's own default applies")
-        for value in (0, 7, 1.5, True):
+        for value in (0, 11, 1.5, True):
             with self.assertRaises(ValueError):
                 run_smoke(split_lanes=value)
 
@@ -1020,8 +1103,32 @@ class RunSmokeTest(unittest.TestCase):
                              environment={"PATH": "/usr/bin"}, sleeper=slept.append)
 
             self.assertEqual(0, code, "a stack that finished warming should run the tiers")
+            self.assertEqual(2, len(slept))
             self.assertEqual(len(smoke_gate.TIERS), len(runner.commands("npm")))
             self.assertTrue(slept, "the gate should have waited rather than refused at once")
+
+    def test_the_jars_are_read_again_only_once_nothing_is_warming(self):
+        warming = "service\tpid\tport\tlistener\thealth\tbinary\tlog_errors\nui\t1\t2\tup\tstarting\tcurrent\t0\n"
+        answers = [warming] * 5 + [HEALTHY_TSV]
+        runner = FakeRunner(default=FakeResult())
+        with patch.object(smoke_gate, "native_rows", side_effect=lambda *_: (
+                smoke_gate.ServerWorker.parse_native_status(answers.pop(0).splitlines()), None)), \
+                patch.object(smoke_gate, "source_currency_findings", return_value=[]) as jars, \
+                patch.object(smoke_gate, "keycloak_listener_findings", return_value=[]):
+            self.assertEqual([], smoke_gate.wait_out_warmup("/home", ["ui is starting"], runner, lambda _: None))
+        self.assertEqual([], answers)
+        jars.assert_called_once()
+
+    def test_a_service_that_fails_while_the_stack_warms_ends_the_wait(self):
+        answers = [HEALTHY_TSV.replace("healthy", "starting", 1), HEALTHY_TSV.replace("healthy", "DOWN", 1)]
+        slept = []
+        with patch.object(smoke_gate, "native_rows", side_effect=lambda *_: (
+                smoke_gate.ServerWorker.parse_native_status(answers.pop(0).splitlines()), None)), \
+                patch.object(smoke_gate, "source_currency_findings", return_value=[]), \
+                patch.object(smoke_gate, "keycloak_listener_findings", return_value=[]):
+            problems = smoke_gate.wait_out_warmup("/home", ["resource is starting"], FakeRunner(), slept.append)
+        self.assertEqual(["resource is DOWN"], problems)
+        self.assertEqual(2, len(slept))
 
     def test_a_slow_probe_is_waited_out_rather_than_refused(self):
         """A server that is serving and did not answer in time is not a reason to refuse the gate.
@@ -1384,6 +1491,19 @@ class SourceCurrencyTest(unittest.TestCase):
 
             self.assertEqual(
                 [], smoke_gate.source_currency_findings(home, ["resource"], runner=FakeRunner()))
+
+    def test_without_a_version_only_the_latest_jar_of_each_module_speaks_for_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for module, version, epoch in (("a", "2.9.9", 1_000), ("a", "2.9.10", 2_000), ("b", "2.9.9", 1_500)):
+                jar = root / module / "target" / f"{module}-{version}.jar"
+                jar.parent.mkdir(parents=True, exist_ok=True)
+                jar.write_bytes(b"")
+                os.utime(jar, (epoch, epoch))
+            self.assertEqual(["a-2.9.10.jar", "b-2.9.9.jar"],
+                             [jar.name for jar in smoke_gate._library_jars(root, None)])
+            self.assertEqual(["a-2.9.9.jar", "b-2.9.9.jar"],
+                             [jar.name for jar in smoke_gate._library_jars(root, "2.9.9")])
 
     def test_the_original_jar_maven_leaves_behind_is_not_the_deployed_one(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1771,6 +1891,29 @@ class ExpectedCeeVersionTest(unittest.TestCase):
 
     def test_a_record_without_a_cee_head_expects_no_version(self):
         self.assertEqual((None, None), smoke_gate.expected_cee_version("/home", HEADS, runner=FakeRunner()))
+        with tempfile.TemporaryDirectory() as directory:
+            home = fake_home(directory)
+            runner = runner_for(home)
+            self.assertEqual(0, run_smoke(home, runner=runner, clock=clock(), environment={
+                "PATH": "/usr/bin", "CEDAR_EXPECT_CEE_VERSION": "1.0.0"}))
+            for args, kwargs in runner.calls:
+                if args[0] == "npm":
+                    self.assertNotIn("CEDAR_EXPECT_CEE_VERSION", kwargs["env"], args)
+
+    def test_an_error_is_printed_in_red_and_not_with_its_markup(self):
+        printed = Console(file=io.StringIO(), width=300)
+        with tempfile.TemporaryDirectory() as directory, patch.object(smoke_gate, "console", printed):
+            home = fake_home(directory, self.HEADS)
+            runner = self._runner(home, FakeResult(128, stderr="fatal: path [x] does not exist"))
+            run_smoke(home, runner=runner, clock=clock(), environment={"PATH": "/usr/bin"})
+            smoke_gate.ensure_e2e_dependencies(home, {}, FakeRunner())
+            (home / "package-lock.json").write_text("{}")
+            smoke_gate.ensure_e2e_dependencies(home, {}, FakeRunner(default=FakeResult(1, stderr="npm error [y]")))
+        output = printed.file.getvalue()
+        self.assertIn("path [x] does not exist", output)
+        self.assertIn("npm error [y]", output)
+        self.assertNotIn("[red]", output)
+        self.assertNotIn("[/red]", output)
 
 
 class SplitReportPathTest(unittest.TestCase):
@@ -1989,6 +2132,20 @@ class KeycloakListenerTest(unittest.TestCase):
         self.assertEqual(["keycloak started before its cedar-keycloak-event-listener.jar was installed, so it runs "
                           "an earlier listener; restart Keycloak"], findings)
 
+    def test_a_keycloak_whose_start_cannot_be_read_is_refused(self):
+        unreadable = {
+            "nothing listens": (["lsof"], FakeResult(1)),
+            "the process ended": (["env", "LC_ALL=C", "ps"], FakeResult(1)),
+            "another date format": (["env", "LC_ALL=C", "ps"], FakeResult(stdout="18/05/2033")),
+        }
+        for name, answer in unreadable.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                runner = self._runner()
+                runner.answers.insert(0, answer)
+                findings = self._findings(self._home(directory), runner)
+                self.assertEqual(1, len(findings))
+                self.assertIn("nothing shows when the process on Keycloak's port", findings[0])
+
     def test_no_installed_listener_is_refused_and_no_checkout_is_not_judged(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertIn("holds no cedar-keycloak-event-listener.jar",
@@ -2177,6 +2334,181 @@ class TrainFindingsTest(unittest.TestCase):
             for name, report in refusals.items():
                 with self.subTest(name=name):
                     self.assertTrue(smoke_gate.train_findings(report, subject))
+
+
+class TrainCompletionTest(unittest.TestCase):
+    """What a Docker train's completion record must show before a release accepts its smoke."""
+
+    @staticmethod
+    def completion(**overrides):
+        return {"version": TRAIN, "sourceManifestSha256": "5" * 64,
+                "freshStackAcceptance": {"status": "passed", "emptyVolumes": True, "compatibilityMounts": False},
+                "wholeStackSmoke": {"status": "passed", "blocking": True, "findings": [],
+                                    "sourcesDigest": sources_digest(HEADS),
+                                    "tiers": {tier: "PASS" for tier in smoke_gate.TIERS}}, **overrides}
+
+    def findings(self, completion):
+        return smoke_gate.train_completion_findings(completion, HEADS, source_manifest_sha256="5" * 64, train=TRAIN)
+
+    def test_a_complete_record_is_accepted(self):
+        self.assertEqual([], self.findings(self.completion()))
+        self.assertEqual([], smoke_gate.train_completion_findings(self.completion(version="x"), HEADS))
+
+    def test_each_missing_proof_is_named(self):
+        accepted, smoke = self.completion()["freshStackAcceptance"], self.completion()["wholeStackSmoke"]
+        for completion, expected in (
+                (None, "missing or invalid"),
+                (self.completion(version="2.9.39"), "describes train '2.9.39'"),
+                (self.completion(sourceManifestSha256="6" * 64), "does not match the release train source manifest"),
+                (self.completion(freshStackAcceptance=None), "no freshStackAcceptance proof"),
+                (self.completion(freshStackAcceptance={**accepted, "status": "failed"}), "status is 'failed'"),
+                (self.completion(freshStackAcceptance={**accepted, "emptyVolumes": 1}), "from empty volumes"),
+                (self.completion(freshStackAcceptance={**accepted, "compatibilityMounts": None}), "compatibility mounts"),
+                (self.completion(wholeStackSmoke=[]), "no wholeStackSmoke proof"),
+                (self.completion(wholeStackSmoke={**smoke, "status": "failed"}), "status is 'failed'"),
+                (self.completion(wholeStackSmoke={**smoke, "blocking": False}), "non-blocking"),
+                (self.completion(wholeStackSmoke={**smoke, "findings": ["leftovers"]}), "unresolved findings"),
+                (self.completion(wholeStackSmoke={**smoke, "findings": None}), "unresolved findings"),
+                (self.completion(wholeStackSmoke={**smoke, "sourcesDigest": "0" * 16}), "tested source digest"),
+                (self.completion(wholeStackSmoke={**smoke, "tiers": None}), "no tier verdicts"),
+                (self.completion(wholeStackSmoke={**smoke, "tiers": {**smoke["tiers"], "split": "FAIL"}}),
+                 "split tier is 'FAIL'")):
+            with self.subTest(expected=expected):
+                findings = self.findings(completion)
+                self.assertEqual(1, len(findings), findings)
+                self.assertIn(expected, findings[0])
+
+
+# A stand-in for npm. It starts a child that removes its fixture on a first signal and leaves it
+# behind on a second one, as rest-smoke.mjs does, and passes on the signal it gets.
+TIER_CHILD = """
+import pathlib, signal, sys, time
+fixture, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
+signals = []
+signal.signal(signal.SIGTERM, lambda *_: signals.append(1))
+fixture.write_text("fixture")
+while not signals or mode == "deaf":
+    time.sleep(0.01)
+time.sleep(0.3)
+if len(signals) == 1:
+    fixture.unlink()
+"""
+TIER_LAUNCHER = """
+import pathlib, signal, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", sys.argv[1], *sys.argv[2:4]])
+signal.signal(signal.SIGTERM, lambda *_: child.terminate())
+pathlib.Path(sys.argv[2] + ".pid").write_text(str(child.pid))
+sys.exit(child.wait())
+"""
+
+
+class ProcessGroupRunnerTest(unittest.TestCase):
+    """A tier that must stop removes its fixtures first, and leaves no process behind."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.fixture = Path(directory.name) / "fixture"
+        self.runner = smoke_gate.ProcessGroupRunner()
+
+    def command(self, mode="cleans"):
+        return [sys.executable, "-c", TIER_LAUNCHER, TIER_CHILD, str(self.fixture), mode]
+
+    def assert_ended(self):
+        pid = int(Path(f"{self.fixture}.pid").read_text())
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.02)
+        self.fail("the tier's own child is still running")
+
+    def wait_for_fixture(self):
+        deadline = time.monotonic() + 10
+        while not self.fixture.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def test_a_command_that_ends_answers_with_its_exit_code(self):
+        result = self.runner([sys.executable, "-c", "raise SystemExit(3)"], cwd=None, env=None, check=False, timeout=30)
+        self.assertEqual(3, result.returncode)
+        with self.assertRaises(FileNotFoundError):
+            self.runner(["/nonexistent/npm"], timeout=30)
+
+    def test_an_overrun_lets_the_tier_clean_up_and_ends_what_it_started(self):
+        wait, process_wait = threading.Event(), subprocess.Popen.wait
+
+        def overrun(process, timeout=None):
+            if timeout == 5 and not wait.is_set():
+                self.wait_for_fixture()
+                wait.set()
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            return process_wait(process, timeout)
+        with patch.object(subprocess.Popen, "wait", overrun), self.assertRaises(subprocess.TimeoutExpired):
+            self.runner(self.command(), timeout=5)
+        self.assertFalse(self.fixture.exists(), "the tier was not given one signal and the time to clean up")
+        self.assert_ended()
+
+    def test_a_tier_that_ignores_the_signal_is_killed_with_everything_it_started(self):
+        failures = []
+
+        def tier():
+            try:
+                self.runner(self.command("deaf"), timeout=60)
+            except BaseException as error:
+                failures.append(error)
+        with patch.object(smoke_gate, "STOP_GRACE_SECONDS", 0.2):
+            thread = threading.Thread(target=tier)
+            thread.start()
+            self.wait_for_fixture()
+            self.runner.stop()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([], failures)
+        self.assert_ended()
+
+    def test_a_tier_stopped_before_it_started_ends_as_soon_as_it_does(self):
+        self.runner.stop()
+        result = self.runner([sys.executable, "-c", "import time; time.sleep(60)"], timeout=30)
+        self.assertNotEqual(0, result.returncode)
+
+
+class InterruptedRunTest(unittest.TestCase):
+    def test_an_interrupt_in_another_tier_stops_the_rest_tier_too(self):
+        started = threading.Event()
+
+        class Group:
+            stopped = []
+
+            def __init__(self):
+                self.ended = threading.Event()
+
+            def __call__(self, command, **_options):
+                if command[2] == "smoke:rest":
+                    started.set()
+                    self.ended.wait(30)
+                    return FakeResult(143)
+                started.wait(30)
+                raise KeyboardInterrupt
+
+            def stop(self):
+                Group.stopped.append(self)
+                self.ended.set()
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = fake_home(directory)
+            with patch.object(smoke_gate.subprocess, "run", runner_for(home)), \
+                    patch.object(smoke_gate, "ProcessGroupRunner", Group), \
+                    patch.object(smoke_gate, "_wait_for_rest_preflight"), \
+                    patch.object(smoke_gate.shutil, "which", return_value="/usr/bin/npm"):
+                began = time.monotonic()
+                with self.assertRaises(KeyboardInterrupt):
+                    run_smoke(home, runner=smoke_gate.subprocess.run, clock=clock(), environment={"PATH": "/usr/bin"})
+            self.assertLess(time.monotonic() - began, 20)
+            self.assertEqual(1, len(Group.stopped))
+            self.assertFalse((smoke_gate.reports_dir(home) / "latest.json").exists())
 
 
 class E2eDependencyTest(unittest.TestCase):

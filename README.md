@@ -33,12 +33,13 @@ The main implementation areas are:
 - `org/metadatacenter/*.py` defines the Typer command surfaces.
 - `org/metadatacenter/release_support/` owns release planning, state, package comparison,
   workspaces, version stamping, validation, Git integration, publication, preflight, and
-  presentation in separate modules. `release_train.py` registers commands and explicitly
-  re-exports the existing component API; components never import that command facade.
+  presentation in separate modules. `release_train.py` registers the commands and re-exports the
+  component names that other modules and the tests import from it. Components never import that
+  command facade.
 - `org/metadatacenter/docker_support/` separates engine calls, deployment state, images,
   setup, lifecycle, health checks, and status reporting. `train_support/` separates source
-  surveys, GitHub workflow access, preflight, dispatch, and reporting. The existing worker
-  classes delegate to these components with their original call signatures.
+  surveys, GitHub workflow access, preflight, dispatch, and reporting. `DockerWorker` and
+  `BuildTrainWorker` delegate to these components.
 - `org/metadatacenter/config/` and `org/metadatacenter/model/` describe repositories, images,
   targets, and plans.
 - `org/metadatacenter/planner/`, `org/metadatacenter/executor/`, and

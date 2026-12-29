@@ -1,5 +1,4 @@
 class VersionType:
-    PACKAGE_PACKAGES_OWN = 'package-packages-own'
     PACKAGE_OWN = 'package-own'
     POM_PROPERTIES = 'pom-properties'
     POM_PARENT = 'pom-parent'

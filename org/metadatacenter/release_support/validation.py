@@ -5,12 +5,11 @@ from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.BuildSafety import (
     BuildSafetyError,
     executable_build_workspace,
-    embedded_mongo_processes,
     require_no_embedded_mongo_processes,
     wait_for_no_embedded_mongo_processes,
 )
 from org.metadatacenter.util.SubprocessDiagnostics import describe_subprocess_failure
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import copy
 import datetime as dt
 from org.metadatacenter.util.ProcessRunner import run_process

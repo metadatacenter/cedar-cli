@@ -1,3 +1,4 @@
+from collections import Counter
 from typing import Dict, List
 
 from org.metadatacenter.model.GitSyncState import GitSyncState
@@ -38,15 +39,7 @@ class VersionReport:
         current = [entry for entry in self.entries
                    if entry.version and not entry.sync.explains_a_stale_version()
                    and entry.version_type not in (VersionType.MISSING, VersionType.EMPTY)]
-        freq = {}
-        for entry in current or self.entries:
-            version = entry.version
-            if version in freq:
-                freq[version] += 1
-            else:
-                freq[version] = 1
-
-        self.version_candidate = max(freq, key=freq.get)
+        self.version_candidate = self.most_frequent(current or self.entries)
 
         self.cnt_ok = 0
         self.cnt_nok = 0
@@ -158,19 +151,11 @@ class VersionReport:
                 oldest[name] = age
         return sorted(oldest.items(), key=lambda item: item[1], reverse=True)
 
-    def oldest_fetch_age_seconds(self):
-        ages = [entry.sync.fetch_age_seconds for entry in self.entries
-                if entry.sync.fetch_age_seconds is not None]
-        return max(ages) if ages else None
-
     def compute_candidate_for_repo(self, repo):
-        freq = {}
-        for entry in self.entries:
-            if entry.repo == repo:
-                version = entry.version
-                if version in freq:
-                    freq[version] += 1
-                else:
-                    freq[version] = 1
-        repo_version_candidate = max(freq, key=freq.get)
-        return repo_version_candidate
+        return self.most_frequent(entry for entry in self.entries if entry.repo == repo)
+
+    @staticmethod
+    def most_frequent(entries) -> str:
+        """The version most of these entries declare, or an empty one when none declares any."""
+        counts = Counter(entry.version for entry in entries if entry.version)
+        return counts.most_common(1)[0][0] if counts else ''

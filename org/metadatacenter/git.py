@@ -28,7 +28,7 @@ def pull():
 
 
 @app.command("fetch")
-def pull():
+def fetch():
     exit_on_failure(git_worker.fetch())
 
 

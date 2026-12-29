@@ -1,4 +1,3 @@
-import os
 import time
 
 import typer
@@ -6,8 +5,9 @@ from rich.console import Console
 
 from org.metadatacenter import start_frontend, start_microservice
 from org.metadatacenter.model.CedarMode import CedarMode
+from org.metadatacenter.util.InvocationContext import current_context
 from org.metadatacenter.util.ModeManager import ModeError, ModeManager
-from org.metadatacenter.util.CliResult import exit_on_failure
+from org.metadatacenter.util.CliResult import exit_on_failure, exit_on_mode_error
 from org.metadatacenter.worker.StartFrontendWorker import StartFrontendWorker
 from org.metadatacenter.worker.StartInfrastructureWorker import StartInfrastructureWorker
 from org.metadatacenter.worker.StartMicroserviceWorker import StartMicroserviceWorker
@@ -25,29 +25,28 @@ def require_allowed_native_start(
         help="Install a frontend's dependencies when its lockfile has moved past them, "
              "rather than refusing the start"),
 ):
-    # Recorded on the worker rather than in the environment: a subprocess inherits the
-    # invocation's resolved profile, a snapshot taken before any command runs, so os.environ
+    # Recorded in the invocation's settings rather than in the environment: a subprocess inherits
+    # the invocation's resolved profile, a snapshot taken before any command runs, so os.environ
     # set here would never reach the controller. A release rewrites all seven frontend
     # lockfiles at once, which is the case this exists for.
     if refresh_dependencies:
-        NativeWorker.refresh_stale_dependencies = True
-    try:
+        current_context().settings.refresh_stale_dependencies = True
+    with exit_on_mode_error(console):
         mode = ModeManager.require_surface("native")
         if mode is CedarMode.HYBRID and ctx.invoked_subcommand not in ("frontends", "frontend"):
             raise ModeError(
                 f"CEDAR mode is hybrid; native start {ctx.invoked_subcommand} would operate on the Docker backend"
             )
-    except ModeError as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)
 
 
 app.add_typer(start_frontend.app, name="frontend")
 app.add_typer(start_microservice.app, name="microservice")
 
 
-def _require_declared_servers():
+def _require_declared_servers(only=None):
     """Refuse to start infrastructure whose installed version differs from toolchain.json.
+
+    `only` names the one server a command starts, whose version is then the only one that matters.
 
     The servers are locked: data written by one version may not open in another, so a server a
     package manager moved must be put back, or the manifest moved deliberately in a reviewed
@@ -56,7 +55,8 @@ def _require_declared_servers():
     from org.metadatacenter.release_support.toolchain_check import locked_drift, statuses
     from org.metadatacenter.release_support.toolchain_manifest import MANIFEST_PATH
     from org.metadatacenter.util.InvocationContext import invocation_environment
-    drift = [row for row in locked_drift(statuses(dict(invocation_environment()))) if row.name != "java"]
+    drift = [row for row in locked_drift(statuses(dict(invocation_environment())))
+             if (row.name == only if only else row.name != "java")]
     if drift:
         for row in drift:
             console.print(f"[red]{row.name} is {row.found or 'not found'}"
@@ -145,6 +145,7 @@ def frontend_all():
 
 @app.command("kk")
 def infra_kk():
+    _require_declared_servers(only="keycloak")
     exit_on_failure(StartInfrastructureWorker.keycloak())
 
 

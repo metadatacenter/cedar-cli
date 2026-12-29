@@ -1,7 +1,10 @@
 import copy
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import subprocess
@@ -274,6 +277,21 @@ class CoordinatorTest(unittest.TestCase):
         self.assertIn((self.output / 'packet/supplemental.png').resolve(), supplied)
         self.assertIn((self.output / 'packet/supplemental-crop.png').resolve(), supplied)
 
+    def test_verifier_receives_the_whole_linked_sequence(self):
+        """A plan follows the links to their end, so a verifier that stopped after one would see less evidence."""
+        capture = c.read_json(self.packet / 'capture.json')
+        capture['states'][0]['relatedStates'] = ['state-1']
+        capture['states'][1]['relatedStates'] = ['supplemental']
+        capture['states'][2]['relatedStates'] = ['state-0']
+        c.write_json(self.packet / 'capture.json', capture)
+        runner = OfflineRunner(self.packet, candidates=True)
+        self.run_coordinator(runner=runner)
+        supplied = next(images for directory, _, images in runner.calls
+                        if directory.parent.name == 'verify-batch-001' and directory.name == 'assessment')
+        self.assertEqual({name for s in capture['states'] for name in c.state_images(s)},
+                         {path.name for path in supplied})
+        self.assertEqual({'state-0', 'state-1', 'supplemental'}, c.with_related({'state-1'}, {s['id']: s for s in capture['states']}))
+
     def test_symlink_image_and_path_escape_are_rejected(self):
         path = self.packet / 'state-0.png'
         path.unlink()
@@ -468,8 +486,8 @@ class CoordinatorTest(unittest.TestCase):
 
     def test_cli_resolves_paths_from_the_callers_directory_and_preserves_exit_code(self):
         with patch.object(c, 'coordinate', return_value=2) as run, \
-                patch('org.metadatacenter.util.InvocationContext.invocation_environment',
-                      return_value={'CEDAR_CLI_CALLER_DIR': '/tmp/caller'}), \
+                patch.object(test_processes, 'invocation_environment',
+                             return_value={'CEDAR_CLI_CALLER_DIR': '/tmp/caller'}), \
                 patch('org.metadatacenter.util.Util.Util.cedar_home', '/tmp/home'):
             result = CliRunner().invoke(test_processes.app, ['ui-review-coordinate', '--capture', 'packet',
                 '--output', 'report', '--plan'])
@@ -560,6 +578,49 @@ class CoordinatorTest(unittest.TestCase):
         self.assertFalse((self.root / 'runner/receipt.json').exists())
 
 
+    def test_any_interruption_stops_the_reviewer(self):
+        """A cancelled worker thread must not leave a reviewer running that nobody waits for."""
+        class Interrupted(Exception):
+            pass
+        for error in (Interrupted(), KeyboardInterrupt(), SystemExit(1), BrokenPipeError()):
+            with self.subTest(error=type(error).__name__), patch.object(c.subprocess, 'Popen') as popen, \
+                    patch.object(c.ReviewerProcess, 'stop') as stop:
+                popen.return_value.communicate.side_effect = error
+                directory = self.root / type(error).__name__
+                directory.mkdir()
+                process = c.ReviewerProcess(1)
+                with self.assertRaises(type(error)):
+                    process.execute(['reviewer'], '', directory, {})
+                stop.assert_called_once_with(popen.return_value)
+                self.assertEqual(set(), process._processes)
+
+    def test_stopping_a_reviewer_ends_what_it_started(self):
+        ready = self.root / 'ready'
+        script = ("import os,signal,sys,time\n"
+                  "child = os.fork()\n"
+                  "signal.signal(signal.SIGTERM, signal.SIG_IGN if child == 0 else signal.SIG_DFL)\n"
+                  "if child == 0:\n"
+                  "    open(sys.argv[1] + '.new', 'w').write(str(os.getpid()))\n"
+                  "    os.replace(sys.argv[1] + '.new', sys.argv[1])\n"
+                  "time.sleep(60)\n")
+        process = subprocess.Popen([sys.executable, '-c', script, str(ready)], start_new_session=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        child = int(ready.read_text())
+        c.ReviewerProcess.stop(process)
+        self.assertIsNotNone(process.returncode)
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.01)
+        self.fail('the reviewer ended and its child did not')
+
+
 class ReleasingRunner(OfflineRunner):
     def __init__(self, packet, **kwargs):
         super().__init__(packet, **kwargs)
@@ -589,7 +650,8 @@ class ShortCalibrationRunner(OfflineRunner):
             (directory / 'prompt.txt').write_text(prompt)
             (directory / 'events.jsonl').write_text('offline protocol stand-in\n')
             receipt = {'thread': resume, 'resumeThread': resume, 'promptSha256': c.digest(prompt.encode()),
-                       'schemaSha256': c.digest(c.encoded(schema)), 'images': [], 'responseSha256': c.digest(c.encoded(result)),
+                       'schemaSha256': c.digest(c.encoded(schema)), 'responseSha256': c.digest(c.encoded(result)),
+                       'images': [{'file': str(p), 'sha256': c.digest(p.read_bytes())} for p in images],
                        'eventsSha256': c.digest((directory / 'events.jsonl').read_bytes())}
             c.write_json(directory / 'receipt.json', receipt)
             return result, receipt
@@ -633,6 +695,28 @@ class CalibrationAnswerTest(unittest.TestCase):
                  if (directory.parent.name, directory.name) == ('batch-001', 'calibration')]
         self.assertEqual(2, len(asked))
         self.assertEqual(1, len(set(asked)), 'both answers come from the reviewer that made the assessment')
+
+    def test_a_calibration_answer_is_accepted_only_for_the_cases_and_images_supplied(self):
+        """The assessment's receipt is held to its prompt and images, and the calibration's is no weaker evidence."""
+        def corrupted(**changes):
+            class Runner(OfflineRunner):
+                def run(self, directory, *args, **kwargs):
+                    result, receipt = super().run(directory, *args, **kwargs)
+                    if directory.name == 'calibration':
+                        receipt.update(changes)
+                        c.write_json(directory / 'receipt.json', receipt)
+                    return result, receipt
+            return Runner(self.packet)
+        for name, changes, message in (('images', {'images': []}, 'does not account'), ('prompt', {'promptSha256': 'x'}, 'does not account'),
+                                       ('thread', {'resumeThread': 'another'}, 'different reviewer')):
+            with self.subTest(name=name):
+                review = self.root / name
+                run = lambda runner, resume=False: c.coordinate(self.packet, review, self.home, batch_size=2, runner=runner, resume=resume,
+                                                                harness=OfflineHarness(), printer=lambda *_: None)
+                self.assertEqual(2, run(corrupted(**changes)))
+                self.assertTrue(any(message in b for b in c.read_json(review / 'report.json')['blockers']))
+                self.assertFalse(list(review.glob('jobs/*/calibration-score.json')))
+                self.assertEqual(2, run(OfflineRunner(self.packet), resume=True), 'the retained receipt is held to the same')
 
     def test_a_second_short_answer_leaves_the_job_incomplete_and_its_session_kept(self):
         runner = ShortCalibrationRunner(self.packet, short=2)
@@ -799,6 +883,34 @@ class ClaudeRunnerTest(unittest.TestCase):
                     self.runner([], events).run(directory, 'Review.', [], c.CALIBRATION_SCHEMA)
                 self.assertFalse((directory / 'receipt.json').exists())
 
+    def test_a_failed_first_turn_leaves_no_session_behind(self):
+        """Its identifier is known only to the runner, so no later release could name it."""
+        failed = lambda s: claude_events(s, self.response, result={
+            'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Overloaded', 'session_id': s})
+        launches = []
+        runner = self.runner(launches, failed)
+        transcripts = self.root / 'config/projects'
+        execute = runner.execute
+
+        def leaving_a_transcript(command, *args, cwd):
+            (transcripts / ('-private-tmp-cedar-ui-reviewer-' + cwd.name)).mkdir(parents=True)
+            return execute(command, *args, cwd=cwd)
+        with patch.object(runner, 'execute', side_effect=leaving_a_transcript):
+            with self.assertRaisesRegex(ValueError, 'Overloaded'):
+                runner.run(self.root / 'assessment', 'Review.', [], c.CALIBRATION_SCHEMA)
+        self.assertEqual([], list(transcripts.iterdir()))
+        self.assertFalse(launches[0][1]['cwd'].exists())
+        self.assertTrue((self.root / 'assessment/events.jsonl').exists(), 'the review keeps its own record')
+
+    def test_a_failed_later_turn_keeps_the_session_it_resumed(self):
+        launches, answers = [], [None, lambda s: claude_events(s, self.response, result={
+            'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Overloaded', 'session_id': s})]
+        runner = self.runner(launches, lambda s: (answers.pop(0) or (lambda s: claude_events(s, self.response)))(s))
+        _, receipt = runner.run(self.root / 'assessment', 'Review.', [], c.CALIBRATION_SCHEMA)
+        with self.assertRaisesRegex(ValueError, 'Overloaded'):
+            runner.run(self.root / 'calibration', 'Calibrate.', [], c.CALIBRATION_SCHEMA, resume=receipt['thread'])
+        self.assertTrue(runner.workspace(receipt['thread']).is_dir())
+
     def test_signed_out_reviewer_is_refused_before_a_review_directory_exists(self):
         with self.assertRaisesRegex(ValueError, 'not signed in'):
             self.runner([], signed_in=False)
@@ -937,6 +1049,18 @@ class AnswerFormTest(unittest.TestCase):
         missing = dict(row, verdicts={a: 'acceptable' for a in aspects[1:]})
         with self.assertRaises(ValueError):
             c.validate_shape(stored({'assessments': [missing], 'findings': []}), c.REVIEW_SCHEMA)
+
+    def test_a_malformed_answer_is_refused_as_an_answer(self):
+        """Validation asks the reviewer again, which an error inside the conversion would prevent."""
+        for schema in (c.CALIBRATION_SCHEMA, c.VERIFICATION_SCHEMA):
+            wire, stored = c.answer_form(schema)
+            first, second = wire['properties']
+            good = {'id': 'one'}
+            for answer in ({first: [good], second: ['one']}, {first: ['one'], second: [good]}, {first: None, second: [good]},
+                           {first: [good], second: {'id': 'one'}}, {first: [good], second: [None]},
+                           {first: [good], second: [{'id': 'one', 'verdict': ['issue']}]}, [], None, 'text'):
+                with self.subTest(answer=answer), self.assertRaises(ValueError):
+                    c.validate_shape(stored(answer), schema)
 
     def test_other_schemas_and_stored_shapes_pass_through(self):
         other = c.object_schema({'groups': c.array_schema(c.text_schema())})

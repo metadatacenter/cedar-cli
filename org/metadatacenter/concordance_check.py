@@ -10,9 +10,12 @@ has changed between the commit and its `develop` head on the remote.
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import re
 import subprocess
 
 from rich.console import Console
+
+from org.metadatacenter.util.InvocationContext import invocation_environment
 
 console = Console()
 
@@ -41,7 +44,7 @@ class LockState:
 
 def _git(repository: Path, *arguments: str) -> subprocess.CompletedProcess:
     return subprocess.run(['git', '-C', str(repository), *arguments],
-                          capture_output=True, text=True, check=False)
+                          capture_output=True, text=True, check=False, env=invocation_environment())
 
 
 def lock_states(home: Path) -> list[LockState]:
@@ -54,9 +57,14 @@ def lock_states(home: Path) -> list[LockState]:
     for lock in locks:
         name = lock.name.removesuffix('-lock.json')
         try:
-            commit = json.loads(lock.read_text())['javaCommit']
-        except (OSError, ValueError, KeyError) as error:
+            provenance = json.loads(lock.read_text())
+            commit = provenance['javaCommit']
+            if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{7,40}', commit):
+                raise ValueError(f'{commit!r} is not a commit')
+        except (OSError, ValueError, KeyError, TypeError) as error:
             raise ValueError(f'{lock} names no javaCommit: {error}') from error
+        if provenance.get('javaWorkingTree') or 'javaSourceSha256' in provenance:
+            raise ValueError(f'{lock.name} was recorded from uncommitted Java sources. {REMEDY}')
         holder = next((home / repository for repository in JAVA_REPOSITORIES
                        if _git(home / repository, 'cat-file', '-e', f'{commit}^{{commit}}').returncode == 0),
                       None)
@@ -66,7 +74,7 @@ def lock_states(home: Path) -> list[LockState]:
         diff = _git(holder, 'diff', '--name-only', commit, HEAD, '--', 'src/main')
         if diff.returncode:
             raise ValueError(f'{holder.name} cannot compare {commit[:7]} with {HEAD}: {diff.stderr.strip()}')
-        states.append(LockState(name, commit, holder.name, tuple(diff.stdout.split())))
+        states.append(LockState(name, commit, holder.name, tuple(diff.stdout.splitlines())))
     return states
 
 

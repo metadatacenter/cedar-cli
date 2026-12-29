@@ -5,6 +5,7 @@ import unittest
 
 from org.metadatacenter.model.GitSyncState import GitSyncKind
 from org.metadatacenter.util.GitSync import GitSync
+from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
 
 
 def git(cwd, *arguments):
@@ -92,6 +93,14 @@ class GitSyncAgainstRealGitTest(unittest.TestCase):
 
         self.assertEqual(GitSyncKind.NOT_A_REPO, GitSync.state_for_dir(plain).kind)
         self.assertEqual(GitSyncKind.NOT_A_REPO, GitSync.state_for_dir("/no/such/path").kind)
+
+    def test_each_invocation_reads_a_repository_again(self):
+        for name in ("one", "two"):
+            with use_context(InvocationContext()) as context:
+                self.assertEqual({}, context.git_sync_states, name)
+                GitSync.state_for_dir(self.consumer)
+                self.assertEqual([os.path.realpath(self.consumer)],
+                                 [os.path.realpath(root) for root in context.git_sync_states])
 
     def test_a_subdirectory_resolves_to_its_repository(self):
         """A sub-repository in the estate's list shares its parent's git root."""

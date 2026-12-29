@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from org.metadatacenter import build_scheduler
 from org.metadatacenter.taskexecutor.ShellTaskExecutor import ShellTaskExecutor
+from org.metadatacenter.util import worker_pool
 from org.metadatacenter.util.InvocationContext import process_cancellation
 from org.metadatacenter.util.worker_pool import POOL_VARIABLE, STALE_SECONDS, WorkerPool, boot_time, runs_gate, wanted
 
@@ -167,10 +168,76 @@ class WorkerPoolTest(unittest.TestCase):
         self.assertLessEqual(peak, 4)
         self.assertEqual([], held(self.pool(4)))
 
+    def test_a_slot_another_build_has_just_taken_over_is_not_cleared_again(self):
+        """Two builds find one slot abandoned, and the slower must not clear what the faster claimed."""
+        pool = self.pool(1)
+        own(pool.directory / 'slot-0', f'{exited_pid()} {boot_time()}')
+        found_abandoned = worker_pool._abandoned
+
+        def overtaken(slot):
+            stale = found_abandoned(slot)
+            if stale and not taken_over:
+                taken_over.append(slot)
+                worker_pool.shutil.rmtree(slot)
+                own(slot, f'{os.getpid()} {boot_time()}')
+            return stale
+
+        taken_over = []
+        with patch.object(worker_pool, '_abandoned', overtaken):
+            self.assertEqual([], pool.take(1, 1))
+        self.assertEqual(['slot-0'], held(pool))
+
+    def test_an_interrupt_while_slots_are_taken_returns_them(self):
+        pool = self.pool(4)
+        claim = worker_pool._claim
+
+        def interrupted(slot, taken):
+            claim(slot, taken)
+            if len(taken) == 2:
+                raise KeyboardInterrupt
+
+        with patch.object(worker_pool, '_claim', interrupted), self.assertRaises(KeyboardInterrupt):
+            with pool.lease(4):
+                self.fail('leased')
+        self.assertEqual([], held(pool))
+        self.assertEqual([], list((pool.directory / 'queue').iterdir()))
+
+    def test_a_record_that_names_no_process_holds_nothing(self):
+        for pid in (0, -1):
+            self.assertFalse(worker_pool._alive(pid))
+        pool = self.pool(1)
+        own(pool.directory / 'slot-0', f'0 {boot_time()}')
+        self.assertEqual(1, len(pool.take(1, 1)))
+
     def test_a_lease_never_asks_for_more_than_the_pool(self):
         pool = self.pool(2)
         with pool.lease(12) as count:
             self.assertEqual(2, count)
+
+    def test_small_tasks_backfill_spare_slots_without_starving_a_large_head(self):
+        with tempfile.TemporaryDirectory() as other:
+            big_pool = WorkerPool.shared(other, 18)
+            busy = big_pool.take(16, 16)
+            order = []
+            large_count = []
+            def lease_large():
+                with big_pool.lease(16, poll=0.01) as count:
+                    large_count.append(count)
+                    order.append('large')
+            def lease_small():
+                with big_pool.lease(1, poll=0.01) as count:
+                    order.append(f'small:{count}')
+            t_large = threading.Thread(target=lease_large)
+            t_large.start()
+            time.sleep(0.05)
+            t_small = threading.Thread(target=lease_small)
+            t_small.start()
+            t_small.join(timeout=2)
+            self.assertEqual(['small:1'], order, 'small task should backfill spare slot while large waits')
+            big_pool.give(busy)
+            t_large.join(timeout=2)
+            self.assertEqual(['small:1', 'large'], order)
+            self.assertEqual([16], large_count)
 
     def test_a_cancelled_build_stops_waiting(self):
         pool = self.pool(1)
@@ -206,9 +273,14 @@ class GateDetectionTest(unittest.TestCase):
         self.assertFalse(runs_gate('npm run test:ci', Path(self.root.name, 'absent')))
 
     def test_only_an_npm_script_asks_for_the_budget(self):
-        for command in ('npm run build', 'npm test -- --watch=false', 'npm --prefix visual run bundle'):
+        for command in ('npm test -- --watch=false', 'npm run test:visual', 'npm --prefix ../browser test'):
             self.assertEqual(12, wanted(command, 12), command)
+        for command in ('npm run build', 'npm run build:production', 'npm run dist'):
+            self.assertEqual(2, wanted(command, 12), command)
+            self.assertEqual(1, wanted(command, 1), command)
         for command in ('npm ci', 'npm --prefix browser install', 'npm testing',
+                        'npm --prefix visual run bundle', 'npm run package:npm:prebuilt',
+                        'npm run configure', 'npm run copy:cee', 'npm run prepare:components',
                         './browser/node_modules/.bin/playwright install --with-deps chromium'):
             self.assertEqual(1, wanted(command, 12), command)
 

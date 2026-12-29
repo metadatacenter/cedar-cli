@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from org.metadatacenter.util.BuildSafety import (
     changed_repositories,
     embedded_mongo_processes,
     frontend_npm_cache,
+    frontend_runtime_collisions,
     is_test_bearing_maven_command,
     isolated_frontend_workspace,
     materialize_frontend_workspace,
@@ -204,10 +206,20 @@ class BuildSafetyTest(unittest.TestCase):
             root = Path(directory)
             repo = self.repository(root)
             (repo / "source.txt").write_text("pre-existing\n", encoding="utf-8")
-            before = capture_estate_state(root)
-            self.assertEqual([], changed_repositories(before, capture_estate_state(root)))
+            roots = {repo.resolve()}
+            before = capture_estate_state(root, roots)
+            self.assertEqual([], changed_repositories(before, capture_estate_state(root, roots)))
             (repo / "source.txt").write_text("build changed it\n", encoding="utf-8")
-            self.assertEqual([repo.resolve()], changed_repositories(before, capture_estate_state(root)))
+            self.assertEqual([repo.resolve()], changed_repositories(before, capture_estate_state(root, roots)))
+
+    def test_only_the_repositories_asked_about_are_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = self.repository(root)
+            (root / "cedar-unrelated" / ".git").mkdir(parents=True)
+            with patch("org.metadatacenter.util.BuildSafety.tracked_state", return_value=b"state") as read:
+                self.assertEqual({repo.resolve(): b"state"}, capture_estate_state(root, {repo.resolve()}))
+            read.assert_called_once_with(repo)
 
     def test_in_place_build_refuses_a_live_runtime(self):
         with patch(
@@ -247,6 +259,44 @@ class BuildSafetyTest(unittest.TestCase):
         self.assertEqual(1, processes[0].parent_pid)
         self.assertTrue(processes[0].orphaned)
         self.assertEqual(Path("/build/tmp/temp--a b"), processes[0].dbpath)
+
+    def test_linux_inventory_names_deleted_binaries_and_orphans_a_user_session_took_in(self):
+        """A build's scratch directory goes before its mongod does, and systemd --user adopts orphans."""
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            for pid, parent, name in ((42, 900, "systemd"), (43, 901, "java"), (44, 1, "init"), (45, 900, "systemd")):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / "exe").symlink_to("/scratch/.embedmongo/5.0/mongod (deleted)")
+                (proc / str(pid) / "stat").write_text(f"{pid} (mongod) S {parent} 1 1 0 -1\n")
+                (proc / str(pid) / "cmdline").write_bytes(b"mongod\0--dbpath\0/scratch/tmp\0")
+                (proc / str(parent)).mkdir(exist_ok=True)
+                (proc / str(parent) / "comm").write_text(f"{name}\n")
+
+            def commands(*_args, **_kwargs):
+                # The last process ends while the inventory is being taken.
+                shutil.rmtree(proc / "45", ignore_errors=True)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            processes = embedded_mongo_processes(command_runner=commands, proc_root=proc)
+
+        self.assertEqual({42: True, 43: False, 44: True},
+                         {process.pid: process.orphaned for process in processes})
+        self.assertEqual({Path("/scratch/.embedmongo/5.0/mongod")},
+                         {process.executable for process in processes})
+
+    def test_macos_inventory_leaves_out_a_process_that_has_since_ended(self):
+        def commands(args, **_kwargs):
+            listed = "p42\nftxt\nn/x/.embedmongo/5.0/mongod\n" if "txt" in args else ""
+            return SimpleNamespace(returncode=0 if listed else 1, stdout=listed, stderr="")
+
+        self.assertEqual([], embedded_mongo_processes(command_runner=commands, proc_root=Path("/not-a-real-proc")))
+
+    def test_the_runtime_scan_asks_for_whole_command_lines(self):
+        """Linux cuts them at 80 columns otherwise, before the marker that names a dev server."""
+        with patch("org.metadatacenter.util.BuildSafety.subprocess.run",
+                   return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+            self.assertEqual([], frontend_runtime_collisions(Path("/tmp/frontend")))
+        self.assertIn("ww", run.call_args.args[0][1])
 
     def test_only_test_bearing_maven_commands_get_the_process_gate(self):
         self.assertTrue(is_test_bearing_maven_command("./mvnw clean install"))

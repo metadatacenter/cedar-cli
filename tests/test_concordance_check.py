@@ -69,6 +69,16 @@ class ConcordanceCheckTest(unittest.TestCase):
         self.assertIn('regex-policy: ' + recorded[:7] + ' current with cedar-model-validation-library', output)
         self.assertIn('java-rule-matrix: ', output)
 
+    def test_working_tree_provenance_fails_even_at_the_current_commit(self):
+        path = self.home / concordance_check.TYPESCRIPT_LIBRARY / concordance_check.LOCKS / 'instance-verdicts-lock.json'
+        for marker in [{'javaWorkingTree': True}, {'javaSourceSha256': '0' * 64}]:
+            with self.subTest(marker=marker):
+                self.lock('instance-verdicts', git(self.validation, 'rev-parse', 'HEAD'))
+                path.write_text(json.dumps({**json.loads(path.read_text()), **marker}))
+                code, output = self.run_check()
+                self.assertEqual(1, code)
+                self.assertIn('instance-verdicts-lock.json was recorded from uncommitted Java sources', output)
+
     def test_a_lock_older_than_a_production_change_on_develop_fails(self):
         recorded = git(self.artifact, 'rev-parse', 'HEAD')
         self.lock('java-rule-matrix', recorded)
@@ -95,6 +105,21 @@ class ConcordanceCheckTest(unittest.TestCase):
 
         self.assertEqual(1, code)
         self.assertIn('instance-verdicts: fffffff names a commit neither Java repository holds', output)
+
+    def test_a_lock_that_holds_no_commit_is_named_rather_than_raised_or_given_to_git(self):
+        self.lock('regex-policy', git(self.validation, 'rev-parse', 'HEAD'))
+        path = self.home / concordance_check.TYPESCRIPT_LIBRARY / concordance_check.LOCKS / 'broken-lock.json'
+        for content in ('[]', '"text"', 'null', '{"javaCommit": 7}', '{"javaCommit": "--output=x"}', '{'):
+            with self.subTest(content=content):
+                path.write_text(content)
+                code, output = self.run_check()
+                self.assertEqual(1, code)
+                self.assertIn('broken-lock.json', output)
+
+    def test_a_changed_file_whose_name_holds_a_space_is_one_file(self):
+        self.lock('java-rule-matrix', git(self.artifact, 'rev-parse', 'HEAD'))
+        self.commit(self.artifact, 'src/main/resources/two words.json', '{}')
+        self.assertIn('has changed in 1 file since', self.run_check()[1])
 
     def test_no_locks_fails_rather_than_passing_empty(self):
         code, output = self.run_check()

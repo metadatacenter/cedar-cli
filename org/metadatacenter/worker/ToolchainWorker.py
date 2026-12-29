@@ -1,4 +1,5 @@
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from org.metadatacenter.release_support.toolchain import WORKSTATION_TOOLS, ToolchainResolver
@@ -26,8 +27,8 @@ class ToolchainWorker:
         for row in rows:
             found = row.found or "missing"
             style = "green" if row.ok else "red"
-            table.add_row(row.name, row.declared, f"[{style}]{found}[/{style}]",
-                          row.kind_label, row.where)
+            table.add_row(row.name, row.declared, f"[{style}]{escape(found)}[/{style}]",
+                          row.kind_label, escape(row.where))
         console.print(table)
         for name, reason in TOOLCHAIN.docker_difference_reasons.items():
             console.print(f"image:{name} differs from the native {name} on purpose: {reason}", markup=False)

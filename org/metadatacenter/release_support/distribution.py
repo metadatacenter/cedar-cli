@@ -5,7 +5,6 @@ from pathlib import Path, PurePosixPath
 import copy
 import datetime as dt
 import json
-import os
 import shutil
 from org.metadatacenter.release_support.errors import (
     ReleaseError,
@@ -26,6 +25,7 @@ from org.metadatacenter.release_support.validation import (
 )
 from org.metadatacenter.release_support.workspace import (
     ReleaseWorkspacePreparer,
+    working_changes,
 )
 
 
@@ -44,15 +44,6 @@ class ReleaseDistributionMaterializer:
         path = PurePosixPath(relative)
         parent = PurePosixPath(directory)
         return path == parent or parent in path.parents
-
-    def _working_changes(self, root: Path) -> set[str]:
-        changed = set(filter(None, self.git._run([
-            "git", "-C", str(root), "diff", "--name-only", "HEAD", "--",
-        ]).splitlines()))
-        untracked = set(filter(None, self.git._run([
-            "git", "-C", str(root), "ls-files", "--others", "--exclude-standard",
-        ]).splitlines()))
-        return changed | untracked
 
     @staticmethod
     def _verify_expected_files(root: Path, expected: dict[str, str | None]) -> None:
@@ -264,7 +255,7 @@ class ReleaseDistributionMaterializer:
             self._verify_expected_files(root, before)
             prefixes = [task["directory"] for task in repository_tasks]
             outside = {
-                relative for relative in self._working_changes(root)
+                relative for relative in working_changes(self.git, root)
                 if not any(self._under(relative, prefix) for prefix in prefixes)
             }
             expected_outside = {
@@ -294,7 +285,7 @@ class ReleaseDistributionMaterializer:
                     "materializedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
                 }
                 records[task["id"]] = record
-            actual = self._working_changes(root)
+            actual = working_changes(self.git, root)
             expected_files = {
                 relative: (_file_sha256(root / relative) if (root / relative).is_file() else None)
                 for relative in sorted(actual)

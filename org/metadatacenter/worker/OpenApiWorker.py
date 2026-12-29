@@ -75,7 +75,7 @@ class OpenApiWorker(Worker):
     def _document_paths():
         """Every committed document under a Java repository, with the repository that owns it."""
         seen = set()
-        for repo in Worker.get_flat_repo_list(GlobalContext.repos.get_list_all()):
+        for repo in GlobalContext.repos.get_list_all():
             if repo.repo_type not in DOCUMENT_TYPES:
                 continue
             if repo.get_fqn() in seen:

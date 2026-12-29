@@ -20,7 +20,8 @@ jobs:
   test:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # Allow for slower subprocess and Git operations on the hosted macOS runners.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +29,11 @@ jobs:
         os:
           - ubuntu-latest
           - macos-latest
+        # Python 3.10 exists for Ubuntu 22.04 deployment hosts and is covered on ubuntu-latest.
+        # Running two hosted macOS legs in parallel starves the macOS runner queue (15m cancel).
+        exclude:
+          - os: macos-latest
+            python: "3.10"
 
     steps:
       # Checked out under its own directory so the repositories whose source-of-truth files the

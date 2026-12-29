@@ -5,8 +5,8 @@ from rich.console import Console
 
 from org.metadatacenter import start, stop, restart
 from org.metadatacenter.model.CedarMode import CedarMode
-from org.metadatacenter.util.ModeManager import ModeError, ModeManager
-from org.metadatacenter.util.CliResult import exit_on_failure
+from org.metadatacenter.util.ModeManager import ModeManager
+from org.metadatacenter.util.CliResult import exit_on_failure, exit_on_mode_error
 from org.metadatacenter.worker.NativeWorker import NativeWorker
 
 app = typer.Typer(no_args_is_help=True)
@@ -15,14 +15,11 @@ console = Console()
 
 @app.callback()
 def require_native_mode(ctx: typer.Context):
-    try:
+    with exit_on_mode_error(console):
         # Stop remains available when stale Docker state makes the selected native topology
         # inconsistent. The hardened native controller only terminates verified CEDAR processes.
         ModeManager.require_surface(
             "native", check_runtime=ctx.invoked_subcommand != "stop")
-    except ModeError as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)
 
 
 app.add_typer(start.app, name="start", help="Start native CEDAR components.")
@@ -86,16 +83,10 @@ app.command("log", hidden=True)(logs)
 
 
 def _require_native_backend(operation):
-    try:
+    with exit_on_mode_error(console):
         ModeManager.require_native_backend(operation)
-    except ModeError as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)
 
 
 def _require_native_frontend_services(services, operation):
-    try:
+    with exit_on_mode_error(console):
         ModeManager.require_native_frontend_services(services, operation)
-    except ModeError as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)

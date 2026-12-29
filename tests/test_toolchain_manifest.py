@@ -7,6 +7,7 @@ import subprocess
 import tarfile
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import typer
@@ -24,6 +25,7 @@ from org.metadatacenter.release_support.toolchain_manifest import (
     TOOLCHAIN,
     ToolchainManifestError,
     parse,
+    version_at_least,
     version_matches,
 )
 
@@ -71,9 +73,21 @@ def test_the_maven_archive_matches_the_declared_version():
     ("3.14", "3.15.2", False),
     ("17", "17", True),
     ("8.4", None, False),
+    ("3.14", "3.14.0rc1", False),
+    ("8.0.40", "v8.0.40", True),
+    ("5.26.35", "5.26.35-beta.2", False),
+    ("7.2.17", "7.2.17 (homebrew)", True),
+    ("8.4", "unknown", False),
 ])
 def test_a_declared_version_matches_by_leading_parts(declared, found, expected):
     assert version_matches(declared, found) is expected
+
+
+@pytest.mark.parametrize("found, expected", [
+    ("4.93.0", True), ("4.93.0-beta.1", False), ("4.94.0-beta.1", True), ("4.92.9", False),
+    ("5", True), ("4.93", True), (None, False), ("none", False)])
+def test_a_prerelease_of_the_minimum_is_older_than_the_minimum(found, expected):
+    assert version_at_least("4.93.0", found) is expected
 
 
 @pytest.mark.parametrize("change, message", [
@@ -168,6 +182,95 @@ def test_workstation_commands_resolve_every_provisioned_tool():
     assert WORKSTATION_TOOLS == ("java", "node", "python", "maven", "npm-tools", "chrome", "playwright-image")
 
 
+def test_macos_docker_candidate_is_appended_to_path_when_shell_omits_it(tmp_path):
+    empty_bin = str(tmp_path / "empty-bin")
+    docker_bin = tmp_path / ".docker" / "bin"
+    docker_binary = str(docker_bin / "docker")
+    provisioned = []
+
+    def run(args, env, **_kwargs):
+        if args[0] == "docker":
+            return subprocess.CompletedProcess(args, 127, "", "docker: not found")
+        if args[0] == docker_binary:
+            return subprocess.CompletedProcess(args, 0, "29.10.2\n", "")
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+    environment = {"PATH": empty_bin, "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    notes = ToolchainResolver(
+        environment,
+        command_runner=run,
+        system="Darwin",
+        exists=lambda path: path == docker_binary,
+        provision_playwright_image=lambda env: provisioned.append(env["PATH"]),
+    )._resolve_playwright_image()
+
+    assert environment["PATH"] == f"{empty_bin}{os.pathsep}{docker_bin}"
+    assert notes == [f"Docker from {docker_bin}; the shell offered no docker on PATH"]
+    assert provisioned == [environment["PATH"]]
+
+
+def test_macos_docker_falls_back_to_docker_app_when_home_symlink_is_absent(tmp_path):
+    empty_bin = str(tmp_path / "empty-bin")
+    app_bin = "/Applications/Docker.app/Contents/Resources/bin"
+    app_binary = f"{app_bin}/docker"
+    provisioned = []
+
+    def run(args, env, **_kwargs):
+        if args[0] == app_binary:
+            return subprocess.CompletedProcess(args, 0, "29.10.2\n", "")
+        return subprocess.CompletedProcess(args, 127, "", "not found")
+
+    environment = {"PATH": empty_bin, "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    notes = ToolchainResolver(
+        environment,
+        command_runner=run,
+        system="Darwin",
+        exists=lambda path: path == app_binary,
+        provision_playwright_image=lambda env: provisioned.append(env["PATH"]),
+    )._resolve_playwright_image()
+
+    assert environment["PATH"] == f"{empty_bin}{os.pathsep}{app_bin}"
+    assert notes == [f"Docker from {app_bin}; the shell offered no docker on PATH"]
+    assert provisioned == [environment["PATH"]]
+
+
+def test_linux_does_not_probe_macos_docker_directories(tmp_path):
+    empty_bin = str(tmp_path / "empty-bin")
+    called = []
+
+    def run(args, env, **_kwargs):
+        called.append(args[0])
+        return subprocess.CompletedProcess(args, 127, "", "not found")
+
+    environment = {"PATH": empty_bin, "HOME": str(tmp_path), "CEDAR_HOME": str(tmp_path)}
+    notes = ToolchainResolver(
+        environment,
+        command_runner=run,
+        system="Linux",
+        exists=lambda _path: True,
+        provision_playwright_image=lambda _env: (_ for _ in ()).throw(AssertionError("should not provision")),
+    )._resolve_playwright_image()
+
+    assert called == ["docker"]
+    assert environment["PATH"] == empty_bin
+    assert notes == []
+
+
+def test_ensure_docker_on_path_appends_macos_candidate_only_when_missing(tmp_path):
+    from org.metadatacenter.release_support.toolchain import ensure_docker_on_path
+
+    empty_bin = str(tmp_path / "empty-bin")
+    docker_bin = tmp_path / ".docker" / "bin"
+    docker_binary = str(docker_bin / "docker")
+    env = {"PATH": empty_bin, "HOME": str(tmp_path)}
+    assert ensure_docker_on_path(env, system="Darwin", exists=lambda p: p == docker_binary) == str(docker_bin)
+    assert env["PATH"] == f"{empty_bin}{os.pathsep}{docker_bin}"
+
+    linux_env = {"PATH": empty_bin, "HOME": str(tmp_path)}
+    assert ensure_docker_on_path(linux_env, system="Linux", exists=lambda _p: True) is None
+    assert linux_env["PATH"] == empty_bin
+
+
 # Provisioning checks what it downloads before anything is used.
 
 def maven_archive(path: Path, version: str) -> bytes:
@@ -211,6 +314,120 @@ def test_python_shims_point_at_an_installed_interpreter(tmp_path):
     shims = tool_provision.provision_python(tmp_path, {}, exists=lambda path: path == interpreter)
     assert os.readlink(shims / "python3") == interpreter
     assert os.readlink(shims / "python") == interpreter
+
+
+class Uv:
+    """A stand-in for uv that holds a managed Python once one is installed."""
+
+    def __init__(self, managed, installed=False):
+        self.managed, self.installed, self.calls = managed, installed, []
+
+    def __call__(self, command, env, **_kwargs):
+        self.calls.append(command[2])
+        assert env["UV_PYTHON_PREFERENCE"] == "only-managed"
+        assert env["UV_PYTHON_INSTALL_DIR"] == str(self.managed.parents[2])
+        if command[2] == "install":
+            self.managed.parent.mkdir(parents=True)
+            self.managed.touch()
+            self.installed = True
+        if not self.installed:
+            return subprocess.CompletedProcess(command, 2, "", "error: No interpreter found\n")
+        return subprocess.CompletedProcess(command, 0, f"{self.managed}\n", "")
+
+
+def test_uv_installs_a_python_once_and_is_not_asked_again(tmp_path):
+    root = tool_provision.toolchain_root(tmp_path)
+    uv = Uv(root / "uv-python/cpython-3.14/bin/python3.14")
+    provision = lambda: tool_provision.provision_python(tmp_path, {}, exists=lambda _path: False, runner=uv)
+    shims = provision()
+    assert uv.calls == ["find", "install", "find"]
+    assert os.readlink(shims / "python3") == str(uv.managed)
+    assert provision() == shims and uv.calls == ["find", "install", "find"]
+    uv.managed.unlink()
+    provision()
+    assert uv.calls[3:] == ["find"], "a link that leads nowhere is not an interpreter"
+
+
+def test_a_managed_python_uv_already_holds_is_not_installed_again(tmp_path):
+    managed = tool_provision.toolchain_root(tmp_path) / "uv-python/cpython-3.14/bin/python3.14"
+    uv = Uv(managed, installed=True)
+    tool_provision.provision_python(tmp_path, {}, exists=lambda _path: False, runner=uv)
+    assert uv.calls == ["find"]
+
+
+def test_a_python_uv_cannot_install_is_reported_with_its_reason(tmp_path):
+    def refuse(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 2, "", "error: no download for this platform\n")
+    with pytest.raises(tool_provision.ToolProvisionError, match="no download for this platform"):
+        tool_provision.provision_python(tmp_path, {}, exists=lambda _path: False, runner=refuse)
+
+
+def test_commands_that_link_python_at_once_do_not_collide(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    interpreters = tool_provision.python_candidates(TOOLCHAIN.python_version)[:2]
+
+    def provision(index):
+        wanted = interpreters[index % 2]
+        return tool_provision.provision_python(tmp_path, {}, exists=lambda path: path == wanted)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        [shims] = set(pool.map(provision, range(200)))
+    assert os.readlink(shims / "python3") in interpreters
+    assert sorted(path.name for path in shims.iterdir()) == ["python", "python3"]
+
+
+def test_a_link_that_cannot_be_read_while_it_is_replaced_is_written_again(tmp_path, monkeypatch):
+    wanted = tool_provision.python_candidates(TOOLCHAIN.python_version)[0]
+    shims = tool_provision.provision_python(tmp_path, {}, exists=lambda path: path == wanted)
+    with monkeypatch.context() as patched:
+        patched.setattr(tool_provision.os, "readlink", Mock(side_effect=OSError(22, "Invalid argument")))
+        assert tool_provision.provision_python(tmp_path, {}, exists=lambda path: path == wanted) == shims
+    assert os.readlink(shims / "python3") == wanted
+
+
+def test_a_missing_npm_is_a_provisioning_failure(tmp_path):
+    def no_npm(*_args, **_kwargs):
+        raise FileNotFoundError("npm")
+    with pytest.raises(tool_provision.ToolProvisionError, match="npm could not be run"):
+        tool_provision.provision_npm_tools(tmp_path, {}, runner=no_npm)
+    assert list(tool_provision.toolchain_root(tmp_path).iterdir()) == []
+
+
+@pytest.fixture
+def jre(tmp_path):
+    """A java 21 with no compiler beside it, first on PATH through a link as distributions install it."""
+    home = tmp_path / "jvm/jre-21/bin"
+    home.mkdir(parents=True)
+    java = home / "java"
+    java.write_text("#!/bin/sh\necho 'openjdk version \"21.0.13\"' >&2\n")
+    java.chmod(0o755)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/java").symlink_to(java)
+    return tmp_path
+
+
+def test_a_java_without_a_compiler_gives_way_to_a_jdk(jre):
+    jdk = jre / "jvm/jdk-21/bin"
+    jdk.mkdir(parents=True)
+    for name in ("java", "javac"):
+        (jdk / name).write_bytes((jre / "jvm/jre-21/bin/java").read_bytes())
+        (jdk / name).chmod(0o755)
+    path = f"{jre / 'bin'}:/usr/bin:/bin"
+    environment = {"PATH": path}
+    homes = [str(jre / "jvm/jre-21"), str(jre / "jvm/jdk-21")]
+    notes = ToolchainResolver(environment, system="Linux", jvms=lambda: homes, tools=("java",)).resolve()
+    assert notes == [f"Java 21 from {homes[1]}; the shell offered Java 21 without a compiler"]
+    assert environment["JAVA_HOME"] == homes[1]
+    # With no JDK to put in its place, the shell's java stands. A server host only runs Java.
+    environment = {"PATH": path}
+    assert ToolchainResolver(environment, system="Linux", jvms=lambda: homes[:1], tools=("java",)).resolve() == []
+    assert environment == {"PATH": path}
+
+
+@pytest.mark.host_toolchain
+def test_the_toolchain_check_reports_a_java_without_a_compiler(jre, monkeypatch):
+    monkeypatch.setattr(toolchain_check, "_opensearch_version", lambda _environment: (None, ""))
+    row = toolchain_check.statuses({"PATH": f"{jre / 'bin'}:/usr/bin:/bin", "CEDAR_HOME": str(jre)})[0]
+    assert (row.name, row.found, row.ok) == ("java", "21 without javac", False)
 
 
 def test_without_an_interpreter_or_uv_python_cannot_be_provisioned(tmp_path):

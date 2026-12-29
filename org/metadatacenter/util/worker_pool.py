@@ -21,6 +21,7 @@ process has exited, once the machine has restarted since, or after twelve hours,
 command holds a slot. A boot is part of the record because process numbers repeat after a restart.
 """
 from contextlib import contextmanager
+import fcntl
 from functools import lru_cache
 import json
 import os
@@ -119,16 +120,19 @@ class WorkerPool:
     def take(self, want, minimum):
         """Take up to `want` free slots, or none while fewer than `minimum` of them are free."""
         taken = []
+        self._take(taken, want, minimum)
+        return taken
+
+    def _take(self, taken, want, minimum):
+        """Add the slots to `taken` as each is claimed, so an interrupted caller can return them."""
         for index in range(self.size):
             if len(taken) == want:
                 break
-            slot = self.directory / f'slot-{index}'
-            if _claim(slot):
-                taken.append(slot)
+            _claim(self.directory / f'slot-{index}', taken)
         if len(taken) < minimum:
             self.give(taken)
-            return []
-        return taken
+            taken.clear()
+        return bool(taken)
 
     @staticmethod
     def give(slots):
@@ -142,20 +146,56 @@ class WorkerPool:
         Yields the number held. A cancelled build stops waiting.
         """
         want = max(1, min(want, self.size))
+        minimum = (want + 1) // 2
         name = f'{time.time_ns():020d}-{os.getpid()}-{boot_time()}-{uuid.uuid4().hex[:8]}'
         ticket = self.directory / 'queue' / name
-        ticket.touch()
+        slots = []
         try:
-            while not (self.first() == name and (slots := self.take(want, (want + 1) // 2))):
-                if cancellation_requested() or (cancelled is not None and cancelled()):
-                    raise InterruptedError('Build cancelled')
-                time.sleep(poll)
-        finally:
-            ticket.unlink(missing_ok=True)
-        try:
+            try:
+                ticket.write_text(f'{want} {minimum}\n')
+                while True:
+                    head = self.first()
+                    if head == name and self._take(slots, want, minimum):
+                        break
+                    if head != name and self._can_backfill(head, want) and self._take(slots, want, want):
+                        break
+                    if cancellation_requested() or (cancelled is not None and cancelled()):
+                        raise InterruptedError('Build cancelled')
+                    time.sleep(poll)
+            finally:
+                ticket.unlink(missing_ok=True)
             yield len(slots)
         finally:
+            # Also when the interrupt arrives while the slots are being taken.
             self.give(slots)
+
+    def _can_backfill(self, head, want):
+        """Allow lightweight (<=2 worker) tasks to use spare slots while a larger head waits.
+
+        Backfill runs only when the pool has spare capacity beyond what `head` requests
+        (`want <= self.size - head_want`) and fewer than `head_min` slots are currently free
+        (so `head` cannot start yet). Once running large work finishes, `free >= head_min`
+        stops new backfills and at least `head_want` slots are immediately free for `head`.
+        """
+        if not head or want > 2:
+            return False
+        try:
+            parts = (self.directory / 'queue' / head).read_text().split()
+            head_want, head_min = int(parts[0]), int(parts[1])
+        except (OSError, IndexError, ValueError):
+            return False
+        if want > self.size - head_want:
+            return False
+        free = self._free_slots()
+        return want <= free < head_min
+
+    def _free_slots(self):
+        free = 0
+        for index in range(self.size):
+            slot = self.directory / f'slot-{index}'
+            if not slot.exists() or _abandoned(slot):
+                free += 1
+        return free
 
     def first(self):
         """The oldest request still waiting, dropping those whose holder is gone."""
@@ -198,13 +238,33 @@ def runs_gate(command, cwd):
     return 'scripts/test-gate.mjs' in str(scripts.get(script, ''))
 
 
+_SINGLE_WORKER_SCRIPTS = frozenset({
+    'configure', 'bundle', 'lint', 'typecheck', 'format', 'format:check',
+})
+_SINGLE_WORKER_PREFIXES = (
+    'copy:', 'prepare:', 'package:', 'check:', 'types:', 'format:',
+)
+_BUILD_SCRIPTS = frozenset({'build', 'build:production', 'build:app', 'dist'})
+
+
 def wanted(command, budget):
     """How many workers a command asks the pool for.
 
-    Only an npm script starts the build and test tools that read the worker budget. An install or a
-    browser download takes one worker, so it never waits for a share of the pool it would not use.
+    Test suites use the full worker budget. Lightweight packaging, configuration and lint scripts
+    take one worker, and single-package builds take at most two, so they can run in the spare slots
+    beside an active browser suite instead of queuing behind it for the whole budget.
     """
-    return budget if _npm_script(command) else 1
+    invocation = _npm_script(command)
+    if not invocation:
+        return 1
+    script, _prefix, compound = invocation
+    if compound:
+        return budget
+    if script in _SINGLE_WORKER_SCRIPTS or script.startswith(_SINGLE_WORKER_PREFIXES):
+        return 1
+    if script in _BUILD_SCRIPTS:
+        return min(2, budget)
+    return budget
 
 
 @lru_cache(maxsize=1)
@@ -222,18 +282,32 @@ def boot_time():
         return 0
 
 
-def _claim(slot):
+def _claim(slot, taken):
+    """Claim `slot` and add it to `taken`, clearing away one whose holder is gone."""
     for _ in range(2):
         try:
             slot.mkdir()
         except FileExistsError:
-            if not _abandoned(slot):
-                return False
-            shutil.rmtree(slot, ignore_errors=True)
+            if not _abandoned(slot) or not _reap(slot):
+                return
             continue
+        taken.append(slot)
         (slot / 'owner').write_text(f'{os.getpid()} {boot_time()}\n')
+        return
+
+
+def _reap(slot):
+    """Clear away an abandoned slot, unless another process already has.
+
+    Two builds can find the same slot abandoned. The first clears it and claims it, and the second
+    would then clear a slot in use. One process reaps at a time, and each looks again first.
+    """
+    with (slot.parent / 'reap.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if slot.exists() and not _abandoned(slot):
+            return False
+        shutil.rmtree(slot, ignore_errors=True)
         return True
-    return False
 
 
 def _abandoned(slot):
@@ -262,6 +336,9 @@ def _holds(pid, boot, since):
 
 
 def _alive(pid):
+    if pid <= 0:
+        # Signal 0 to process 0 asks about the caller's own group, which always answers.
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

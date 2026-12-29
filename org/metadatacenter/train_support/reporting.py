@@ -1,20 +1,12 @@
 """CEDAR train reporting."""
 from __future__ import annotations
+from rich.markup import escape
 from rich.table import Column, Table
 from rich.text import Text
 from org.metadatacenter.train_support import contracts as _contracts_component
 from org.metadatacenter.train_support import output as _output_component
 from org.metadatacenter.train_support import policy as _policy_component
 from org.metadatacenter.train_support import survey as _survey_component
-
-
-def _report_open_work(findings):
-    _output_component.console.print('[red]The train would not contain all of your work.[/red]')
-    for finding in findings:
-        _output_component.console.print(f'  {finding}')
-    _output_component.console.print(
-        'A train is built from metadatacenter/develop on GitHub. Commit and push, or stash, '
-        'and dispatch again.')
 
 
 def report_source_ci(show_all=False, dispatch_stale_contracts=False):
@@ -28,7 +20,7 @@ def report_source_ci(show_all=False, dispatch_stale_contracts=False):
     try:
         verdicts = _survey_component.source_ci_survey()
     except ValueError as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
     styles = {
         'green': 'green', 'red': 'red', 'pending': 'yellow',
@@ -123,7 +115,7 @@ def report_main_ahead(show_all=False):
     try:
         verdicts = _survey_component.main_ahead_survey()
     except ValueError as error:
-        _output_component.console.print(f'[red]{error}[/red]')
+        _output_component.console.print(f'[red]{escape(str(error))}[/red]')
         return 1
     styles = {'merged': 'green', 'ahead': 'red', 'missing': 'yellow', 'error': 'red'}
     shown = [verdict for verdict in verdicts if show_all or verdict.state != 'merged']

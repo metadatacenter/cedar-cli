@@ -1,6 +1,7 @@
 from org.metadatacenter.util.InvocationContext import invocation_environment
 import os
 import re
+import shlex
 from pathlib import Path
 
 from rich.console import Console
@@ -94,14 +95,18 @@ class ProdWorker(Worker):
                     f"exactly one. Rewriting all of them may not be correct, so stop and look.")
             configured.append((path, content))
 
-        temporary_files = []
-        for path, content in configured:
-            temp_path = path.with_name(f'.{path.name}.cedarcli.tmp')
-            temp_path.write_text(content)
-            temp_path.chmod(path.stat().st_mode)
-            temporary_files.append((temp_path, path))
-        for temp_path, path in temporary_files:
-            os.replace(temp_path, path)
+        # Every replacement is written before any payload changes, and none is left beside a payload.
+        temporary_files = [(path.with_name(f'.{path.name}.cedarcli.tmp'), path, content)
+                           for path, content in configured]
+        try:
+            for temp_path, path, content in temporary_files:
+                temp_path.write_text(content)
+                temp_path.chmod(path.stat().st_mode)
+            for temp_path, path, _ in temporary_files:
+                os.replace(temp_path, path)
+        finally:
+            for temp_path, _, _ in temporary_files:
+                temp_path.unlink(missing_ok=True)
         console.print(f"[green]Configured {len(payload_files)} frontend payloads for {domain}.[/green]")
         return 0
 
@@ -112,7 +117,7 @@ class ProdWorker(Worker):
                 raise ProdError(f"Cannot reset frontend; repository is missing: {repo_dir}")
             relative_path = path.relative_to(repo_dir)
             result = Worker.execute_generic_shell_commands(
-                [f"git restore --source=HEAD -- {relative_path}"],
+                [f"git restore --source=HEAD -- {shlex.quote(str(relative_path))}"],
                 cwd=str(repo_dir),
                 title=f"Resetting {repo_dir.name} frontend configuration",
             )

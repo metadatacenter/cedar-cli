@@ -1,5 +1,6 @@
 import fcntl
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,6 +172,17 @@ class UIReviewTest(unittest.TestCase):
         process.send_signal.assert_called_once_with(ui_review.signal.SIGTERM)
         process.kill.assert_not_called()
         self.assertEqual(process.wait.call_args.kwargs, {'timeout': 60})
+
+    @patch.object(ui_review.process_group, 'signal_group')
+    @patch.object(ui_review.subprocess, 'Popen')
+    def test_a_collector_that_does_not_finish_is_ended_with_what_it_started(self, popen, signal_group):
+        process = popen.return_value
+        process.wait.side_effect = [KeyboardInterrupt, subprocess.TimeoutExpired('node', 60), -9]
+        with patch('builtins.print') as printed:
+            self.assertEqual(ui_review._invoke(['node', 'collector'], cwd='/tmp', env={}), 130)
+        signal_group.assert_called_once_with(process, ui_review.signal.SIGKILL)
+        self.assertTrue(popen.call_args.kwargs['start_new_session'])
+        self.assertIn('did not finish', printed.call_args.args[0])
 
     @patch.object(ui_review.subprocess, 'run')
     def test_applications_and_profiles_come_from_the_review_catalog(self, run):

@@ -5,6 +5,7 @@ from rich.console import Console
 
 from org.metadatacenter.model.CedarMode import CedarMode
 from org.metadatacenter.model.CedarProfile import CedarProfile
+from org.metadatacenter.util.CliResult import exit_on_mode_error
 from org.metadatacenter.util.ModeManager import ModeError, ModeManager
 
 console = Console()
@@ -32,7 +33,7 @@ def mode(
         ),
 ):
     """Show, configure, or clear the persistent CEDAR deployment mode."""
-    try:
+    with exit_on_mode_error(console):
         if clear:
             if selected is not None:
                 raise ModeError("Use a mode value or --clear, not both")
@@ -62,6 +63,3 @@ def mode(
         ModeManager.configure(selected, profile)
         detail = f", profile {profile.value}" if profile else ""
         console.print(f"CEDAR mode configured: {selected.value}{detail}")
-    except ModeError as error:
-        console.print(f"[red]{error}[/red]")
-        raise typer.Exit(code=1)

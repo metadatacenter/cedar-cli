@@ -1,7 +1,9 @@
 """CEDAR train preflight."""
 from __future__ import annotations
+from rich.markup import escape
 from org.metadatacenter.util.InvocationContext import invocation_environment, process_environment
 from org.metadatacenter import smoke_gate
+from org.metadatacenter.docker_support.policy import CORE_IMAGE_COUNT
 from org.metadatacenter.worker.ComponentWorker import (
     COMPONENT_REMEDY, ComponentGateError, ComponentWorker,
 )
@@ -9,11 +11,11 @@ from org.metadatacenter.npm_policy import npm_user_config_findings
 from org.metadatacenter.release_support import packaging as _packaging_component
 from org.metadatacenter.train_support import report_wrapper as _report_wrapper_component
 from org.metadatacenter.release_support.errors import ReleaseError
-from org.metadatacenter.util.BuildTrain import BuildTrain
+from org.metadatacenter.util.BuildTrain import BuildTrain, TrainStateNotFound
 from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
 from org.metadatacenter.util.Util import Util
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import json
 import os
 import subprocess
@@ -92,8 +94,8 @@ def _configuration_summary():
         if not images or len(images) != len(set(images)) or any(not image for image in images):
             raise ValueError(f'Docker train {group} images must be present and unique')
         ordered_images.extend(images)
-    if len(ordered_images) != 27 or len(set(ordered_images)) != 27:
-        raise ValueError('Docker train must contain 27 unique core images')
+    if len(ordered_images) != CORE_IMAGE_COUNT or len(set(ordered_images)) != CORE_IMAGE_COUNT:
+        raise ValueError(f'Docker train must contain {CORE_IMAGE_COUNT} unique core images')
     if {item['image'] for item in frontends} != set(groups['frontends']):
         raise ValueError('frontend and Docker train image sets differ')
     return len(repositories), model, cee, len(frontends), len(additional)
@@ -553,9 +555,7 @@ def _preflight(selected, resume, rehearsal=False, *, skip_local_smoke=False):
     try:
         source = BuildTrain._read(source_path)
         source_exists = True
-    except ValueError as error:
-        if 'does not exist' not in str(error):
-            raise
+    except TrainStateNotFound:
         source = None
         source_exists = False
     if resume:
@@ -657,7 +657,7 @@ def _test_tag_preflight():
     try:
         findings = IntegrationTagWorker.findings()
     except Exception as error:  # An advisory must not be what stops a train.
-        _output_component.console.print(f'  [yellow]Integration tags not checked: {error}[/yellow]')
+        _output_component.console.print(f'  [yellow]Integration tags not checked: {escape(str(error))}[/yellow]')
         return
     if not findings:
         return
@@ -680,7 +680,7 @@ def _ci_env_preflight():
     try:
         code, output = _ci_env_component.ci_env_report()
     except ValueError as error:
-        _output_component.console.print(f'  [yellow]CI environment not checked: {error}[/yellow]')
+        _output_component.console.print(f'  [yellow]CI environment not checked: {escape(str(error))}[/yellow]')
         return
     if not code:
         return

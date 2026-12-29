@@ -1,4 +1,5 @@
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 console = Console()
@@ -14,7 +15,7 @@ class ResultTable:
         self.results = []
 
     def add_result(self, triple):
-        self.table.add_row(triple.repo.name, triple.out, triple.err)
+        self.table.add_row(triple.repo.name, escape(triple.out), escape(triple.err))
         self.results.append(triple)
 
     @property

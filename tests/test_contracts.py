@@ -113,6 +113,21 @@ class ContractConsumersTest(unittest.TestCase):
             [("cedar-parent", "develop"), ("cedar-terminology-server", "develop")],
             contract_consumers(ERROR_PRONE_WORKFLOW))
 
+    def test_only_the_snapshot_version_of_a_pom_leaves_a_contract_as_it_was(self):
+        def change(*lines):
+            return contracts._is_non_contract_file_change(
+                {"filename": "server/pom.xml", "status": "modified", "patch": "\n".join(("@@ -1 +1 @@", *lines))})
+
+        self.assertTrue(change("-  <version>3.0.13-SNAPSHOT</version>", "+  <version>3.0.14-SNAPSHOT</version>"))
+        for lines in (
+            ("-      <version>2.18.0</version>", "+      <version>2.19.0</version>"),
+            ("-  <version>3.0.13-SNAPSHOT</version>", "+  <version>3.0.14-SNAPSHOT</version>",
+             "+  <version>2.19.0</version>"),
+            ("-  <jackson.version>2.18.0</jackson.version>", "+  <jackson.version>2.19.0</jackson.version>"),
+        ):
+            with self.subTest(lines=lines):
+                self.assertFalse(change(*lines))
+
     def test_the_estate_wide_error_prone_run_is_a_contract(self):
         # Release 3.0.7 found NullAway errors committed to the terminology server only when its
         # own push to cedar-project ran this workflow.

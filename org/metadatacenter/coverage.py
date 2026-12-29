@@ -26,6 +26,7 @@ import tempfile
 from rich.console import Console
 
 from org.metadatacenter.model.RepoType import RepoType
+from org.metadatacenter.util import atomic_file
 from org.metadatacenter.util.GlobalContext import GlobalContext
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.ModeManager import ModeError, ModeManager
@@ -67,34 +68,35 @@ def target_directories(checkouts):
                 children[:] = [child for child in children if child not in PRUNED]
 
 
-def coverage_reports(checkouts, started: float):
-    """The JaCoCo reports written under these checkouts since a build started."""
-    return {report for target in target_directories(checkouts)
+def coverage_reports(targets, started: float):
+    """The JaCoCo reports written in these target directories since a build started."""
+    return {report for target in targets
             for report in (target / 'site').glob('jacoco*/index.html')
             if report.stat().st_mtime >= started}
 
 
-def execution_data(checkouts, started: float):
+def execution_data(targets, started: float):
     """The non-empty execution-data files the build's test JVMs wrote."""
-    return sorted(execution for target in target_directories(checkouts)
+    return sorted(execution for target in targets
                   for execution in target.glob('jacoco*.exec')
                   if execution.stat().st_mtime >= started and execution.stat().st_size > 0)
 
 
-def untested_modules(checkouts, started: float, reported):
+def untested_modules(targets, started: float, reported):
     """Modules the build compiled that wrote no coverage report, each with its CEDAR class files.
 
     A module without tests writes no report, yet other modules' tests may run its code, and leaving
     it out would drop its lines from every total. Only classes under org.metadatacenter count, as
-    the JaCoCo agent instruments only those.
+    the JaCoCo agent instruments only those. A build that recompiled part of a module leaves its
+    other classes older than the build, and they count like the rest of the module.
     """
     found = {}
-    for target in target_directories(checkouts):
+    for target in targets:
         module, classes = target.parent, target / 'classes' / 'org' / 'metadatacenter'
         if module in reported or not classes.is_dir():
             continue
-        class_files = sorted(path for path in classes.rglob('*.class') if path.stat().st_mtime >= started)
-        if class_files:
+        class_files = sorted(classes.rglob('*.class'))
+        if any(path.stat().st_mtime >= started for path in class_files):
             found[module] = class_files
     return found
 
@@ -105,15 +107,15 @@ def read_report(report_xml: Path):
     The class list is the report's, so the exclusions a module's POM configures carry over. The
     report lives at <module>/target/site/<name>/jacoco.xml, and the classes in <module>/target/classes.
     """
+    classes = report_xml.parents[2] / 'classes'
     try:
         root = ElementTree.parse(report_xml).getroot()
-    except (OSError, ElementTree.ParseError) as error:
+        class_files = [classes / f"{element.attrib['name']}.class" for element in root.iter('class')]
+        counters = {element.attrib['type']: (int(element.attrib['covered']),
+                                             int(element.attrib['covered']) + int(element.attrib['missed']))
+                    for element in root.findall('counter')}
+    except (OSError, ElementTree.ParseError, KeyError, ValueError) as error:
         raise CoverageUnavailable(f"{report_xml} could not be read ({error})") from error
-    classes = report_xml.parents[2] / 'classes'
-    class_files = [classes / f"{element.get('name')}.class" for element in root.iter('class')]
-    counters = {element.get('type'): (int(element.get('covered')),
-                                      int(element.get('covered')) + int(element.get('missed')))
-                for element in root.findall('counter')}
     return class_files, counters.get('LINE', (0, 0)), counters.get('BRANCH', (0, 0))
 
 
@@ -136,12 +138,14 @@ def jacoco_classpath(home: Path, repository: Path):
     except (OSError, ElementTree.ParseError) as error:
         raise CoverageUnavailable(f"JaCoCo {version}'s build POM is not in the local repository") from error
     asm = build.getroot().findtext('m:properties/m:asm.version', namespaces=MAVEN_NAMESPACE)
+    if not asm:
+        raise CoverageUnavailable(f"JaCoCo {version}'s build POM names no ASM version")
     jars = [jacoco / 'org.jacoco.core' / version / f'org.jacoco.core-{version}.jar']
     jars += [repository / 'org' / 'ow2' / 'asm' / name / asm / f'{name}-{asm}.jar'
              for name in ('asm', 'asm-commons', 'asm-tree')]
     missing = [jar.name for jar in jars if not jar.is_file()]
-    if not asm or missing:
-        raise CoverageUnavailable(f"the local repository lacks {', '.join(missing) or 'an ASM version'}")
+    if missing:
+        raise CoverageUnavailable(f"the local repository lacks {', '.join(missing)}")
     return jars
 
 
@@ -178,7 +182,10 @@ def merged_figures(modules, executions, java: Path, classpath):
     figures = {}
     for line in result.stdout.splitlines():
         module, *numbers = line.split('\t')
-        figures[Path(module)] = tuple(int(number) for number in numbers)
+        try:
+            figures[Path(module)] = tuple(int(number) for number in numbers)
+        except ValueError as error:
+            raise CoverageUnavailable(f"the analysis printed {line!r}") from error
     if set(figures) != set(modules):
         raise CoverageUnavailable("the analysis did not report every module")
     return figures
@@ -192,7 +199,7 @@ def measure(reports, executions, home: Path, repository: Path, java: Path, untes
     its own-test figure. An untested module's own-test figure is zero of the lines the analysis finds.
     """
     modules = {}
-    for report in sorted(reports, key=lambda path: path.parent.name != 'jacoco'):
+    for report in sorted(reports, key=lambda path: (path.parent.name != 'jacoco', path)):
         module = report.parents[3]
         if module not in modules:
             modules[module] = read_report(report.parent / 'jacoco.xml')
@@ -309,7 +316,8 @@ def read_recorded(path: Path | None = None):
         recorded = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise CoverageUnavailable(f"the recorded figures in {path} could not be read ({error})") from error
-    if recorded.get('schemaVersion') != 1 or not isinstance(recorded.get('modules'), dict):
+    if (not isinstance(recorded, dict) or recorded.get('schemaVersion') != 1
+            or not isinstance(recorded.get('modules'), dict)):
         raise CoverageUnavailable(f"{path} is not a schema-version 1 record of module figures")
     return recorded['modules']
 
@@ -353,10 +361,10 @@ def write_recorded(figures, path: Path | None = None):
     rows = ',\n'.join(f'    {json.dumps(module)}: {json.dumps(kinds)}'
                       for module, kinds in sorted(figures['modules'].items()))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('{\n'
-                    f'  "schemaVersion": {figures["schemaVersion"]},\n'
-                    f'  "source": {json.dumps(figures["source"])},\n'
-                    '  "modules": {\n' + rows + '\n  }\n}\n')
+    atomic_file.write_text(path, '{\n'
+                           f'  "schemaVersion": {figures["schemaVersion"]},\n'
+                           f'  "source": {json.dumps(figures["source"])},\n'
+                           '  "modules": {\n' + rows + '\n  }\n}\n')
 
 
 def report(checkouts, started: float, home: Path, repository: Path, java, *, gate=False):
@@ -367,7 +375,9 @@ def report(checkouts, started: float, home: Path, repository: Path, java, *, gat
     path, or None when nothing was recorded. With `gate`, a figure that cannot be computed, or one
     that has fallen below its recorded value, raises CoverageRegression.
     """
-    reports = coverage_reports(checkouts, started)
+    # Walked once for the three things read from it: the estate holds some forty checkouts.
+    targets = list(target_directories(checkouts))
+    reports = coverage_reports(targets, started)
     if not reports:
         if gate:
             raise CoverageRegression(["the build wrote no coverage report"])
@@ -377,8 +387,8 @@ def report(checkouts, started: float, home: Path, repository: Path, java, *, gat
     console.print(f"JaCoCo wrote {len(reports)} coverage {noun} under the tested modules' "
                   "target/site directories.", soft_wrap=True)
     try:
-        untested = untested_modules(checkouts, started, {report.parents[3] for report in reports})
-        measured = measure(reports, execution_data(checkouts, started), home, repository, java(), untested)
+        untested = untested_modules(targets, started, {report.parents[3] for report in reports})
+        measured = measure(reports, execution_data(targets, started), home, repository, java(), untested)
     except (ModeError, CoverageUnavailable) as reason:
         console.print(f"No merged coverage figure, because {reason}.", style="yellow", soft_wrap=True,
                       markup=False, highlight=False)
@@ -393,7 +403,7 @@ def report(checkouts, started: float, home: Path, repository: Path, java, *, gat
     directory = home / '.cedar' / 'coverage'
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{summary['measuredAt'].replace('-', '').replace(':', '')}.json"
-    path.write_text(json.dumps(summary, indent=2) + '\n')
+    atomic_file.write_json(path, summary)
     console.print(summary_line(summary, path), soft_wrap=True, markup=False, highlight=False)
     if gate:
         try:

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 
-GIT_STATUS_CHAR_LIMIT = 300
+# The images one train builds and one release promotes.
+CORE_IMAGE_COUNT = 27
 
 
 FRONTEND_NAMES = (

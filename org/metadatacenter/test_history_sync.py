@@ -8,11 +8,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import base64
 import fcntl
+from functools import lru_cache
 import gzip
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import re
 import socket
@@ -24,7 +24,11 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from org.metadatacenter.util.NexusCredentials import environment_with_nexus_credentials
+from org.metadatacenter import test_monitor as monitor
+from org.metadatacenter.util import atomic_file
+from org.metadatacenter.util.InvocationContext import invocation_environment
+from org.metadatacenter.util.NexusCredentials import CredentialError, environment_with_nexus_credentials
+from org.metadatacenter.util.redaction import REDACTED, is_credential, redact
 
 NEXUS = 'https://nexus.bmir.stanford.edu'
 REPOSITORY = 'cedar-test-history'
@@ -32,6 +36,7 @@ RELATIVE_ROOT = Path('.cedar/reports/test-monitor')
 ASSET = re.compile(r'v1/[a-f0-9]{32}/[a-f0-9]{64}\.json\.gz\Z')
 MAX_BYTES = 256 * 1024 * 1024
 BATCH_BYTES = 8 * 1024 * 1024
+LOG_BYTES = 1024 * 1024
 
 
 def now():
@@ -48,15 +53,7 @@ def read(path, default=None):
 def atomic(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name('.' + path.name + '.' + uuid.uuid4().hex)
-    try:
-        with temporary.open('xb') as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    atomic_file.write_bytes(path, data, durable=True)
 
 
 def encoded(value):
@@ -94,6 +91,7 @@ def machine(home, label=None):
             if not label or len(label) > 100 or any(ord(c) < 32 for c in label):
                 raise ValueError('Machine label must contain 1–100 printable characters.')
             value['label'] = label
+        value = public_record(value, known_secrets())
         save(root / 'machine.json', value)
     return value
 
@@ -108,6 +106,17 @@ def attributed(run, host):
     if run.get('retryOf') and not run['retryOf'].startswith(origin['id'] + ':'):
         result['retryOf'] = origin['id'] + ':' + run['retryOf']
     return result
+
+
+def intact(path):
+    """Whether a retained bundle still holds the bytes its name identifies.
+
+    It was validated when it arrived, so the same bytes need not be decoded to know they are valid.
+    """
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == path.name.split('.')[0]
+    except OSError:
+        return False
 
 
 def decode_bundle(data, asset):
@@ -128,15 +137,8 @@ def decode_bundle(data, asset):
                 hashlib.sha256(encoded(run)).hexdigest() != record['revision'] or
                 run['machine']['id'] != asset.split('/')[1] or
                 run['id'] != run['machine']['id'] + ':' + run['localId'] or
-                not all(isinstance(run.get(key), str) for key in ('at','repository','category','origin','outcome')) or
-                not isinstance(run['machine']['label'], str) or not isinstance(run['tests'], list) or
-                any(run.get(k) is not None and not isinstance(run[k], str) for k in ('command','retryOf'))):
+                not isinstance(run['machine']['label'], str) or not monitor.valid_run(run)):
             raise ValueError('Invalid shared test record')
-        for case in run['tests']:
-            if (not all(isinstance(case.get(k), str) for k in ('name','suite')) or
-                    case.get('status') not in ('passed','failed','skipped','not run') or
-                    not all(isinstance(case.get(k, 0), (int, bool)) for k in ('retry','repeat'))):
-                raise ValueError('Invalid shared test outcome')
     return document['records']
 
 
@@ -219,48 +221,91 @@ class Nexus:
             raise ValueError('Invalid history asset path')
         try:
             self.request('/repository/' + REPOSITORY + '/' + path, data, 'PUT')
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code == 401:
+                raise  # The credentials were refused, so asking for the bundle would be refused as well.
             # ALLOW_ONCE rejects a retry after a lost upload acknowledgement. Only
             # the exact bytes count as success; never overwrite a different bundle.
-            if self.get(path) != data:
-                raise ValueError('Nexus did not retain the expected history bundle')
+            try:
+                retained = self.get(path)
+            except (OSError, ValueError):
+                raise error  # Nothing was retained, so the upload's own failure is the reason.
+            if retained != data:
+                raise ValueError('Nexus did not retain the expected history bundle') from error
 
 
-def public_record(run, secrets=()):
-    """Strip credential-shaped values from diagnostics, commands and source metadata."""
-    credential = re.compile(r'(?i)(?:password|passwd|secret|token|api[-_]?key|authorization)')
-    assignment = re.compile(r"(?i)((?:--)?(?:password|passwd|secret|token|api[-_]?key)\s*(?:[:=]\s*|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)")
-    def scrub(value):
+def known_secrets():
+    """Use the resolved CLI profile, including credentials supplied by Maven settings."""
+    try:
+        values = environment_with_nexus_credentials()
+    except CredentialError:
+        # An unreadable settings file must not disable local retention or profile redaction.
+        values = invocation_environment()
+    return [value for key, value in values.items() if isinstance(value, str) and value
+            and (is_credential(key) or (len(value) >= 8 and re.search(r'(?i)(password|secret|token|api_?key)', key)))]
+
+
+# Protocol keys must survive even a password like "test", which otherwise renames "tests".
+# Reporters may supply additional keys and nested user data.
+_RECORD_FIELDS = frozenset((
+    'run', 'revision', 'observedAt', 'id', 'localId', 'machine', 'label', 'createdAt', 'attribution',
+    'at', 'repository', 'category', 'origin', 'outcome', 'command', 'source', 'diagnostic', 'limitations',
+    'retryOf', 'reportDigests', 'labelledFromTags', 'tests', 'name', 'suite', 'status', 'message',
+    'retry', 'repeat', 'seconds',
+))
+
+
+def record_scrubber(secrets):
+    """Scrub complete records, including reporter extensions and user-supplied mapping keys."""
+    masks = sorted(set(filter(None, secrets)), key=len, reverse=True)
+    spaced = re.compile(r"(?i)((?:password|passwd|secret|token|api[-_]?key)\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)")
+
+    # A history repeats names and suites millions of times. Bound the cache to this operation.
+    @lru_cache(maxsize=8192)
+    def text(value, identity=False):
+        for secret in masks:
+            value = value.replace(secret, REDACTED)
+        value = redact(value)
+        # A title like "token rejects empty input" is prose. Explicit assignments and
+        # known values inside parameterized identities have already been removed.
+        return value if identity else spaced.sub(rf'\1{REDACTED}', value)
+
+    def scrub(value, field=None):
         if isinstance(value, dict):
-            return {key: '[redacted]' if credential.fullmatch(key) else scrub(item) for key,item in value.items()}
-        if isinstance(value, list):
+            result = {}
+            for key, item in value.items():
+                clean_key = key if key in _RECORD_FIELDS or not isinstance(key, str) else text(key, True)
+                result[clean_key] = REDACTED if is_credential(key) else scrub(item, key)
+            return value if result == value else result
+        if isinstance(value, (list, tuple)):
             return [scrub(item) for item in value]
         if isinstance(value, str):
-            for secret in secrets:
-                value = value.replace(secret, '[redacted]')
-            value = re.sub(r'(?i)(authorization\s*:\s*(?:bearer|basic)\s+|bearer\s+)\S+', r'\1[redacted]', value)
-            value = re.sub(r'(https?://)[^/@\s]+:[^/@\s]+@', r'\1[redacted]@', value)
-            return assignment.sub(r'\1[redacted]', value)
+            return text(value, field in ('name', 'suite'))
         return value
-    result = dict(run)
-    for field in ('command', 'diagnostic', 'source', 'limitations'):
-        if field in result:
-            result[field] = scrub(result[field])
-    result['tests'] = [{**case, 'message':scrub(case['message'])} if 'message' in case else dict(case) for case in run['tests']]
-    return result
+    return scrub
 
 
-def queue_runs(root, runs, host, secrets=()):
-    catalog = read(root / 'published.json', {})
+def public_record(run, secrets=None):
+    return record_scrubber(known_secrets() if secrets is None else secrets)(run)
+
+
+def _bundle(machine_id, records):
+    data = gzip.compress(encoded({'schemaVersion': 1, 'records': records}), mtime=0)
+    asset = 'v1/' + machine_id + '/' + hashlib.sha256(data).hexdigest() + '.json.gz'
+    decode_bundle(data, asset)
+    return asset, data
+
+
+def queue_runs(root, runs, host, secrets=None):
+    scrub = record_scrubber(known_secrets() if secrets is None else secrets)
+    catalog = {scrub(key): revision for key, revision in read(root / 'published.json', {}).items()}
     batch, size = [], 0
 
     def flush():
         nonlocal batch, size
         if not batch:
             return
-        data = gzip.compress(encoded({'schemaVersion': 1, 'records': batch}), mtime=0)
-        path = 'v1/' + host['id'] + '/' + hashlib.sha256(data).hexdigest() + '.json.gz'
-        decode_bundle(data, path)
+        path, data = _bundle(host['id'], batch)
         atomic(root / 'outbox' / path, data)
         for record in batch:
             catalog[record['run']['id']] = record['revision']
@@ -269,7 +314,7 @@ def queue_runs(root, runs, host, secrets=()):
         batch, size = [], 0
 
     for raw in runs:
-        run = public_record(attributed(raw, host), secrets)
+        run = scrub(attributed(raw, host))
         if run['machine']['id'] != host['id']:
             continue
         payload = encoded(run)
@@ -283,8 +328,19 @@ def queue_runs(root, runs, host, secrets=()):
     flush()
 
 
+def _for_upload(asset, data, scrub):
+    # An older worker may have queued records before these secrets were known.
+    # Re-address changed bytes, keeping the old file pending until acknowledged.
+    records = decode_bundle(data, asset)
+    clean = scrub(records)
+    if clean == records:
+        return asset, data
+    for record in clean:
+        record['revision'] = hashlib.sha256(encoded(record['run'])).hexdigest()
+    return _bundle(asset.split('/')[1], clean)
+
+
 def synchronize(home, *, client=None, ci_root=None, download_only=False, wait=False):
-    from org.metadatacenter.test_monitor import load_runs
     home = Path(home)
     root = home / RELATIVE_ROOT
     with lock(root, 'sync.lock', blocking=wait) as acquired:
@@ -292,36 +348,39 @@ def synchronize(home, *, client=None, ci_root=None, download_only=False, wait=Fa
             return {**read(root / 'sync.json', {}), 'busy': True}
         status = {**read(root / 'sync.json', {}), 'lastAttempt': now(), 'uploaded': 0, 'downloaded': 0, 'error': None}
         try:
-            host = machine(home)
+            secrets = known_secrets()
+            scrub = record_scrubber(secrets)
             if not download_only:
-                runs, _ = load_runs(home, home / '.cedar/reports', ci_root)
-                values = environment_with_nexus_credentials()
-                secrets = [value for key,value in values.items() if isinstance(value,str) and len(value)>=8
-                           and re.search(r'(?i)(password|secret|token|api_?key)',key)]
+                host = machine(home)
+                runs, _ = monitor.load_runs(home, home / '.cedar/reports', ci_root)
                 queue_runs(root, runs, host, secrets)
             client = client or Nexus()
-            for path in sorted((root / 'outbox').glob('v1/*/*.json.gz')):
-                asset = path.relative_to(root / 'outbox').as_posix()
-                data = path.read_bytes()
-                decode_bundle(data, asset)
-                client.put(asset, data)
-                atomic(root / 'shared' / asset, data)
-                path.unlink()
-                status['uploaded'] += 1
+            if not download_only:
+                for path in sorted((root / 'outbox').glob('v1/*/*.json.gz')):
+                    asset = path.relative_to(root / 'outbox').as_posix()
+                    data = path.read_bytes()
+                    asset, data = _for_upload(asset, data, scrub)
+                    client.put(asset, data)
+                    atomic(root / 'shared' / asset, data)
+                    path.unlink()
+                    status['uploaded'] += 1
+            unsafe = False
             for asset in client.assets():
                 if not ASSET.fullmatch(asset):
                     continue
                 path = root / 'shared' / asset
-                if path.exists():
-                    try:
-                        decode_bundle(path.read_bytes(), asset)
-                        continue
-                    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError):
-                        pass  # Re-download a damaged local cache entry.
+                if intact(path):
+                    continue  # A damaged local cache entry is downloaded again.
                 data = client.get(asset)
-                decode_bundle(data, asset)
+                records = decode_bundle(data, asset)
+                if scrub(records) != records:
+                    # An immutable download cannot be edited under its original checksum.
+                    unsafe = True
+                    continue
                 atomic(path, data)
                 status['downloaded'] += 1
+            if unsafe:
+                raise ValueError('Unsafe history bundle')
             status['lastSuccess'] = now()
         except Exception as error:
             # Exception strings can contain server response bodies or URLs; report
@@ -359,41 +418,60 @@ def start_worker(home):
 
 
 def synchronize_all(home):
-    """Test history, then review history, from one listing of the shared repository."""
+    """Test history, then review history, from one listing of the shared repository.
+
+    The status is the test history's, with the review history's as its `reviews`.
+    """
     client = Nexus()
     result = synchronize(home, client=client, wait=True)
     from org.metadatacenter import review_history_sync as reviews
     if reviews.enabled(home):
         review_client = reviews.Nexus()
         review_client.listing = client.listing
-        reviews.synchronize(home, client=review_client)
+        result = {**result, 'reviews': reviews.synchronize(home, client=review_client)}
     return result
+
+
+def worker_log(root):
+    """The log every worker appends to. It starts again once it has grown, keeping the previous one."""
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / 'sync-worker.log'
+    try:
+        if path.stat().st_size > LOG_BYTES:
+            path.replace(path.with_name(path.name + '.1'))
+    except OSError:
+        pass  # Another worker moved it, or there is none yet.
+    return path.open('ab')
 
 
 def sync_now(home, environment, timeout=300):
     """Exchange test and review history now, for a person who asked, and wait for it.
 
     The exchange runs in its own process, as the board's worker does, so parsing large reports
-    cannot stall the board. Its outcome is what it records in sync.json.
+    cannot stall the board. Its outcome is what it records in sync.json. A process that ends
+    without recording one leaves the previous outcome there, so the failure is recorded for it.
     """
     root = Path(home) / RELATIVE_ROOT
-    root.mkdir(parents=True, exist_ok=True)
+    before = read(root / 'sync.json', {}).get('lastAttempt')
     try:
-        with (root / 'sync-worker.log').open('ab') as output:
-            subprocess.run([sys.executable, '-m', 'org.metadatacenter.test_history_sync', str(home), '--reviews'],
-                           cwd=Path(__file__).resolve().parents[2], env=dict(environment),
-                           stdin=subprocess.DEVNULL, stdout=output, stderr=output, timeout=timeout)
+        with worker_log(root) as output:
+            code = subprocess.run([sys.executable, '-m', 'org.metadatacenter.test_history_sync', str(home), '--reviews'],
+                                  cwd=Path(__file__).resolve().parents[2], env=dict(environment),
+                                  stdin=subprocess.DEVNULL, stdout=output, stderr=output, timeout=timeout).returncode
+        failure = 'Synchronization stopped with exit code ' + str(code) + ' before it recorded an outcome; see sync-worker.log.'
     except subprocess.TimeoutExpired:
-        return {**read(root / 'sync.json', {}), 'error': 'Synchronization did not finish within ' + str(timeout) + ' seconds.'}
-    return read(root / 'sync.json', {})
+        failure = 'Synchronization did not finish within ' + str(timeout) + ' seconds.'
+    status = read(root / 'sync.json', {})
+    if status.get('lastAttempt') == before:
+        status = {**status, 'error': failure}
+        save(root / 'sync.json', status)
+    return status
 
 
 def enqueue_sync(home, environment, reviews=False):
     """A completed command must not wait for Nexus or change its test verdict."""
     try:
-        root = Path(home) / RELATIVE_ROOT
-        root.mkdir(parents=True, exist_ok=True)
-        with (root / 'sync-worker.log').open('ab') as output:
+        with worker_log(Path(home) / RELATIVE_ROOT) as output:
             subprocess.Popen([sys.executable, '-m', 'org.metadatacenter.test_history_sync', str(home), *(['--reviews'] if reviews else [])],
                              cwd=Path(__file__).resolve().parents[2], env=dict(environment),
                              stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
@@ -408,4 +486,4 @@ if __name__ == '__main__':
         # Missing credentials: synchronize records the same reason when it constructs its own client.
         result = synchronize(Path(sys.argv[1]), wait=True)
     print(json.dumps(result))
-    raise SystemExit(1 if result.get('error') else 0)
+    raise SystemExit(1 if result.get('error') or result.get('reviews', {}).get('error') else 0)

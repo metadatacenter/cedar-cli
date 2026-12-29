@@ -103,22 +103,33 @@ def render_timings(manifest, console, baseline=None):
     console.print('Workload-matched comparisons are observations, not controlled benchmarks; source and network conditions may differ.')
 
 
+def _read(path):
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _latest(manifests):
+    return max(manifests, key=lambda item: item.get('startedAt') or '', default=None)
+
+
 def recorded_timings(state, release_version):
-    """The timings of one release: its ledger while it is current, its kept record after."""
-    for path in (state.manifest_path(release_version), state.timing_record_path(release_version)):
-        if path.is_file():
-            return json.loads(path.read_text())
-    raise ReleaseError(f'no ledger or timing record holds release {release_version}')
+    """The timings of one release: its ledger while it is current, its kept record after.
+
+    A release retried after it was abandoned has a ledger per attempt, and the pruned attempt's
+    record. The latest attempt is the one that describes the release.
+    """
+    ledgers = (state.root / 'releases').glob(f'{release_version}*.json')
+    found = [value for path in (*ledgers, state.timing_record_path(release_version))
+             if (value := _read(path)) and value.get('releaseVersion') == release_version]
+    if not found:
+        raise ReleaseError(f'no ledger or timing record holds release {release_version}')
+    return _latest(found)
 
 
 def prior_timing_manifest(state, current):
-    candidates = []
     paths = [*(state.root / 'releases').glob('*.json'), *(state.root / 'timings').glob('*.json')]
-    for path in paths:
-        try:
-            value = json.loads(path.read_text())
-            if value.get('releaseVersion') != current.get('releaseVersion') and value.get('stageTimings'):
-                candidates.append(value)
-        except (OSError, ValueError):
-            continue
-    return max(candidates, key=lambda item: item.get('startedAt', ''), default=None)
+    return _latest(value for path in paths if (value := _read(path)) and value.get('stageTimings')
+                   and value.get('releaseVersion') != current.get('releaseVersion'))

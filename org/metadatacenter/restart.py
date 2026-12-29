@@ -1,5 +1,4 @@
 """Native application restart targets, with the original flat syntax retained."""
-import os
 from typing import List
 
 import typer
@@ -7,6 +6,7 @@ from typer.core import TyperGroup
 
 from org.metadatacenter.model.CedarMode import CedarMode
 from org.metadatacenter.util.CliResult import exit_on_failure
+from org.metadatacenter.util.InvocationContext import current_context
 from org.metadatacenter.util.ModeManager import ModeError, ModeManager
 from org.metadatacenter.worker.NativeWorker import NativeWorker
 
@@ -52,10 +52,10 @@ def restart_default(
              "rather than refusing the restart"),
 ):
     """Restart applications; infrastructure is left running. No target means all applications."""
-    # Recorded on the worker, which every controller call beneath this one reads, so it
-    # reaches the restart's own start of each application.
+    # Recorded in the invocation's settings, which every controller call beneath this one reads,
+    # so it reaches the restart's own start of each application.
     if refresh_dependencies:
-        NativeWorker.refresh_stale_dependencies = True
+        current_context().settings.refresh_stale_dependencies = True
     if ctx.invoked_subcommand is None:
         _restart(())
 

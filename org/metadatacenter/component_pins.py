@@ -36,22 +36,30 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Column, Table
 
 from org.metadatacenter import npm_install
+from org.metadatacenter.npm_package import commit_identifier
+from org.metadatacenter.release_support.toolchain import ToolchainResolver
+from org.metadatacenter.util import atomic_file
+from org.metadatacenter.util.BuildSafety import BuildSafetyError
 from org.metadatacenter.util.InvocationContext import invocation_environment
+from org.metadatacenter.util.NodeBuildCheck import require_build_node
 from org.metadatacenter.util.Util import Util
+from org.metadatacenter.util.git_output import git_output as _git
 
 console = Console()
 
 CONFIG = Path("cedar-development") / "ops" / "build" / "frontend-train.json"
 
 # A component's version is either a plain base version or that base with a development suffix
-# naming the day and the commit it was built from.
-VERSION = re.compile(r"^(?P<base>\d+\.\d+\.\d+)(?:-dev\.\d{8}\.[0-9a-f]{7,40})?$")
+# naming the day and the commit it was built from. An all-digit commit is written without its
+# leading zeros, so it can be shorter than the abbreviation it came from.
+VERSION = re.compile(r"^(?P<base>\d+\.\d+\.\d+)(?:-dev\.\d{8}\.[0-9a-f]{1,40})?$")
 
 # How a consumer reaches a scoped package through npm's alias form.
 ALIAS_PREFIX = "npm:"
@@ -64,6 +72,10 @@ CI_SHA_LENGTH = 7
 
 # The name every CEE consumer knows the editor by, public or development.
 CEE_DEPENDENCY = "cedar-embeddable-editor"
+
+# The standalone term picker was retired. Its element ships with the constraint designer.
+STANDALONE_PICKER = "cedar-embeddable-term-picker"
+PICKER_PRODUCER = "cedar-embeddable-value-constraint-designer"
 
 # A release's aftermath settles in two passes. More than this means something keeps moving.
 MAX_PASSES = 4
@@ -97,7 +109,7 @@ class ConsumerPlan:
     manifest: str
     lock: str
     current: str | None
-    target: str
+    target: str | None
     restage: tuple[str, ...]
     lock_only: bool = False
 
@@ -115,7 +127,7 @@ class ComponentPlan:
     dist: tuple[str, ...]
     published: str
     head: str
-    target: str
+    target: str | None
     consumers: tuple[ConsumerPlan, ...]
     published_by: str | None = None
     # Followed from the package its CI published for its develop head, rather than from a
@@ -125,6 +137,12 @@ class ComponentPlan:
     blocked: str | None = None
     # Whether the registry already holds the version this component's head publishes.
     held: bool = False
+    # A release preparation head deliberately has no development publication.
+    release_head: bool = False
+
+    @property
+    def awaiting_ci(self) -> bool:
+        return self.follows_head and bool(self.blocked) and not self.release_head
 
     @property
     def publishes(self) -> bool:
@@ -171,6 +189,10 @@ def advance_component_pins(apply=False, only=None, commit=False, push=False, set
         for passed in range(1, MAX_PASSES + 1):
             plans = plan(Util.cedar_home, only=only)
             _report(plans, apply)
+            if settle and any(item.awaiting_ci for item in plans):
+                plans = _wait_for_ci(Util.cedar_home, None, only, wait_minutes, sleep, clock,
+                                     initial=plans)
+                _report(plans, apply)
             if not any(item.moves for item in plans):
                 break
             if not apply:
@@ -189,10 +211,10 @@ def advance_component_pins(apply=False, only=None, commit=False, push=False, set
             _wait_for_ci(Util.cedar_home, components, only, wait_minutes, sleep, clock)
         else:
             raise ComponentPinError(f"pins still moved after {MAX_PASSES} passes; read the plan")
-        if push:
+        if push and committed - pushed:
             pushed |= _push(Util.cedar_home, sorted(committed - pushed))
     except ComponentPinError as error:
-        console.print(f"[red]{error}[/red]")
+        console.print(str(error), style="red", markup=False)
         return 1
     if applied and not commit:
         console.print("\nNothing is committed. Review each repository's diff, then commit and push it.")
@@ -203,24 +225,35 @@ def advance_component_pins(apply=False, only=None, commit=False, push=False, set
     return 0
 
 
-def _wait_for_ci(cedar_home, components, only, wait_minutes, sleep, clock):
-    """Wait until CI has published a package for each followed component's pushed head."""
-    deadline = clock() + wait_minutes * 60
+def _wait_for_ci(cedar_home, components, only, wait_minutes, sleep, clock, *, initial=None):
+    """Wait until CI has published a package for each followed component's pushed head.
+
+    The plan has just succeeded, so one that fails here met a remote or a registry that did not
+    answer. The wait asks again rather than abandon a settle half done.
+    """
+    budget = wait_minutes * 60
+    deadline = clock() + budget
     announced = None
     while True:
-        waiting = [item for item in plan(cedar_home, only=only)
-                   if item.repository in components and item.follows_head and item.blocked]
-        if not waiting:
-            return
-        if clock() >= deadline:
+        try:
+            plans = initial if initial is not None else plan(cedar_home, only=only)
+            initial = None
+            reasons = tuple(item.blocked for item in plans if item.awaiting_ci
+                            and (components is None or item.repository in components))
+        except ComponentPinError as error:
+            reasons = (str(error),)
+        if not reasons:
+            return plans
+        remaining = min(budget, deadline - clock())
+        if remaining <= 0:
             raise ComponentPinError(
-                "CI has not published after "
-                f"{wait_minutes} minutes: " + "; ".join(item.blocked for item in waiting))
-        reasons = tuple(item.blocked for item in waiting)
+                f"CI has not published after {wait_minutes} minutes: " + "; ".join(reasons))
         if reasons != announced:
-            console.print("Waiting for CI: " + "; ".join(reasons))
+            console.print("Waiting for CI: " + "; ".join(reasons), markup=False)
             announced = reasons
-        sleep(WAIT_POLL_SECONDS)
+        delay = min(WAIT_POLL_SECONDS, remaining)
+        sleep(delay)
+        budget -= delay
 
 
 # Planning
@@ -356,8 +389,9 @@ def plan(cedar_home, only=None):
         published_by = item.get("publishedBy")
         blocked = None
         held = False
+        release_head = False
         if item.get("followsHead"):
-            target, blocked = _ci_head_version(cedar_home, item)
+            target, blocked, release_head = _ci_head_version(cedar_home, item)
         elif published_by:
             target = _reference_version(cedar_home, item)
         else:
@@ -382,6 +416,7 @@ def plan(cedar_home, only=None):
             follows_head=bool(item.get("followsHead")),
             blocked=blocked,
             held=held,
+            release_head=release_head,
         ))
     return plans
 
@@ -392,17 +427,11 @@ def development_version(carried: str, head: str, date: str) -> str:
 
     The date is the commit's rather than the day of publication, as CEE's CI names its packages,
     so a head published once is recognised as published on any later day.
-
-    A head whose short form is all digits is a numeric semver identifier, which may not start with
-    a zero, so npm publishes `0900316` as `900316`. The version is written as npm writes it, or no
-    registry ever answers for it.
     """
     match = VERSION.match(carried or "")
     if not match:
         raise ComponentPinError(f"{carried!r} is not a version this can advance")
-    if head.isdigit():
-        head = str(int(head))
-    return f"{match.group('base')}-dev.{date}.{head}"
+    return f"{match.group('base')}-dev.{date}.{commit_identifier(head)}"
 
 
 def _publishable_version(cedar_home, item, carried, head):
@@ -412,17 +441,24 @@ def _publishable_version(cedar_home, item, carried, head):
     unpushed one names a commit that no other checkout can reach.
     """
     directory = Path(cedar_home) / item["repository"]
-    if _git(directory, ["rev-parse", "--verify", "origin/develop"]) != \
-            _git(directory, ["rev-parse", "--verify", "develop"]):
+    pushed = _git(directory, ["rev-parse", "--verify", "origin/develop"])
+    if pushed is None or pushed != _git(directory, ["rev-parse", "--verify", "develop"]):
         return None, "develop is not the pushed origin/develop, so a package could not name it"
     # The package is built from the checkout, so a checkout elsewhere would publish other source
     # under develop's name.
     if _git(directory, ["rev-parse", "--verify", "HEAD"]) != \
             _git(directory, ["rev-parse", "--verify", "develop"]):
         return None, "the checkout is not at develop's head, so the package would not hold what it names"
-    date = _git(directory, ["show", "-s", "--format=%cd", "--date=format:%Y%m%d", "develop"],
+    return development_version(carried, head, _commit_date(directory, "develop")), None
+
+
+def _commit_date(directory, revision):
+    """The day of a commit in UTC, as a component's CI writes it into the version it publishes."""
+    date = _git(directory, ["show", "-s", "--format=%cd", "--date=format:%Y%m%d", revision],
                 environment={"TZ": "UTC"})
-    return development_version(carried, head, date), None
+    if not date:
+        raise ComponentPinError(f"cannot read the date of {directory.name}'s {revision}")
+    return date
 
 
 def _reference_version(cedar_home, item):
@@ -452,14 +488,17 @@ def _ci_head_version(cedar_home, item):
 
     The CI names its package `<base>-dev.<date>.<sha7>` after the commit it built, reading the base
     from the committed manifest and the date with the git invocation below, so this derives it the
-    same way. Consumers follow the newest package, as a Maven build takes the newest snapshot, so the
+    same way, and npm normalizes both. Consumers follow the newest package, as a Maven build takes the newest snapshot, so the
     head is origin/develop as fetched now. Local commits not yet pushed and uncommitted edits are in
     no package, and are what a development build uses from the checkout, so they hold nothing back. A
     release preparation head, and a version the registry does not hold yet, each leave the consumers
     where they are, and the plan says which.
     """
     directory = Path(cedar_home) / item["repository"]
-    _git(directory, ["fetch", "--quiet", "origin", "develop"])
+    # A fetch that fails leaves the last head this clone saw, which would repoint every consumer
+    # to an older package than the newest one.
+    if _git(directory, ["remote", "get-url", "origin"]) is not None:
+        _git_checked(directory, ["fetch", "--quiet", "origin", "develop"])
     head = _git(directory, ["rev-parse", "--verify", "origin/develop"])
     if head is None:
         raise ComponentPinError(f"cannot read the pushed develop head of {directory.name}")
@@ -469,16 +508,17 @@ def _ci_head_version(cedar_home, item):
         version = json.loads(committed or "")["version"]
     except (ValueError, KeyError, TypeError) as error:
         raise ComponentPinError(f"{directory.name}'s committed {manifest} declares no version") from error
+    if not isinstance(version, str):
+        raise ComponentPinError(f"{directory.name}'s committed {manifest} declares no version")
     if "-dev." not in version:
         return None, (f"develop carries the release version {version}, "
-                      "from which its CI publishes no development package")
-    date = _git(directory, ["show", "-s", "--format=%cd", "--date=format:%Y%m%d", "origin/develop"],
-                environment={"TZ": "UTC"})
-    sha = _git(directory, ["rev-parse", f"--short={CI_SHA_LENGTH}", "origin/develop"])
-    target = f"{version.split('-')[0]}-dev.{date}.{sha}"
+                      "from which its CI publishes no development package"), True
+    date = _commit_date(directory, "origin/develop")
+    sha = _git_checked(directory, ["rev-parse", f"--short={CI_SHA_LENGTH}", "origin/develop"])
+    target = f"{version.split('-')[0]}-dev.{date}.{commit_identifier(sha)}"
     if not _registry_holds(item["registry"], item["publishedName"], target):
-        return None, f"{target} is not in the registry yet; its CI run on {sha} publishes it"
-    return target, None
+        return None, f"{target} is not in the registry yet; its CI run on {sha} publishes it", False
+    return target, None, False
 
 
 def _registry_holds(registry, package, version):
@@ -550,13 +590,6 @@ def _head(directory):
     return completed
 
 
-def _git(directory, arguments, environment=None):
-    completed = subprocess.run(["git", "-C", str(directory)] + arguments,
-                               capture_output=True, text=True, check=False,
-                               env={**invocation_environment(), **(environment or {})})
-    return completed.stdout.strip() if completed.returncode == 0 else None
-
-
 def _read_json(path):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -567,7 +600,7 @@ def _read_json(path):
 # Carrying it out
 
 
-def _repoint_with_isolated_lock(manifest, dependency, package, target, run):
+def _repoint_with_isolated_lock(manifest, pins, run):
     """npm 11 rewrites node_modules/.package-lock.json even with --package-lock-only.
 
     Resolve the registry pin away from the live reactor install. Keep the project's
@@ -579,23 +612,46 @@ def _repoint_with_isolated_lock(manifest, dependency, package, target, run):
         for name in ("package.json", "package-lock.json", ".npmrc"):
             if (directory / name).is_file():
                 shutil.copyfile(directory / name, work / name)
-        _repoint(work / "package.json", dependency, package, target)
+        for pin in pins:
+            _repoint(work / "package.json", *pin)
         run(work, ["npm", "install", "--package-lock-only", "--ignore-scripts"])
         lock = work / "package-lock.json"
         if not lock.is_file():
             raise ComponentPinError(f"npm produced no lock for {manifest}")
-        shutil.copyfile(lock, directory / lock.name)
-        shutil.copyfile(work / "package.json", manifest)
+        resolved = lock.read_bytes(), (work / "package.json").read_bytes()
+    _replace(directory / "package-lock.json", resolved[0])
+    _replace(manifest, resolved[1])
+
+
+def _repoint_and_install(manifest, pins, run):
+    """Repoint a manifest and install it in place, or leave its manifest and lock as they were.
+
+    A failed install would otherwise leave edits that the next run refuses to write over.
+    """
+    lock = manifest.with_name("package-lock.json")
+    originals = {path: path.read_bytes() for path in (manifest, lock) if path.is_file()}
+    try:
+        for pin in pins:
+            _repoint(manifest, *pin)
+        run(manifest.parent, ["npm", "install"])
+    except BaseException:
+        for path, payload in originals.items():
+            _replace(path, payload)
+        raise
 
 
 def _apply(cedar_home, plans, run=None):
-    """Publish each component that has moved, then repoint every consumer that follows it.
+    """Publish each component that has moved, then repoint every consumer that follows one.
+
+    Every package is published before any consumer moves, so a consumer of several components is
+    installed and restaged once, and a failed publication leaves every consumer as it was.
 
     Every repository this would write to is required to be clean in its tracked files first, so the
     diffs left behind are this command's own and a review sees nothing else.
     """
-    run = run or _run
     _require_clean(cedar_home, plans)
+    if run is None:
+        run = _component_runner(cedar_home)
     # A pin update is not a deployment. npm install (including lifecycle scripts)
     # and explicit restaging can overwrite a running reactor with older registry pins.
     preserve_runtime = (
@@ -605,6 +661,7 @@ def _apply(cedar_home, plans, run=None):
     written = set()
     moved = {}
     deferred = []
+    pins, restages = {}, {}
     for item in plans:
         if not item.moves:
             continue
@@ -627,14 +684,15 @@ def _apply(cedar_home, plans, run=None):
             record["files"].update(path for path in (consumer.manifest, consumer.lock) if path)
             record["pins"][item.package.rsplit("/", 1)[-1]] = item.target
             consumer_directory = Path(cedar_home) / consumer.repository
-            manifest = consumer_directory / consumer.manifest
-            if preserve_runtime or consumer.lock_only:
-                _repoint_with_isolated_lock(manifest, consumer.dependency, item.package, item.target, run)
-                continue
-            _repoint(manifest, consumer.dependency, item.package, item.target)
-            run(manifest.parent, ["npm", "install"])
-            if consumer.restage:
-                run(consumer_directory, list(consumer.restage))
+            isolated = preserve_runtime or consumer.lock_only
+            pins.setdefault((consumer_directory / consumer.manifest, isolated), []).append(
+                (consumer.dependency, item.package, item.target))
+            if consumer.restage and not isolated:
+                restages[(consumer_directory, consumer.restage)] = None
+    for (manifest, isolated), moves in pins.items():
+        (_repoint_with_isolated_lock if isolated else _repoint_and_install)(manifest, moves, run)
+    for directory, command in restages:
+        run(directory, list(command))
     if preserve_runtime:
         console.print("Active development reactor preserved; pins updated without replacing installed or served bundles.")
     return moved, deferred
@@ -669,7 +727,8 @@ def _git_checked(directory, arguments):
 def _own_unpushed_commit(directory):
     """The pins an unpushed commit this command made already moved, or None for any other HEAD."""
     body = _git(directory, ["log", "-1", "--format=%B"]) or ""
-    if TRAILER not in body or _git(directory, ["branch", "-r", "--contains", "HEAD"]):
+    # Amending a pushed commit rewrites history others hold, so an unanswered question is not a no.
+    if TRAILER not in body or _git_checked(directory, ["branch", "-r", "--contains", "HEAD"]):
         return None
     return dict(line[2:].rsplit(" ", 1) for line in body.splitlines()
                 if line.startswith("- ") and " " in line[2:])
@@ -682,7 +741,7 @@ def _commit_moves(cedar_home, moved):
         directory = Path(cedar_home) / repository
         files = sorted(path for path in record["files"]
                        if (directory / path).is_file()
-                       and _git(directory, ["status", "--porcelain=v1", "--", path]))
+                       and _git_checked(directory, ["status", "--porcelain=v1", "--", path]))
         if not files:
             continue
         earlier = _own_unpushed_commit(directory)
@@ -735,17 +794,21 @@ def _rebase_onto_moved_develop(directory, repository):
     can disagree with that manifest, and settling that needs a person.
     """
     _git_checked(directory, ["fetch", "--quiet", "origin", "develop"])
-    ours = set((_git(directory, ["diff", "--name-only", "origin/develop...HEAD"]) or "").split())
-    theirs = set((_git(directory, ["diff", "--name-only", "HEAD...origin/develop"]) or "").split())
+    ours, theirs = (set(_git_checked(directory, ["diff", "--name-only", span]).splitlines())
+                    for span in ("origin/develop...HEAD", "HEAD...origin/develop"))
     if ours & theirs:
         raise ComponentPinError(
             f"{repository} develop moved and changed {', '.join(sorted(ours & theirs))}, which the "
             "pin commit also changes; rebase the pin commit onto origin/develop, then push")
-    if _git(directory, ["status", "--porcelain=v1", "--untracked-files=no"]):
+    if _git_checked(directory, ["status", "--porcelain=v1", "--untracked-files=no"]):
         raise ComponentPinError(
             f"{repository} develop moved, and the checkout has uncommitted changes, so the pin "
             "commit was not rebased; rebase it onto origin/develop once the tree is clean, then push")
-    _git_checked(directory, ["rebase", "--quiet", "origin/develop"])
+    try:
+        _git_checked(directory, ["rebase", "--quiet", "origin/develop"])
+    except ComponentPinError:
+        _git(directory, ["rebase", "--abort"])
+        raise
 
 
 def _publish(directory, item, run):
@@ -765,7 +828,7 @@ def _publish(directory, item, run):
         run(directory, ["npm", "publish", _publish_target(item.staged), "--tag=dev"])
     finally:
         for path, payload in originals.items():
-            path.write_bytes(payload)
+            _replace(path, payload)
 
 
 def _require_clean(cedar_home, plans):
@@ -844,22 +907,42 @@ def _repoint(path, dependency, package, version):
 
 
 def _write_json(path, payload):
-    Path(path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    """Write a manifest as npm does: two spaces, and characters outside ASCII as themselves."""
+    _replace(path, (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
-def _run(directory, command):
+def _replace(path, content):
+    """Replace a tracked file whole, under the permissions it already has."""
+    path = Path(path)
+    mode = path.stat().st_mode & 0o777 if path.is_file() else None
+    atomic_file.write_bytes(path, content, mode=mode)
+
+
+def _component_runner(cedar_home):
+    """Select and verify the build Node before publishing or writing even the first pin."""
+    environment = dict(invocation_environment())
+    for note in ToolchainResolver(environment, tools=("node",)).resolve():
+        console.print(f"Toolchain: {note}", markup=False)
+    try:
+        require_build_node(Path(cedar_home) / "cedar-workspace", environment)
+    except BuildSafetyError as error:
+        raise ComponentPinError(str(error)) from error
+    return partial(_run, environment=environment)
+
+
+def _run(directory, command, *, environment):
     """Run a command, and an npm install under the rule that it runs again if npm dropped an
     optional dependency: a publish built from such an install ships without that dependency."""
     if npm_install.is_install(" ".join(command)):
-        npm_install.install(lambda attempt: _run_once(directory, attempt), command,
+        npm_install.install(lambda attempt: _run_once(directory, attempt, environment), command,
                             lambda message: console.print(message, markup=False), ComponentPinError)
     else:
-        _run_once(directory, command)
+        _run_once(directory, command, environment)
 
 
-def _run_once(directory, command):
+def _run_once(directory, command, environment):
     completed = subprocess.run(command, cwd=str(directory), check=False,
-                               env=invocation_environment())
+                               env=environment)
     if completed.returncode:
         raise ComponentPinError(
             f"{' '.join(command)} failed in {directory.name} with {completed.returncode}")

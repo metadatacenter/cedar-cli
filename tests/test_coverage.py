@@ -65,9 +65,10 @@ class CoverageTest(unittest.TestCase):
         checkouts = {self.home / name for name in (
             "cedar-artifact-server", "cedar-libraries-member", "cedar-user-server")}
 
+        targets = list(coverage.target_directories(checkouts))
         self.assertEqual({reports["unit"], reports["integration"], reports["nested"]},
-                         coverage.coverage_reports(checkouts, started))
-        self.assertEqual([executions["written"]], coverage.execution_data(checkouts, started))
+                         coverage.coverage_reports(targets, started))
+        self.assertEqual([executions["written"]], coverage.execution_data(targets, started))
 
     def test_a_report_gives_its_class_files_and_its_own_root_counters(self):
         report = self.module_report("cedar-x/app").parent / "jacoco.xml"
@@ -98,6 +99,35 @@ class CoverageTest(unittest.TestCase):
         write(jars[-1])
         self.assertEqual(jars, coverage.jacoco_classpath(self.home, repository))
 
+    def test_a_jacoco_build_pom_that_names_no_asm_version_is_reported(self):
+        write(self.home / "cedar-parent" / "pom.xml",
+              '<project xmlns="http://maven.apache.org/POM/4.0.0"><properties>'
+              '<jacoco.maven.plugin.version>0.8.15</jacoco.maven.plugin.version></properties></project>')
+        write(self.home / "m2/org/jacoco/org.jacoco.build/0.8.15/org.jacoco.build-0.8.15.pom",
+              '<project xmlns="http://maven.apache.org/POM/4.0.0"><properties/></project>')
+
+        with self.assertRaisesRegex(coverage.CoverageUnavailable, "0.8.15's build POM names no ASM version"):
+            coverage.jacoco_classpath(self.home, self.home / "m2")
+
+    def test_a_malformed_report_is_unavailable_rather_than_a_crash(self):
+        for text in ("<report>", '<report><counter missed="1" covered="1"/></report>',
+                     '<report><counter type="LINE" missed="x" covered="1"/></report>',
+                     '<report><counter type="LINE" covered="1"/></report>', "<report><class/></report>"):
+            with self.subTest(text=text):
+                report = self.module_report("cedar-x/app", text=text).parent / "jacoco.xml"
+                with self.assertRaisesRegex(coverage.CoverageUnavailable, "could not be read"):
+                    coverage.read_report(report)
+
+    def test_the_failsafe_report_a_module_is_read_from_does_not_depend_on_the_order_of_a_set(self):
+        chosen = self.module_report("cedar-x/app", "jacoco-it", REPORT.replace(
+            'type="LINE" missed="6" covered="4"', 'type="LINE" missed="0" covered="10"'))
+        other = self.module_report("cedar-x/app", "jacoco-other")
+        for reports in ([chosen, other], [other, chosen]):
+            with patch.object(coverage, "merged_figures", return_value={self.home / "cedar-x/app": (10, 10, 1, 4, 10, 1)}), \
+                    patch.object(coverage, "jacoco_classpath", return_value=[]):
+                measured = coverage.measure(reports, [], self.home, self.home, Path("java"))
+            self.assertEqual((10, 10, 10, 10), measured[self.home / "cedar-x/app"]["lines"])
+
     def test_the_helper_rows_become_figures_and_a_failure_says_why(self):
         module = self.home / "cedar-x" / "app"
         execution = self.home / "cedar-x" / "app" / "target" / "jacoco.exec"
@@ -113,6 +143,11 @@ class CoverageTest(unittest.TestCase):
         # Each execution-data file and each module goes to the helper under its repository.
         self.assertEqual(f"cedar-x\t{execution}\n", written["executions.txt"])
         self.assertEqual(f"cedar-x\t{module}\n", written["modules.txt"])
+
+        garbled = SimpleNamespace(returncode=0, stdout=f"{module}\t7\tten\n", stderr="")
+        with patch.object(coverage.subprocess, "run", return_value=garbled):
+            with self.assertRaisesRegex(coverage.CoverageUnavailable, "the analysis printed .*ten"):
+                coverage.merged_figures({module: ("cedar-x", [])}, [], Path("java"), [])
 
         failed = SimpleNamespace(returncode=1, stdout="", stderr="trace\nInvalid execution data file\n")
         with patch.object(coverage.subprocess, "run", return_value=failed):
@@ -147,16 +182,20 @@ class CoverageTest(unittest.TestCase):
     def test_a_module_without_tests_is_found_by_its_compiled_classes(self):
         self.module_report("cedar-m/application")
         dao = write(self.home / "cedar-m/core/target/classes/org/metadatacenter/messaging/dao/MessageDAO.class")
-        write(self.home / "cedar-m/core/target/classes/org/metadatacenter/messaging/Old.class")
+        unchanged = write(self.home / "cedar-m/core/target/classes/org/metadatacenter/messaging/Unchanged.class")
+        earlier = write(self.home / "cedar-m/idle/target/classes/org/metadatacenter/messaging/Earlier.class")
         write(self.home / "cedar-m/core/target/classes/com/other/Vendored.class")
         write(self.home / "cedar-m/tests-only/target/classes/logback-test.xml")
         started = time.time() - 10
-        os.utime(self.home / "cedar-m/core/target/classes/org/metadatacenter/messaging/Old.class",
-                 (started - 60, started - 60))
+        for path in (unchanged, earlier):
+            os.utime(path, (started - 60, started - 60))
 
-        found = coverage.untested_modules({self.home / "cedar-m"}, started, {self.home / "cedar-m/application"})
+        found = coverage.untested_modules(list(coverage.target_directories({self.home / "cedar-m"})), started,
+                                          {self.home / "cedar-m/application"})
 
-        self.assertEqual({self.home / "cedar-m/core": [dao]}, found)
+        # A build that recompiled one class still answers for the module's others, and a module it
+        # did not compile at all is not part of it.
+        self.assertEqual({self.home / "cedar-m/core": [unchanged, dao]}, found)
 
     def test_a_module_without_tests_is_reported_at_zero_own_coverage(self):
         tested = self.module_report("cedar-m/application")
@@ -208,15 +247,19 @@ class CoverageTest(unittest.TestCase):
 
     def test_a_build_measures_the_modules_that_wrote_no_report_beside_those_that_did(self):
         core = self.home / "cedar-x" / "core"
+        (core / "target").mkdir(parents=True)
         reports = {self.home / "cedar-x/target/site/jacoco/index.html"}
-        with patch.object(coverage, "coverage_reports", return_value=reports), \
-                patch.object(coverage, "execution_data", return_value=[]), \
+        with patch.object(coverage, "coverage_reports", return_value=reports) as reported, \
+                patch.object(coverage, "execution_data", return_value=[]) as executed, \
+                patch.object(coverage, "target_directories", side_effect=coverage.target_directories) as walked, \
                 patch.object(coverage, "untested_modules", return_value={core: []}) as untested, \
                 patch.object(coverage, "measure", side_effect=coverage.CoverageUnavailable("stop")) as measure, \
                 patch.object(coverage, "console", Console(file=StringIO())):
             coverage.report({self.home / "cedar-x"}, 5, self.home, self.home, lambda: Path("java"))
 
-        self.assertEqual(({self.home / "cedar-x"}, 5, {self.home / "cedar-x"}), untested.call_args.args)
+        self.assertEqual(([core / "target"], 5, {self.home / "cedar-x"}), untested.call_args.args)
+        self.assertEqual([([core / "target"], 5)] * 2, [reported.call_args.args, executed.call_args.args])
+        walked.assert_called_once()
         self.assertEqual({core: []}, measure.call_args.args[5])
 
     def test_a_build_that_cannot_measure_says_why_and_writes_nothing(self):
@@ -302,6 +345,11 @@ class CoverageTest(unittest.TestCase):
                                         'branches': {'repository': 40.0, 'any': 85.7}}},
                          coverage.read_recorded(path))
         self.assertEqual(8, len(path.read_text().splitlines()))
+
+    def test_a_recorded_file_of_another_shape_is_unavailable(self):
+        for text in ("[]", "null", '{"schemaVersion": 2, "modules": {}}', '{"schemaVersion": 1, "modules": []}'):
+            with self.subTest(text=text), self.assertRaises(coverage.CoverageUnavailable):
+                coverage.read_recorded(write(self.home / "recorded.json", text))
 
     def test_a_gated_build_fails_when_a_figure_falls_or_cannot_be_computed(self):
         recorded = self.home / 'recorded.json'

@@ -1,4 +1,4 @@
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import base64
 import copy
 import hashlib
@@ -14,17 +14,20 @@ import inspect
 import re
 import shutil
 import unittest
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, patch
 from org.metadatacenter.util.BuildSafety import EmbeddedMongoProcess
 
 import typer
 from typer.testing import CliRunner
 
 from org.metadatacenter import release_train
-from org.metadatacenter.release_support import integration, lifecycle, preflight, validation
-from org.metadatacenter.release_support import archives, publication
+from org.metadatacenter.release_support import development, integration, lifecycle, preflight
+from org.metadatacenter.release_support import publication, validation
+from tests.archive_fixtures import tarfile_without_data_filter as _tarfile_without_data_filter
+from org.metadatacenter.release_support import state as state_module
 from org.metadatacenter.release_support.publication import _extract_source_archive
 from org.metadatacenter.release_support.scheduling import build_edges
 from org.metadatacenter.release_support.planning import _verify_public_records
@@ -32,6 +35,7 @@ from org.metadatacenter.release_support.policy import (
     NEXUS_NPM_REGISTRY,
     NEXUS_NPM_RETAINED_REGISTRY,
     PUBLIC_COMPONENTS,
+    exact_marker,
 )
 from org.metadatacenter.release_train import (
     DEV_CEE_NAME,
@@ -53,7 +57,6 @@ from org.metadatacenter.release_train import (
     ReleaseVersionPreparer,
     ReleaseWorkspacePreparer,
     advance_active_release,
-    compare_cee_packages,
     _reason,
     cee_consumer_findings,
     packaging_findings,
@@ -186,7 +189,7 @@ def component_tarball(
     integration=None,
     extra_files=None,
 ):
-    """A staged CED or CETP package as the component's own staging step writes it."""
+    """A staged CED or CEVCD package as the component's own staging step writes it."""
     package = {
         "name": component.development_name if development else component.public_name,
         "version": version,
@@ -384,585 +387,6 @@ class FakeHttp:
             value = self.public_metadata
         content = json.dumps(value, indent=2, sort_keys=True).encode()
         return value, content
-
-
-class CeePromotionTest(unittest.TestCase):
-    def setUp(self):
-        self.dev = package_tarball(
-            DEV_CEE_NAME, DEV_VERSION, development=True,
-        )
-        self.public = package_tarball(
-            PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
-        )
-
-    def test_metadata_only_promotion_has_one_normalized_payload_digest(self):
-        proof = compare_cee_packages(
-            self.dev, DEV_VERSION, self.public, PUBLIC_VERSION,
-        )
-        self.assertEqual(8, proof["fileCount"])
-        self.assertRegex(proof["normalizedPayloadSha256"], r"^[0-9a-f]{64}$")
-        self.assertEqual(
-            hashlib.sha256(b"tested CEE bundle").hexdigest(),
-            proof["bundleSha256"],
-        )
-
-    def test_changed_javascript_is_not_a_promotion(self):
-        dev = package_tarball(
-            DEV_CEE_NAME,
-            DEV_VERSION,
-            development=True,
-            bundle=provenance_bundle(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        changed = package_tarball(
-            PUBLIC_CEE_NAME,
-            PUBLIC_VERSION,
-            development=False,
-            bundle=provenance_bundle(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09", suffix="different",
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        with self.assertRaisesRegex(ReleaseError, "outside declared release provenance"):
-            compare_cee_packages(dev, DEV_VERSION, changed, PUBLIC_VERSION)
-
-    def test_declared_release_provenance_is_normalized(self):
-        dev_bundle = provenance_bundle(
-            DEV_VERSION,
-            "npm:@org.metadatacenter/cedar-model-typescript-library@"
-            "1.0.5-dev.20260827.2030.g9261381c1fb4",
-            "2026-08-27 12:23 10212094",
-        )
-        public_bundle = provenance_bundle(
-            PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09",
-        )
-        dev = package_tarball(
-            DEV_CEE_NAME, DEV_VERSION, development=True,
-            bundle=dev_bundle, changelog=BASE_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
-            bundle=public_bundle, changelog=PUBLIC_CHANGELOG,
-        )
-
-        proof = compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-        self.assertNotEqual(proof["bundleSha256"], proof["publicBundleSha256"])
-        self.assertRegex(proof["normalizedBundleSha256"], r"^[0-9a-f]{64}$")
-        self.assertIn(
-            "cedar-embeddable-editor.js:model package identity",
-            proof["allowedMetadataChanges"],
-        )
-
-    def test_code_change_beside_release_provenance_is_rejected(self):
-        dev = package_tarball(
-            DEV_CEE_NAME, DEV_VERSION, development=True,
-            bundle=provenance_bundle(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-            ),
-            changelog=BASE_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
-            bundle=provenance_bundle(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09", suffix="changed-code",
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        with self.assertRaisesRegex(ReleaseError, "outside declared release provenance"):
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-    def _renamed_pair(self, dev_code, public_code):
-        def javascript(version, model, trace, code):
-            metadata = provenance_bundle(version, model, trace).decode()
-            return ('const provenance=' + json.dumps(metadata) + ';' + code).encode()
-
-        dev = package_tarball(
-            DEV_CEE_NAME, DEV_VERSION, development=True,
-            bundle=javascript(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-                dev_code,
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
-            bundle=javascript(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09", public_code,
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        return dev, public
-
-    def _host_font_pair(self, dev_host_bundle, public_host_bundle):
-        """A dev and a public package that each ship a second, host-fonts bundle."""
-        dev_model = (
-            "npm:@org.metadatacenter/cedar-model-typescript-library@"
-            "1.0.5-dev.20260827.2030.g9261381c1fb4"
-        )
-        dev = package_tarball(
-            DEV_CEE_NAME, DEV_VERSION, development=True,
-            bundle=provenance_bundle(DEV_VERSION, dev_model, "2026-08-27 12:23 10212094"),
-            changelog=PUBLIC_CHANGELOG,
-            host_fonts_bundle=dev_host_bundle,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
-            bundle=provenance_bundle(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09"),
-            changelog=PUBLIC_CHANGELOG,
-            host_fonts_bundle=public_host_bundle,
-        )
-        return dev, public
-
-    def test_a_second_host_fonts_bundle_is_proved_like_the_first(self):
-        dev, public = self._host_font_pair(
-            provenance_bundle(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-                suffix="host-fonts",
-            ),
-            provenance_bundle(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09",
-                suffix="host-fonts",
-            ),
-        )
-
-        proof = compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-        self.assertIn("cedar-embeddable-editor.host-fonts.js", proof["provenBundles"])
-        self.assertIn("cedar-embeddable-editor.js", proof["provenBundles"])
-        self.assertIn(
-            "cedar-embeddable-editor.host-fonts.js:CEE version",
-            proof["allowedMetadataChanges"],
-        )
-        self.assertNotEqual(
-            proof["provenBundles"]["cedar-embeddable-editor.host-fonts.js"]["bundleSha256"],
-            proof["provenBundles"]["cedar-embeddable-editor.js"]["bundleSha256"],
-        )
-
-    def test_changed_javascript_in_the_host_fonts_bundle_is_not_a_promotion(self):
-        dev, public = self._host_font_pair(
-            provenance_bundle(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-                suffix="host-fonts",
-            ),
-            provenance_bundle(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09",
-                suffix="host-fonts-and-one-more-statement",
-            ),
-        )
-
-        with self.assertRaises(ReleaseError) as refused:
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-        self.assertIn("host-fonts", str(refused.exception))
-
-    def test_a_host_fonts_manifest_without_its_bundle_is_refused(self):
-        dev = package_tarball(
-            DEV_CEE_NAME, DEV_VERSION, development=True,
-            host_fonts_manifest=b"a bundle that is not in the package",
-        )
-        public = package_tarball(PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False)
-
-        with self.assertRaises(ReleaseError) as refused:
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-        self.assertIn(
-            "bundle-manifest.host-fonts.json without cedar-embeddable-editor.host-fonts.js",
-            str(refused.exception),
-        )
-
-    def test_consistently_renamed_minified_identifiers_are_a_promotion(self):
-        dev, public = self._renamed_pair(
-            'function eB(t){return nB(t)}var nB=t=>eB(t);let x="eB";',
-            'function e8(t){return n8(t)}var n8=t=>e8(t);let x="eB";',
-        )
-
-        proof = compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-        self.assertEqual(2, proof["minifiedIdentifierRenames"])
-        self.assertIn(
-            "cedar-embeddable-editor.js:minified identifier names",
-            proof["allowedMetadataChanges"],
-        )
-        self.assertNotEqual(proof["bundleSha256"], proof["publicBundleSha256"])
-
-    def test_a_four_character_minified_name_may_take_part_in_a_rename(self):
-        # Train 3.0.9-dev.20261215.2124 and public CEE 2.0.49 swapped nq and n610.
-        dev, public = self._renamed_pair(
-            "var n610={a:1},nq=1;function f(t){return t in n610?nq:0}",
-            "var nq={a:1},n610=1;function f(t){return t in nq?n610:0}",
-        )
-        proof = compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-        self.assertEqual(2, proof["minifiedIdentifierRenames"])
-
-    def test_a_five_character_name_is_not_a_minified_rename(self):
-        dev, public = self._renamed_pair(
-            "function abcde(t){return abcde(t)}",
-            "function abcdf(t){return abcdf(t)}",
-        )
-        with self.assertRaisesRegex(ReleaseError, "outside declared release provenance"):
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-    def test_one_name_renamed_two_ways_is_rejected(self):
-        dev, public = self._renamed_pair(
-            "function eB(t){return eB(t)}",
-            "function e8(t){return e9(t)}",
-        )
-        with self.assertRaisesRegex(ReleaseError, "outside declared release provenance"):
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-    def test_independent_scopes_can_rename_the_same_spelling_differently(self):
-        for development, public in (
-            ('function f(a){return a+1}function g(a){return a+2}',
-             'function f(b){return b+1}function g(c){return c+2}'),
-            ('const iI=()=>1;const x={setup:iI};function f(i22){return i22+1}',
-             'const i22=()=>1;const x={setup:i22};function f(i23){return i23+1}'),
-            ('class a{method(){return a}}const x=a;',
-             'class b{method(){return b}}const x=b;'),
-        ):
-            with self.subTest(development=development):
-                dev, public = self._renamed_pair(development, public)
-                self.assertGreater(compare_cee_packages(
-                    dev, DEV_VERSION, public, PUBLIC_VERSION)['minifiedIdentifierRenames'], 0)
-
-    def test_scope_proof_rejects_changes_to_bindings_and_observable_names(self):
-        for development, public in (
-            ('function f(a){let b=2;return a+b}', 'function f(x){let y=2;return y+y}'),
-            ('function f(a){return ()=>a}', 'function f(b){return ()=>a}'),
-            ('const a=1;const x={a};', 'const b=1;const x={b};'),
-            ('export const a=1;', 'export const b=1;'),
-            ('const a=1;export {a};', 'const b=1;export {b};'),
-            ('import {a} from "runtime";a();', 'import {b} from "runtime";b();'),
-            ('function f(){return a()}', 'function f(){return b()}'),
-            ('function f(a){return eval("a")}', 'function f(b){return eval("a")}'),
-            ('const a=1;const s="a";', 'const b=1;const s="b";'),
-        ):
-            with self.subTest(development=development):
-                dev, public = self._renamed_pair(development, public)
-                with self.assertRaisesRegex(ReleaseError, 'outside declared release provenance'):
-                    compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-    def test_a_renamed_name_may_still_stand_unchanged_in_data(self):
-        dev, public = self._renamed_pair(
-            'function eB(t){return eB(t)}var r=/^[-+]?0[eB]/,s="eB";',
-            'function e8(t){return e8(t)}var r=/^[-+]?0[eB]/,s="eB";',
-        )
-        proof = compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-        self.assertEqual(1, proof["minifiedIdentifierRenames"])
-
-    def test_two_names_collapsing_into_one_are_rejected(self):
-        dev, public = self._renamed_pair(
-            "function eB(t){return nB(t)}",
-            "function e8(t){return e8(t)}",
-        )
-        with self.assertRaisesRegex(ReleaseError, "outside declared release provenance"):
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-    def test_a_renamed_property_or_long_name_is_a_code_change(self):
-        for dev_code, public_code in (
-            ("return t.eB(1)", "return t.e8(1)"),
-            ("function hostElement(){}", "function hostElemenu(){}"),
-            ("let a=1", "var a=1"),
-        ):
-            dev, public = self._renamed_pair(dev_code, public_code)
-            with self.assertRaisesRegex(ReleaseError, "outside declared release provenance"):
-                compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-    def test_a_spread_of_a_renamed_name_is_still_a_rename(self):
-        dev, public = self._renamed_pair(
-            "const qB=[],KB=[];const x={providers:[...qB,...KB],x:qB.concat(KB)};",
-            "const q8=[],K8=[];const x={providers:[...q8,...K8],x:q8.concat(K8)};",
-        )
-        proof = compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-        self.assertEqual(2, proof["minifiedIdentifierRenames"])
-
-    def test_train_design_token_pin_normalizes_only_declared_build_metadata(self):
-        token_spec = 'npm:@org.metadatacenter/cedar-design-tokens@0.1.0-dev.20260922.g123456789abc.t0153'
-        def package(development, token, extra='', section='devDependencies'):
-            return package_tarball(
-                DEV_CEE_NAME if development else PUBLIC_CEE_NAME,
-                DEV_VERSION if development else PUBLIC_VERSION,
-                development=development,
-                bundle=provenance_bundle(
-                    DEV_VERSION if development else PUBLIC_VERSION,
-                    'npm:@org.metadatacenter/cedar-model-typescript-library@1.0.5-dev.20260827.2030.g9261381c1fb4'
-                    if development else '1.0.4',
-                    '2026-08-27 12:23 10212094' if development else '2026-08-27 15:09',
-                    suffix=',' + section + ':{"@org.metadatacenter/cedar-design-tokens":"' + token + '"}' + extra,
-                ), changelog=PUBLIC_CHANGELOG,
-            )
-        dev = package(True, token_spec)
-        public = package(False, '0.1.0-dev.20260921.3ae5f78b')
-        proof = compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION,
-                                     development_design_tokens_spec=token_spec)
-        self.assertIn('cedar-embeddable-editor.js:embedded design-token development pin',
-                      proof['allowedMetadataChanges'])
-        plain_spec = token_spec.rsplit('@', 1)[1]
-        compare_cee_packages(package(True, plain_spec), DEV_VERSION, public, PUBLIC_VERSION,
-                             development_design_tokens_spec=plain_spec)
-        for broken, expected in (
-            (package(False, 'latest'), 'exactly one'),
-            (package(False, '0.1.0', section='dependencies'), 'exactly one'),
-            (package(False, '0.1.0', extra='changed-code'), 'outside declared release provenance'),
-            (package(False, '0.1.0', extra=',devDependencies:{"@org.metadatacenter/cedar-design-tokens":"0.1.0"}'), 'exactly one'),
-        ):
-            with self.subTest(expected=expected, broken=broken[:20]):
-                with self.assertRaisesRegex(ReleaseError, expected):
-                    compare_cee_packages(dev, DEV_VERSION, broken, PUBLIC_VERSION,
-                                         development_design_tokens_spec=token_spec)
-        with self.assertRaisesRegex(ReleaseError, 'disagrees with the train plan'):
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION,
-                                 development_design_tokens_spec='0.1.0')
-
-    def test_captured_allow_scripts_policy_is_normalized_out_of_bundle(self):
-        allow_scripts = {
-            "@parcel/watcher@2.6.0": True,
-            "esbuild@0.28.1": True,
-        }
-        policy = (
-            b",allowScripts:"
-            + json.dumps(allow_scripts, separators=(",", ":")).encode()
-        )
-        dev = package_tarball(
-            DEV_CEE_NAME,
-            DEV_VERSION,
-            development=True,
-            bundle=provenance_bundle(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-                suffix=policy.decode(),
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME,
-            PUBLIC_VERSION,
-            development=False,
-            bundle=provenance_bundle(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09"
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-
-        proof = compare_cee_packages(
-            dev,
-            DEV_VERSION,
-            public,
-            PUBLIC_VERSION,
-            development_allow_scripts=allow_scripts,
-        )
-
-        self.assertIn(
-            "cedar-embeddable-editor.js:embedded allowScripts install policy",
-            proof["allowedMetadataChanges"],
-        )
-
-    def test_allow_scripts_normalization_still_rejects_adjacent_code_change(self):
-        allow_scripts = {"esbuild@0.28.1": True}
-        policy = (
-            b",allowScripts:"
-            + json.dumps(allow_scripts, separators=(",", ":")).encode()
-        )
-        dev = package_tarball(
-            DEV_CEE_NAME,
-            DEV_VERSION,
-            development=True,
-            bundle=provenance_bundle(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-                suffix=policy.decode() + "changed-code",
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME,
-            PUBLIC_VERSION,
-            development=False,
-            bundle=provenance_bundle(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09"
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-
-        with self.assertRaisesRegex(ReleaseError, "outside declared release provenance"):
-            compare_cee_packages(
-                dev,
-                DEV_VERSION,
-                public,
-                PUBLIC_VERSION,
-                development_allow_scripts=allow_scripts,
-            )
-
-    def test_bundle_without_an_embedded_manifest_is_proved_by_its_version_and_load_trace(self):
-        # Since CEE 2.0.30 a bundle embeds its version alone, not its package.json, so it names
-        # no design-token pin, install policy or model package.
-        allow_scripts = {"esbuild@0.28.1": True}
-        policy = ",allowScripts:" + json.dumps(allow_scripts, separators=(",", ":"))
-        token_spec = "npm:@org.metadatacenter/cedar-design-tokens@0.1.0-dev.20261027.g123456789abc.t1144"
-        token_field = ',devDependencies:{"@org.metadatacenter/cedar-design-tokens":"0.1.0"}'
-
-        def bundle(cee_version, load_trace, suffix=""):
-            return f"code-before|{cee_version}|code-middle|code-after|{load_trace}|{suffix}".encode()
-
-        def package(development, suffix=""):
-            return package_tarball(
-                DEV_CEE_NAME if development else PUBLIC_CEE_NAME,
-                DEV_VERSION if development else PUBLIC_VERSION,
-                development=development,
-                bundle=bundle(
-                    DEV_VERSION if development else PUBLIC_VERSION,
-                    "2026-08-27 12:23 10212094" if development else "2026-08-27 15:09",
-                    suffix,
-                ),
-                changelog=PUBLIC_CHANGELOG,
-            )
-
-        def compare(public):
-            return compare_cee_packages(
-                package(True), DEV_VERSION, public, PUBLIC_VERSION,
-                development_allow_scripts=allow_scripts,
-                development_design_tokens_spec=token_spec,
-            )
-
-        proof = compare(package(False))
-        self.assertIn("cedar-embeddable-editor.js:CEE version", proof["allowedMetadataChanges"])
-        self.assertIn("cedar-embeddable-editor.js:load trace", proof["allowedMetadataChanges"])
-        for label in (
-            "model package identity",
-            "embedded allowScripts install policy",
-            "embedded design-token development pin",
-        ):
-            self.assertNotIn(f"cedar-embeddable-editor.js:{label}", proof["allowedMetadataChanges"])
-        # A public bundle that carries what the train's does not is not a promotion of it.
-        for suffix, expected in (
-            (token_field, "exactly one embedded design-token development pin"),
-            (policy, "exactly one embedded allowScripts install policy"),
-            ("1.0.4", "outside declared release provenance"),
-        ):
-            with self.subTest(suffix=suffix):
-                with self.assertRaisesRegex(ReleaseError, expected):
-                    compare(package(False, suffix))
-
-    def test_change_to_older_changelog_content_is_rejected(self):
-        dev = package_tarball(
-            DEV_CEE_NAME, DEV_VERSION, development=True,
-            bundle=provenance_bundle(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-            ),
-            changelog=BASE_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
-            bundle=provenance_bundle(PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09"),
-            changelog=PUBLIC_CHANGELOG.replace(b"Previous release.", b"Rewritten history."),
-        )
-        with self.assertRaisesRegex(ReleaseError, "outside the one current-release entry"):
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-    def test_duplicate_provenance_literal_is_rejected(self):
-        dev = package_tarball(
-            DEV_CEE_NAME, DEV_VERSION, development=True,
-            bundle=provenance_bundle(
-                DEV_VERSION,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260827.2030.g9261381c1fb4",
-                "2026-08-27 12:23 10212094",
-            ),
-            changelog=BASE_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
-            bundle=provenance_bundle(
-                PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09", suffix="1.0.4",
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        with self.assertRaisesRegex(ReleaseError, "exactly one model package identity"):
-            compare_cee_packages(dev, DEV_VERSION, public, PUBLIC_VERSION)
-
-    def test_public_version_need_not_match_the_dev_stable_base(self):
-        dev_version = "2.0.4-dev.20260828.0224.g83014569a7fa"
-        dev = package_tarball(
-            DEV_CEE_NAME,
-            dev_version,
-            development=True,
-            bundle=provenance_bundle(
-                dev_version,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260828.0209.g9261381c1fb4",
-                "2026-08-28 02:24 83014569a7fa",
-            ),
-            changelog=BASE_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME,
-            PUBLIC_VERSION,
-            development=False,
-            bundle=provenance_bundle(PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09"),
-            changelog=PUBLIC_CHANGELOG,
-        )
-
-        proof = compare_cee_packages(dev, dev_version, public, PUBLIC_VERSION)
-
-        self.assertRegex(proof["normalizedPayloadSha256"], r"^[0-9a-f]{64}$")
-
-    def test_identical_existing_release_changelog_does_not_block_proof(self):
-        dev_version = "2.0.4-dev.20260828.0224.g83014569a7fa"
-        dev = package_tarball(
-            DEV_CEE_NAME,
-            dev_version,
-            development=True,
-            bundle=provenance_bundle(
-                dev_version,
-                "npm:@org.metadatacenter/cedar-model-typescript-library@"
-                "1.0.5-dev.20260828.0209.g9261381c1fb4",
-                "2026-08-28 02:24 83014569a7fa",
-            ),
-            changelog=PUBLIC_CHANGELOG,
-        )
-        public = package_tarball(
-            PUBLIC_CEE_NAME,
-            PUBLIC_VERSION,
-            development=False,
-            bundle=provenance_bundle(PUBLIC_VERSION, "1.0.4", "2026-08-27 15:09"),
-            changelog=PUBLIC_CHANGELOG,
-        )
-
-        proof = compare_cee_packages(dev, dev_version, public, PUBLIC_VERSION)
-
-        self.assertRegex(proof["normalizedPayloadSha256"], r"^[0-9a-f]{64}$")
-
-    def test_unexpected_public_publish_config_is_rejected(self):
-        incorrectly_scoped = package_tarball(
-            PUBLIC_CEE_NAME, PUBLIC_VERSION, development=True,
-        )
-        with self.assertRaisesRegex(ReleaseError, "public package must not contain"):
-            compare_cee_packages(
-                self.dev, DEV_VERSION, incorrectly_scoped, PUBLIC_VERSION,
-            )
 
 
 class ReleasePlannerTest(unittest.TestCase):
@@ -1648,6 +1072,29 @@ class ReleaseStateAndCliTest(unittest.TestCase):
             manifest, _ = state.read_current_manifest()
             self.assertEqual({"cedar-design-tokens": "40531448159"},
                              manifest["acceptances"]["redDevelopment"])
+
+    def test_a_refused_resume_records_no_acceptance(self):
+        gated = []
+
+        def refuse(manifest):
+            gated.append(manifest["acceptances"]["redDevelopment"])
+            raise typer.Exit(1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = ReleaseState(root=Path(directory))
+            state.start(manifest_fixture())
+            with patch.object(release_train, "ReleaseState", return_value=state), \
+                    patch.object(release_train, "_activate_toolchain"), \
+                    patch.object(release_train, "_release_resume_gate_or_exit", refuse):
+                result = self.runner.invoke(release_train.app, [
+                    "resume", "--accept-red-development", "cedar-design-tokens=40531448159"])
+            manifest, _ = state.read_current_manifest()
+
+        self.assertEqual(1, result.exit_code, result.output)
+        self.assertEqual([{"cedar-design-tokens": "40531448159"}], gated)
+        self.assertNotIn("redDevelopment", manifest.get("acceptances") or {})
+
+    def test_a_malformed_red_development_acceptance_is_refused(self):
         result = self.runner.invoke(
             release_train.app, ["resume", "--accept-red-development", "no-run-id"])
         self.assertEqual(1, result.exit_code)
@@ -1874,7 +1321,7 @@ class ReleaseStateAndCliTest(unittest.TestCase):
             def finish(_delay):
                 state.update_current_manifest({"phase": "accepted", "failure": None})
 
-            with release_train.console.capture() as capture:
+            with state.exclusive(), release_train.console.capture() as capture:
                 manifest, _path, code = release_train._watch_release(
                     state, sleeper=finish, interval=0, heartbeat=60,
                 )
@@ -1901,7 +1348,7 @@ class ReleaseStateAndCliTest(unittest.TestCase):
                     "phase": "accepted", "failure": None, "retry": None,
                 })
 
-            with release_train.console.capture() as capture:
+            with state.exclusive(), release_train.console.capture() as capture:
                 manifest, _path, code = release_train._watch_release(
                     state, sleeper=finish, interval=0, heartbeat=60,
                 )
@@ -1909,6 +1356,39 @@ class ReleaseStateAndCliTest(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual("accepted", manifest["phase"])
         self.assertIn("retry 1/5 in 30s", capture.get())
+
+    def _watch(self, phase, failure=None):
+        with tempfile.TemporaryDirectory() as directory:
+            state = ReleaseState(root=Path(directory))
+            state.start(manifest_fixture())
+            state.update_current_manifest({"phase": phase, "failure": failure})
+            with release_train.console.capture() as capture:
+                _manifest, _path, code = release_train._watch_release(
+                    state, sleeper=lambda _delay: self.fail("the watch kept waiting"))
+        return code, capture.get()
+
+    def test_a_watch_ends_when_the_controller_stopped_without_a_failure(self):
+        code, output = self._watch("validating-builds")
+
+        self.assertEqual(1, code)
+        self.assertIn("stopped without recording a failure", " ".join(output.split()))
+
+    def test_a_watch_started_after_acceptance_reports_success(self):
+        code, output = self._watch("accepted")
+
+        self.assertEqual(0, code)
+        self.assertNotIn("stopped without recording", output)
+
+    def test_a_failure_that_reads_as_markup_is_shown_as_it_was_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = ReleaseState(root=Path(directory))
+            state.start(manifest_fixture())
+            manifest, path = state.update_current_manifest({
+                "phase": "build-validation-failed", "failure": "npm [/red] exited [1]"})
+            with release_train.console.capture() as capture:
+                release_train._render_release_status(manifest, path)
+
+        self.assertIn("npm [/red] exited [1]", capture.get())
 
     def test_abandon_command_records_the_operator_reason(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
@@ -4106,6 +3586,30 @@ class ReleaseBranchRetirementTest(unittest.TestCase):
                 f"{repository} kept a superseded release branch",
             )
 
+    def test_a_release_branch_somebody_else_made_is_left_alone(self):
+        state, integrator, remotes, _completed = (
+            ReleaseRemoteIntegrationTest.make_integrated_release()
+        )
+        manifest, _ = state.read_current_manifest()
+        self._strand_older_releases(remotes)
+        others = {"release/notes", "release/pre-9.9.1-hotfix", "release/post-9.9.2",
+                  "release/pre-flight-checks"}
+        for remote in remotes.values():
+            for branch in others:
+                subprocess.run([
+                    "git", "--git-dir", str(remote), "update-ref", f"refs/heads/{branch}",
+                    "refs/heads/main",
+                ], check=True)
+
+        retirement = integrator.retire_superseded_release_branches(manifest)
+
+        self.assertEqual([], retirement["failures"])
+        self.assertEqual(4 * len(remotes), retirement["branchCount"])
+        for repository, remote in remotes.items():
+            with self.subTest(repository=repository):
+                self.assertLessEqual(others, self._branches(remote))
+                self.assertNotIn("release/pre-9.9.1", self._branches(remote))
+
     def test_a_remote_that_refuses_a_delete_is_reported_rather_than_raised(self):
         """The release is already accepted by the time this runs, so it cannot fail it."""
         state, integrator, remotes, _completed = (
@@ -4214,13 +3718,6 @@ class ReleaseMavenSettingsCredentialsTest(unittest.TestCase):
 
         expected = base64.b64encode(b"settings-user:settings-secret").decode()
         self.assertEqual({"Authorization": f"Basic {expected}"}, headers)
-
-
-@contextmanager
-def _tarfile_without_data_filter():
-    """Take the path a Python without tarfile's data filter takes, as 3.10.11 does."""
-    with patch.object(archives, "HAS_DATA_FILTER", False):
-        yield
 
 
 class ReleaseSourceArchiveExtractionTest(unittest.TestCase):
@@ -4493,7 +3990,8 @@ class ReleaseArtifactPublicationTest(unittest.TestCase):
             publisher._upload = lambda destination, content: uploads.append(
                 (destination, content))
 
-            with release_train.console.capture() as capture:
+            # The files are uploaded on worker threads, which a console capture does not see.
+            with redirect_stdout(io.StringIO()) as output:
                 record = publisher._publish_maven_release(task)
 
         self.assertEqual([0, 1, 2], [item["completedFiles"] for item in progress])
@@ -4503,7 +4001,66 @@ class ReleaseArtifactPublicationTest(unittest.TestCase):
         self.assertEqual(1, record["uploadedFiles"])
         self.assertEqual(1, record["existingFiles"])
         self.assertEqual(1, len(uploads))
-        self.assertIn("2/2 files", capture.get())
+        self.assertIn("2/2 files", output.getvalue())
+
+    def test_a_connection_that_breaks_mid_response_is_retryable(self):
+        http = SimpleNamespace(opener=None)
+        publisher = ReleaseArtifactPublisher(
+            ReleaseState(root=Path(tempfile.gettempdir()) / "upload-state"), http=http,
+            environment=PREFLIGHT_ENVIRONMENT)
+        for error in (RemoteDisconnected("closed"), BadStatusLine("?"), IncompleteRead(b""),
+                      TimeoutError("slow")):
+            http.opener = Mock(side_effect=error)
+            with self.subTest(error=type(error).__name__), \
+                    self.assertRaises(RetryableReleaseError):
+                publisher._upload("https://nexus.example/repository/releases/a.jar", b"content")
+
+    def test_the_ledger_is_written_for_the_first_and_last_file_and_once_a_second_between(self):
+        class Files:
+            progress_reporter = None
+
+            @staticmethod
+            def ensure_nexus_ready(_purpose):
+                return None
+
+            @staticmethod
+            def tasks(_manifest):
+                return [{"id": "maven:release:publish", "kind": "maven-release-upload"}]
+
+            @staticmethod
+            def snapshot_tasks(_manifest):
+                return []
+
+            @staticmethod
+            def verify_record(_manifest, _record, _tasks=None):
+                return None
+
+            def run_task(self, _manifest, task):
+                for completed in range(0, 101):
+                    clock[0] += 0.05
+                    self.progress_reporter({"task": task["id"], "completedFiles": completed,
+                                            "totalFiles": 100})
+                raise ReleaseError("stopped after the last file")
+
+        clock = [1000.0]
+        state, integrator, _remotes, _manifest = self.make_release()
+        written = []
+        update = state.update_current_manifest
+
+        def recording(changes):
+            progress = (changes.get("artifactPublication") or {}).get("inProgressTask")
+            if isinstance(progress, dict) and "completedFiles" in progress:
+                written.append(progress["completedFiles"])
+            return update(changes)
+
+        with patch.object(state, "update_current_manifest", recording), \
+                patch.object(lifecycle, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+                self.assertRaisesRegex(ReleaseError, "stopped after the last file"):
+            publish_active_release(state, Files(), remote_integrator=integrator)
+
+        self.assertEqual((0, 100), (written[0], written[-1]))
+        self.assertGreaterEqual(len(written), 5)
+        self.assertLessEqual(len(written), 8)
 
     def test_in_progress_maven_file_count_is_checkpointed_and_rendered(self):
         class ProgressThenFailure:
@@ -5056,6 +4613,18 @@ class ReleasePreflightTest(unittest.TestCase):
 
         self.assertEqual([False], [finding.fatal for finding in findings])
 
+    def test_node_is_checked_when_java_is_missing(self):
+        commands = FakeCommands({
+            ("java", "-version"): FakeCompletedProcess(returncode=127, stderr="not found"),
+            ("node", "--version"): FakeCompletedProcess(stdout="v22.22.0"),
+        })
+        messages = [finding.message for finding in
+                    self._preflight(commands=commands).check_toolchain()]
+
+        self.assertEqual(2, len(messages))
+        self.assertIn("java is not on PATH", messages[0])
+        self.assertIn("v22.22.0", messages[1])
+
     def test_node_other_than_the_release_pin_is_refused(self):
         commands = FakeCommands({
             ("java", "-version"): FakeCompletedProcess(
@@ -5093,6 +4662,26 @@ class ReleasePreflightTest(unittest.TestCase):
 
         self.assertGreater(large_budget.required_bytes, small_budget.required_bytes)
         self.assertIn("Maven release/next builds", large_budget.summary())
+
+    def test_a_release_past_its_builds_needs_no_room_for_them(self):
+        manifest = manifest_fixture()
+        manifest.update({
+            "sourceRepositories": {"source": "a" * 40},
+            "releaseRepositories": ["source"],
+            "mavenRepositories": ["source"],
+        })
+        required = {}
+        for phase in ("validated", "started", "build-validation-failed", "builds-validated",
+                      "artifact-publication-failed", "accepted"):
+            budget = release_train.ReleaseSpaceEstimator({**manifest, "phase": phase}).estimate()
+            required[phase] = budget.required_bytes
+            self.assertIn("publication caches and logs", budget.summary())
+
+        self.assertEqual(required["validated"], required["started"])
+        self.assertEqual(required["validated"], required["build-validation-failed"])
+        self.assertLess(required["builds-validated"], required["validated"])
+        self.assertEqual(required["builds-validated"], required["artifact-publication-failed"])
+        self.assertEqual(required["builds-validated"], required["accepted"])
 
     def test_disk_failure_reports_the_estimate_breakdown(self):
         budget = release_train.ReleaseSpaceBudget(
@@ -5352,7 +4941,7 @@ class ReleasePreflightTest(unittest.TestCase):
         self.assertIn("already carries release-2.9.3", findings[0].message)
 
     def _cee_rehearsal(self, *, public=True, git_head="c" * 40, pins_current=True,
-                       public_bundle=None):
+                       public_bundle=None, stamped=True, bundle_version=None):
         """A preflight whose registries hold CEE's CI build of develop and the public CEE."""
         import base64 as b64
 
@@ -5360,7 +4949,8 @@ class ReleasePreflightTest(unittest.TestCase):
         committed = "2.0.4-dev.20260827.bbbbbbbb"
         dev = package_tarball(
             DEV_CEE_NAME, ci_version, development=True,
-            bundle=provenance_bundle(committed, "x", "2026-08-27 12:23 10212094"),
+            bundle=provenance_bundle(bundle_version or (ci_version if stamped else committed),
+                                     "x", "2026-08-27 12:23 10212094"),
             changelog=PUBLIC_CHANGELOG)
         published = package_tarball(
             PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
@@ -5398,12 +4988,21 @@ class ReleasePreflightTest(unittest.TestCase):
                    "devDependencies": {"@org.metadatacenter/cedar-design-tokens": "1.0.5-dev.1"}}
         manifest = dict(manifest_fixture(), ceeVersion=PUBLIC_VERSION, sourceRepositories=revisions)
         preflight = self._preflight(manifest=manifest, http=Registries())
-        with patch.object(ReleasePreflight, "_source_json", return_value=package):
+        workflow = "run: node scripts/stamp-development-version.mjs" if stamped else "run: npm ci"
+        with (patch.object(ReleasePreflight, "_source_json", return_value=package),
+              patch.object(ReleasePreflight, "_source_content", return_value=workflow)):
             return preflight.check_cee_promotion_rehearsal()
 
     def test_cee_rehearsal_proves_the_ci_build_of_develop_before_a_train(self):
-        # The bundle reports the committed version, the package the commit-derived one.
         self.assertEqual([], self._cee_rehearsal())
+
+    def test_cee_rehearsal_preserves_the_legacy_unstamped_build(self):
+        self.assertEqual([], self._cee_rehearsal(stamped=False))
+
+    def test_cee_rehearsal_rejects_the_old_manifest_version_in_a_stamped_build(self):
+        findings = self._cee_rehearsal(bundle_version="2.0.4-dev.20260827.bbbbbbbb")
+        self.assertEqual(["fail"], [finding.severity for finding in findings])
+        self.assertIn("exactly one CEE version", findings[0].message)
 
     def test_cee_rehearsal_waits_for_an_unpublished_public_cee(self):
         findings = self._cee_rehearsal(public=False)
@@ -5483,6 +5082,36 @@ class ReleasePreflightTest(unittest.TestCase):
             "does not declare CEDAR_NPM_REGISTRY" in message for message in messages))
         self.assertFalse(any("CEDAR_TEMPLATE_EDITOR_NPM_VERSION" in message for message in messages))
         self.assertFalse(any("does not contain" in message for message in messages))
+
+    def _docker_script_messages(self, script):
+        with tempfile.TemporaryDirectory() as directory:
+            self._checked_out(directory, "cedar-docker-build")
+            manifest = self._release_of("cedar-docker-build")
+            manifest["dockerFrontendDefaults"] = {
+                "nextDevelopment": {"CEDAR_WORKSPACE_NPM_VERSION": "2.9.3-dev.1"}, "release": {}}
+            commands = FakeCommands({
+                ("git", "-C", str(Path(directory) / "cedar-docker-build"), "show"):
+                    FakeCompletedProcess(stdout=script),
+            })
+            return [finding.message for finding in self._preflight(
+                manifest=manifest, root=directory, commands=commands).check_source_contract()]
+
+    def test_a_docker_default_declared_twice_is_refused(self):
+        """The release rewrites one declaration, and the shell would take the other."""
+        messages = self._docker_script_messages(
+            "export IMAGE_VERSION=2.9.3-SNAPSHOT\nexport CEDAR_MAVEN_VERSION=2.9.3-SNAPSHOT\n"
+            "export CEDAR_WORKSPACE_NPM_VERSION=2.8.0\nexport CEDAR_WORKSPACE_NPM_VERSION=2.9.0\n")
+
+        self.assertTrue(any("declares CEDAR_WORKSPACE_NPM_VERSION 2 times" in message
+                            for message in messages), messages)
+
+    def test_a_longer_version_does_not_stand_for_the_source_version(self):
+        messages = self._docker_script_messages(
+            "export IMAGE_VERSION=2.9.3-SNAPSHOT.1\nexport CEDAR_MAVEN_VERSION=2.9.3-SNAPSHOT\n"
+            "export CEDAR_WORKSPACE_NPM_VERSION=2.8.0\n")
+
+        self.assertEqual(1, sum("does not contain" in message and "IMAGE_VERSION" in message
+                                for message in messages), messages)
 
     def test_missing_preserved_distribution_input_fails_source_contract(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -6442,6 +6071,45 @@ class TransientRetryTest(unittest.TestCase):
         self.assertFalse(release_train._command_failure_is_retryable(
             ["git", "push"], "protected branch update failed"))
 
+    def test_a_status_is_read_from_an_http_answer_and_from_no_other_number(self):
+        nexus = 'https://nexus.bmir.stanford.edu/repository/releases/x.pom'
+        retryable = (
+            ('git', "fatal: unable to access 'https://github.com/metadatacenter/x/': "
+                    'The requested URL returned error: 502'),
+            ('git', 'error: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500'),
+            ('mvn', f'Could not transfer artifact from/to nexus ({nexus}): status code: 503, '
+                    'reason phrase: Service Unavailable (503)'),
+            ('mvn', f'Failed to deploy artifacts: Return code is: 502, ReasonPhrase: Bad Gateway. {nexus}'),
+            ('mvn', f'Server returned HTTP response code: 504 for URL: {nexus}'),
+            ('npm', f'npm error 502 Bad Gateway - PUT {nexus}'),
+            ('npm', 'npm error code E503'),
+            # A number beside a URL is not an answer from it.
+            ('mvn', f'Could not transfer {nexus}: connection timed out after 500 ms'),
+        )
+        for tool, detail in retryable:
+            with self.subTest(detail=detail):
+                self.assertTrue(release_train._command_failure_is_retryable([tool, 'x'], detail))
+        for tool, detail in (
+                ('git', 'https://github.com/metadatacenter/x protected branch; 512 bytes received'),
+                ('git', 'https://github.com/metadatacenter/x/pull/503 is not mergeable'),
+                ('mvn', f'Return code is: 500, ReasonPhrase: Internal Server Error. {nexus}'),
+                ('mvn', f'status code: 429, reason phrase: Too Many Requests; connection reset {nexus}'),
+                ('npm', f'npm error code E500 {nexus}')):
+            with self.subTest(detail=detail):
+                self.assertFalse(release_train._command_failure_is_retryable([tool, 'x'], detail))
+
+    def test_a_response_cut_short_is_a_transport_fault(self):
+        import http.client
+        from org.metadatacenter.release_support.errors import NexusRetryableError
+        for fault in (http.client.IncompleteRead(b'half'), http.client.BadStatusLine('')):
+            for url, expected in (('https://nexus.bmir.stanford.edu/x', NexusRetryableError),
+                                  ('https://registry.npmjs.org/x', RetryableReleaseError)):
+                def refuse(_request, timeout, fault=fault):
+                    raise fault
+                with self.subTest(fault=fault, url=url), self.assertRaises(RetryableReleaseError) as raised:
+                    release_train.HttpClient(opener=refuse, environment={}).read(url)
+                self.assertIs(expected, type(raised.exception))
+
     def test_a_github_ref_rules_fault_during_a_push_is_transient(self):
         detail = ("remote: fatal error in commit_refs_rules\n"
                   "error: failed to push some refs to 'https://github.com/metadatacenter/x'")
@@ -6525,22 +6193,51 @@ class ReleaseStageOrderTest(unittest.TestCase):
     def test_every_phase_a_stage_records_can_be_resumed_from(self):
         """A phase no stage accepts is a release that resume cannot move."""
         recorded = set()
-        for stage in release_train.RELEASE_STAGES:
-            recorded.add(stage.done_phase)
-        recorded.update(release_train.REWIND_TO_FRONTENDS)
-        source = inspect.getsource(release_train)
-        for match in re.finditer(r'"phase": "([a-z-]+)"', source):
-            recorded.add(match.group(1))
-        # The planner stamps "validated" on a manifest that is not yet an active release;
-        # ReleaseState.start replaces it with "started" before any stage sees it.
-        recorded.discard("validated")
-        accepted = set(release_train.REWIND_TO_FRONTENDS)
-        accepted.update(release_train.RELEASE_FINAL_PHASES)
-        for stage in release_train.RELEASE_STAGES:
+        for module in (lifecycle, development, state_module):
+            recorded.update(re.findall(
+                r"""["']phase["']\]?\s*(?::|=(?!=))\s*["']([a-z-]+)["']""", inspect.getsource(module)))
+        # A scan that stopped finding the phases would pass whatever the stages accept.
+        self.assertLessEqual(
+            {stage.done_phase for stage in self._stages()} | {"started", "abandoned"}, recorded)
+        accepted = set(release_train.REWIND_TO_FRONTENDS) | set(release_train.RELEASE_FINAL_PHASES)
+        for stage in self._stages():
             accepted |= stage.entry_phases
         self.assertEqual(
             set(), recorded - accepted,
             "these phases can be recorded but no stage or rewind accepts them")
+
+    @staticmethod
+    def _stages():
+        return lifecycle.release_stages({"developmentVerificationPolicy": 1})
+
+    def test_every_stage_runs_from_each_phase_it_is_listed_for(self):
+        """A stage list that names a phase the stage itself refuses strands the release there."""
+        class Reached(Exception):
+            """The stage got past its phase check and touched its first collaborator."""
+
+        class Collaborator:
+            def __getattr__(self, name):
+                raise Reached(name)
+
+        class Dependencies(dict):
+            def get(self, key, default=None):
+                return self[key]
+
+            def __missing__(self, key):
+                return Collaborator()
+
+        for policy in (None, 1):
+            manifest = {**manifest_fixture(), "developmentVerificationPolicy": policy,
+                        "developmentVerification": {"completedAt": "2026-08-26T00:00:00+00:00"}}
+            for stage in lifecycle.release_stages(manifest):
+                for phase in sorted(stage.entry_phases):
+                    with self.subTest(stage=stage.name, phase=phase, policy=policy), \
+                            tempfile.TemporaryDirectory() as directory:
+                        state = ReleaseState(root=Path(directory))
+                        state.start(manifest)
+                        state.update_current_manifest({"phase": phase})
+                        with self.assertRaises(Reached):
+                            stage(state, Dependencies())
 
 
 class ReleaseResumptionTest(unittest.TestCase):
@@ -7046,9 +6743,39 @@ class DockerDefaultStampingTest(unittest.TestCase):
         self.assertIn("export IMAGE_VERSION=2.9.3\n", content)
         self.assertNotIn("gold", content)
 
+    def test_a_default_is_written_as_given(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._script(directory, "export CEDAR_NPM_REGISTRY=https://old.example\n")
+            ReleaseVersionPreparer._stamp_docker_build(
+                root, "2.9.3-SNAPSHOT", "2.9.3", {"CEDAR_NPM_REGISTRY": r"https://new.example/\1\g<0>"})
+            content = (root / "bin" / "cedar-images-base.sh").read_text(encoding="utf-8")
 
-if __name__ == "__main__":
-    unittest.main()
+        self.assertIn("export CEDAR_NPM_REGISTRY=https://new.example/\\1\\g<0>\n", content)
+
+
+class ExactVersionTest(unittest.TestCase):
+    """Stamping one version must not rewrite part of another."""
+
+    def test_only_the_whole_version_is_found(self):
+        marker = exact_marker("2.9.4-SNAPSHOT")
+        for text in ("<version>2.9.4-SNAPSHOT</version>", "cedar-java:2.9.4-SNAPSHOT\n",
+                     "VERSION=2.9.4-SNAPSHOT", '"2.9.4-SNAPSHOT",', "Builds 2.9.4-SNAPSHOT."):
+            with self.subTest(text=text):
+                self.assertTrue(marker.search(text.encode()))
+        for text in ("12.9.4-SNAPSHOT", "1.2.9.4-SNAPSHOT", "2.9.4-SNAPSHOT.1", "2.9.4-SNAPSHOT-dev",
+                     "2.9.4-SNAPSHOTS", "2x9.4-SNAPSHOT", "library-2.9.4-SNAPSHOT"):
+            with self.subTest(text=text):
+                self.assertFalse(marker.search(text.encode()))
+
+    def test_a_longer_version_in_the_same_pom_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "pom.xml").write_text(
+                "<version>2.9.4-SNAPSHOT</version><other>12.9.4-SNAPSHOT</other>", encoding="utf-8")
+            self.assertEqual({"pom.xml"}, ReleaseVersionPreparer._stamp_maven(
+                root, "2.9.4-SNAPSHOT", "2.9.4"))
+            self.assertEqual("<version>2.9.4</version><other>12.9.4-SNAPSHOT</other>",
+                             (root / "pom.xml").read_text(encoding="utf-8"))
 
 
 class ReleaseReadinessTest(unittest.TestCase):
@@ -7149,3 +6876,7 @@ class PackagingPreflightTest(unittest.TestCase):
                 directory, surfaces=[{"id": "absent", "repository": "nowhere", "directory": "."}])
 
             self.assertEqual([], findings)
+
+
+if __name__ == "__main__":
+    unittest.main()

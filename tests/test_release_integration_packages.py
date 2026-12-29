@@ -2,13 +2,20 @@ import hashlib
 import io
 import json
 import tarfile
+import tempfile
 import unittest
-from unittest.mock import Mock
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 from org.metadatacenter.release_support.packages import (
-    _model_runtime_fingerprints, compare_cee_packages, load_model_runtime,
+    _install_verification_tools, _model_runtime_fingerprints, compare_cee_packages,
+    load_model_runtime,
 )
 from org.metadatacenter.release_support.errors import ReleaseError
+from org.metadatacenter.release_support.policy import (
+    NEXUS_NPM_REGISTRY, NEXUS_NPM_RETAINED_REGISTRY,
+)
 from tests.test_release_train import (
     DEV_CEE_NAME, DEV_VERSION, PUBLIC_CEE_NAME, PUBLIC_VERSION, PUBLIC_CHANGELOG,
     package_tarball, provenance_bundle, integrity,
@@ -127,6 +134,62 @@ class IntegrationPromotionTest(unittest.TestCase):
         http.read.return_value = b'changed'
         with self.assertRaisesRegex(ReleaseError, 'integrity'):
             load_model_runtime(http, PUBLIC_MODEL)
+
+    def test_a_development_model_the_train_registry_dropped_comes_from_the_retained_one(self):
+        payload = model_tarball(DEV_MODEL)
+        record = {'name': '@org.metadatacenter/cedar-model-typescript-library', 'version': DEV_MODEL,
+                  'dist': {'tarball': 'https://nexus.example/model.tgz', 'integrity': integrity(payload)}}
+        asked = []
+
+        def read_json(url, *, missing_ok=False):
+            asked.append(url)
+            return (record, b'') if url.startswith(NEXUS_NPM_RETAINED_REGISTRY.rstrip('/') + '/') else None
+
+        http = Mock(read_json=read_json)
+        http.read.return_value = payload
+        self.assertEqual(payload, load_model_runtime(http, DEV_MODEL))
+        self.assertEqual(2, len(asked))
+        self.assertTrue(asked[0].startswith(NEXUS_NPM_REGISTRY.rstrip('/') + '/'))
+
+        http.read_json = lambda url, *, missing_ok=False: None
+        with self.assertRaisesRegex(ReleaseError, 'Missing integration model'):
+            load_model_runtime(http, DEV_MODEL)
+
+
+class VerificationToolsTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        (self.directory / 'package.json').write_text(json.dumps({'dependencies': {'acorn': '8.0.0'}}))
+
+    def _npm(self, body):
+        """An npm that records each call and does what `body` says."""
+        binary = self.directory / 'bin'
+        binary.mkdir()
+        script = binary / 'npm'
+        script.write_text(f'#!/bin/sh\necho "$@" >> {self.directory}/calls\n{body}\n')
+        script.chmod(0o755)
+        return patch.dict('os.environ', {'PATH': f'{binary}:/usr/bin:/bin'})
+
+    def test_two_callers_install_the_parser_once(self):
+        installed = self.directory / 'node_modules/acorn'
+        with self._npm(f'sleep 0.3; mkdir -p {installed}; '
+                       f'echo \'{{"version": "8.0.0"}}\' > {installed}/package.json'):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(lambda _: _install_verification_tools(self.directory), range(3)))
+        self.assertEqual(['ci --ignore-scripts --no-audit --no-fund'],
+                         (self.directory / 'calls').read_text().splitlines())
+
+    def test_a_failed_install_says_what_npm_said(self):
+        with self._npm('echo "npm error code ENOTFOUND" >&2; exit 1'), \
+                self.assertRaisesRegex(ReleaseError, 'verification tools: npm error code ENOTFOUND'):
+            _install_verification_tools(self.directory)
+
+    def test_a_missing_npm_is_a_release_error(self):
+        with patch.dict('os.environ', {'PATH': str(self.directory)}), \
+                self.assertRaisesRegex(ReleaseError, 'Could not run npm'):
+            _install_verification_tools(self.directory)
 
 
 if __name__ == '__main__':

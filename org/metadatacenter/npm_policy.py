@@ -55,9 +55,13 @@ def unreviewed_install_scripts(package: dict, lock: dict, identity: str) -> list
             not installed_path
             or not isinstance(record, dict)
             or not record.get("hasInstallScript")
+            # npm never runs a bundled dependency's scripts, and no policy entry can allow them.
+            or record.get("inBundle")
         ):
             continue
-        name = installed_path.rsplit("node_modules/", 1)[-1]
+        # A package installed under an alias carries its own name in its record, and npm matches
+        # the policy against that name. An entry for the alias decides nothing.
+        name = record.get("name") or installed_path.rsplit("node_modules/", 1)[-1]
         version = record.get("version")
         if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
             raise ValueError(f"{identity} has an install-script dependency with no identity")

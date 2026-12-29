@@ -3,10 +3,9 @@ from __future__ import annotations
 from org.metadatacenter.release_support.layout import development_tool
 from org.metadatacenter.util.InvocationContext import invocation_environment, process_environment
 from org.metadatacenter.util.SubprocessDiagnostics import describe_subprocess_failure
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import datetime as dt
 import json
-import os
 import subprocess
 import sys
 from org.metadatacenter.release_support.parallel import checked_map
