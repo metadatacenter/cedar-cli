@@ -4941,7 +4941,7 @@ class ReleasePreflightTest(unittest.TestCase):
         self.assertIn("already carries release-2.9.3", findings[0].message)
 
     def _cee_rehearsal(self, *, public=True, git_head="c" * 40, pins_current=True,
-                       public_bundle=None):
+                       public_bundle=None, stamped=True, bundle_version=None):
         """A preflight whose registries hold CEE's CI build of develop and the public CEE."""
         import base64 as b64
 
@@ -4949,7 +4949,8 @@ class ReleasePreflightTest(unittest.TestCase):
         committed = "2.0.4-dev.20260827.bbbbbbbb"
         dev = package_tarball(
             DEV_CEE_NAME, ci_version, development=True,
-            bundle=provenance_bundle(committed, "x", "2026-08-27 12:23 10212094"),
+            bundle=provenance_bundle(bundle_version or (ci_version if stamped else committed),
+                                     "x", "2026-08-27 12:23 10212094"),
             changelog=PUBLIC_CHANGELOG)
         published = package_tarball(
             PUBLIC_CEE_NAME, PUBLIC_VERSION, development=False,
@@ -4987,12 +4988,21 @@ class ReleasePreflightTest(unittest.TestCase):
                    "devDependencies": {"@org.metadatacenter/cedar-design-tokens": "1.0.5-dev.1"}}
         manifest = dict(manifest_fixture(), ceeVersion=PUBLIC_VERSION, sourceRepositories=revisions)
         preflight = self._preflight(manifest=manifest, http=Registries())
-        with patch.object(ReleasePreflight, "_source_json", return_value=package):
+        workflow = "run: node scripts/stamp-development-version.mjs" if stamped else "run: npm ci"
+        with (patch.object(ReleasePreflight, "_source_json", return_value=package),
+              patch.object(ReleasePreflight, "_source_content", return_value=workflow)):
             return preflight.check_cee_promotion_rehearsal()
 
     def test_cee_rehearsal_proves_the_ci_build_of_develop_before_a_train(self):
-        # The bundle reports the committed version, the package the commit-derived one.
         self.assertEqual([], self._cee_rehearsal())
+
+    def test_cee_rehearsal_preserves_the_legacy_unstamped_build(self):
+        self.assertEqual([], self._cee_rehearsal(stamped=False))
+
+    def test_cee_rehearsal_rejects_the_old_manifest_version_in_a_stamped_build(self):
+        findings = self._cee_rehearsal(bundle_version="2.0.4-dev.20260827.bbbbbbbb")
+        self.assertEqual(["fail"], [finding.severity for finding in findings])
+        self.assertIn("exactly one CEE version", findings[0].message)
 
     def test_cee_rehearsal_waits_for_an_unpublished_public_cee(self):
         findings = self._cee_rehearsal(public=False)
