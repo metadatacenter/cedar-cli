@@ -28,11 +28,29 @@ def equivalent(field, graph, document):
     if field == 'pav:previousVersion':
         # A first revision has no predecessor. The verbatim repair may also drop a
         # legacy non-IRI such as "1.0.0". Never normalize two distinct links together.
-        if graph is None or document is None:
-            stated = document if graph is None else graph
-            return stated is None or (isinstance(stated, str) and not re.match(
-                r'[A-Za-z][A-Za-z0-9+.-]*:', stated.strip()))
+        if graph is None or graph == '':
+            return document is None or (isinstance(document, str) and not re.match(
+                r'[A-Za-z][A-Za-z0-9+.-]*:', document.strip()))
     return isinstance(graph, str) and graph == document
+
+
+def describe(field, value, nodes):
+    """Expose valid versions and statuses, and classify links without copying their targets."""
+    if value is None:
+        return 'absent'
+    if not isinstance(value, str):
+        return 'non-string'
+    if field == 'pav:previousVersion':
+        if value in nodes:
+            return 'known-target'
+        if re.match(r'[A-Za-z][A-Za-z0-9+.-]*:', value.strip()):
+            return 'unknown-target'
+        return 'non-iri'
+    if field == 'bibo:status' and value in ('bibo:draft', 'bibo:published'):
+        return value
+    if field == 'pav:version' and len(value) <= 32 and full_version(value):
+        return value
+    return 'invalid'
 
 
 @dataclass
@@ -43,7 +61,7 @@ class Comparison:
     complete: bool
 
 
-def compare(rows, documents):
+def compare(rows, documents, broken_history=()):
     """Documents are keyed by collection. A missing collection is never an empty one."""
     findings = []
     coverage = {kind: {'collection': name, 'nodes': 0, 'documents': 0, 'compared': 0, 'matched': 0}
@@ -109,10 +127,11 @@ def compare(rows, documents):
         for field in differences:
             # Do not echo arbitrary field content (including malformed objects).
             findings.append({**identity, 'issue': 'lifecycle-mismatch', 'field': field,
-                             'neo4jPresent': node.get(field) is not None,
-                             'mongoPresent': doc.get(field) is not None})
+                             'neo4j': describe(field, node.get(field), nodes),
+                             'mongodb': describe(field, doc.get(field), nodes)})
 
     unsafe = {finding['id'] for finding in findings if 'id' in finding}
+    unsafe.update(broken_history)
     todo = list(unsafe)
     while todo:
         for neighbor in adjacent[todo.pop()] - unsafe:

@@ -53,7 +53,10 @@ def test_every_difference_is_reported_without_dumping_documents():
     assert all(f['issue'] == 'lifecycle-mismatch' and f['id'] == 'a' for f in result.findings)
     assert result.coverage['template']['compared'] == 1
     assert result.coverage['template']['matched'] == 0
-    assert not result.findings[0]['mongoPresent']
+    assert result.findings[0]['mongodb'] == 'absent'
+    assert result.findings[0]['neo4j'] == '1.0.0'
+    assert result.findings[1]['mongodb'] == 'invalid'
+    assert result.findings[2]['mongodb'] == 'unknown-target'
     assert 'secret' not in str(result)
 
 
