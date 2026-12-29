@@ -40,13 +40,13 @@ FROM ${BASE}
 ARG DEBIAN_FRONTEND=noninteractive
 
 # What the workflows' run steps call on the runner beyond the tool cache. Git and a C toolchain
-# build Git 2.34.1 from source; sudo mounts a noexec tmpfs and lets Playwright install the system
-# libraries its browsers need. The CLI's release tests stub every GitHub CLI call but require the
+# build Git 2.34.1 from source, and the Node copied below links libatomic. Sudo mounts a noexec
+# tmpfs and lets Playwright install the system libraries its browsers need. The CLI's release tests stub every GitHub CLI call but require the
 # command to exist, and the native controller's safety tests read real processes with ps and lsof,
 # as they can on GitHub's runner.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      build-essential ca-certificates curl file gh git gnupg iproute2 jq less libexpat1-dev \
+      build-essential ca-certificates curl file gh git gnupg iproute2 jq less libatomic1 libexpat1-dev \
       lsb-release lsof openssh-client procps psmisc python3 python3-venv rsync sudo tzdata unzip \
       util-linux wget xz-utils zip zlib1g-dev zstd \
  && rm -rf /var/lib/apt/lists/*
