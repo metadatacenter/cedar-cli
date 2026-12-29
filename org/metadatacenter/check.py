@@ -207,8 +207,15 @@ def design_tokens(
 
 @app.command("artifact-versioning")
 def artifact_versioning(
-        apply: bool = typer.Option(False, "--apply", help="Repair unambiguous graph latest flags and enqueue reindexing.")):
-    """Audit artifact history links, ordering, draft uniqueness and latest flags in the selected stack."""
+        apply: bool = typer.Option(
+            False, "--apply", help="Repair unambiguous Neo4j latest flags on templates, elements and fields "
+                                   "and enqueue reindexing. Standalone value constraints are read-only.")):
+    """Compare MongoDB and Neo4j versions, statuses and predecessors in the selected profile.
+
+    Read-only by default. Check templates, elements, fields and standalone value constraints,
+    excluding instances. Also audit history, draft uniqueness, latest flags and queues.
+    Incomplete scans, findings or queued work return a nonzero exit code.
+    """
     from org.metadatacenter.version_lifecycle import check_versioning
     exit_on_failure(check_versioning(apply=apply))
 

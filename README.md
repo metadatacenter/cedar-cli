@@ -206,6 +206,48 @@ and the
 Regenerate `assets/docs/cedar-cli.pdf` and `assets/docs/cedar-cli.png` rather than editing those
 artifacts directly.
 
+## Auditing artifact versions
+
+Run `cedarcli check artifact-versioning` with the intended profile selected. The default is read-only.
+It needs Neo4j HTTP access and a Mongo shell (`mongosh` recommended) with permission to list
+collections and read the application database. Keep the JSON report private because findings
+include artifact identifiers.
+
+| Neo4j Artifact resourceType | MongoDB collection |
+| --- | --- |
+| template | templates |
+| element | template-elements |
+| field | template-fields |
+| value-constraint | value-constraints |
+
+The audit compares top-level `pav:version`, `bibo:status` and `pav:previousVersion` by exact
+identifier across both inventories. It excludes instances and embedded children. Standalone
+value constraints have their own lifecycle. Numeric spellings such as `1`, `01.0` and `1.0.0`
+compare equally. The graph still requires a valid, positive three-part version. Status must be
+`bibo:draft` or `bibo:published`. A first version needs no predecessor. A missing or null link
+and a legacy document value without an IRI scheme (such as `1.0.0`) agree with no graph link.
+Populated links compare exactly.
+
+- `artifacts` and `scope.auditedArtifacts` count graph nodes. `scope.mongoDocuments` counts
+  documents read. `scope.compared` counts unique pairs in the right collection, and
+  `scope.matched` counts pairs agreeing on all three fields. `scope.byType` breaks these down.
+- `findings` identifies missing, duplicate or misplaced counterparts and field differences,
+  alongside graph history and latest-flag errors. Predecessor targets are classified by whether
+  the graph inventory contains the identifier. A match on all fields can still have graph errors.
+- `complete: false` means the audit could not establish coverage. Check the reported stage,
+  profile, store permissions, missing collections or invalid identifiers before retrying.
+  Unknown totals are null. A complete scan can still fail. Any remaining finding, pending
+  projection, pending deletion or parked deletion also returns a nonzero exit code.
+- The stores are read separately. Repeat a finding after concurrent writes and projections
+  settle before investigating it against backups and the version history.
+
+`cedarcli check artifact-versioning --apply` takes the lifecycle lock and repairs only derived
+Neo4j latest flags on templates, elements and fields, queuing reindexing in the same transaction.
+Standalone value constraints are report-only. The command skips histories implicated by either
+store in a disagreement or ambiguous link. An incomplete audit commits no repairs.
+It never writes MongoDB or changes the three lifecycle fields. Newly queued projections can
+keep the exit code nonzero. Run the read-only command again after the queue drains.
+
 ## Remote deployments
 
 `cedarcli deploy staging --plan` and `cedarcli deploy production --plan` show the remote
