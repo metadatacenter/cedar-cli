@@ -24,14 +24,14 @@
     "gulp": "5.0.0"
   },
   "chrome": {
-    "version": "158.0.8127.88",
+    "version": "159.0.8154.112",
     "build": "chrome-headless-shell",
     "baseUrl": "https://storage.googleapis.com/chrome-for-testing-public",
     "sha256": {
-      "mac-arm64": "69320f6869c4defbbdac8b8fa83aef65dc63975e83bbd06899b75dbea5c464b3",
-      "mac-x64": "dc1ac31965cb2ec7794aed8c66127aceea304ae15353cd56fc4b8bde44091548",
-      "linux64": "63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b",
-      "linux-arm64": "9f89b7ef6574e4bbf6ddda9f17f1fab5626e93d6f7d852653232d0d3554df975"
+      "mac-arm64": "8f64b835cbc04ab0a6f6cf014fcf5b1acd97bc386045e96d5e3d8fddc9714a54",
+      "mac-x64": "07deeee4d25bd2e561f7c5c215dd777e0d691f2088956f73d473323a8d3075a8",
+      "linux64": "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802",
+      "linux-arm64": "c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00"
     }
   },
   "playwright": {
