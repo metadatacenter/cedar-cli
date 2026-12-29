@@ -863,6 +863,11 @@ class ReleasePreflight:
         dev_version = built[-1]
         package = self._source_json("cedar-embeddable-editor", "package.json") or {}
         stale = self._cee_pins_behind_train(package, revisions)
+        # Current CEE CI stamps the package version before building, as the train does.
+        # Only older CI builds embedded the version committed in package.json.
+        workflow = self._source_content("cedar-embeddable-editor", ".github/workflows/test.yml")
+        stamped = (re.search(r"\.t\d+$", dev_version) is not None
+                   or "node scripts/stamp-development-version.mjs" in (workflow or ""))
         try:
             dev_record = development["versions"][dev_version]
             dev_tarball = self.http.read(dev_record["dist"]["tarball"])
@@ -875,8 +880,7 @@ class ReleasePreflight:
                 development_allow_scripts=package.get("allowScripts"),
                 development_design_tokens_spec=(package.get("devDependencies") or {}).get(
                     "@org.metadatacenter/cedar-design-tokens"),
-                # CI publishes under a commit-derived version a bundle built under the committed one.
-                development_bundle_version=package.get("version"),
+                development_bundle_version=dev_version if stamped else package.get("version"),
                 model_runtime_loader=self._model_runtime,
             )
         except (ReleaseError, KeyError, TypeError) as error:

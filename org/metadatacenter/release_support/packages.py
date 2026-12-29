@@ -529,9 +529,8 @@ def compare_cee_packages(
 ) -> dict:
     """Prove that a public CEE package is a metadata-only promotion of a train package.
 
-    A train stamps its version before it builds, so its bundle reports the package's version.
-    CEE's own CI publishes a commit-derived version for a bundle built under the committed one;
-    `development_bundle_version` names what such a bundle reports, when it differs.
+    Train and current CEE CI bundles report their package version. For an older CI build,
+    `development_bundle_version` identifies the committed version that the bundle reports.
     """
 
     dev_identity = f"{DEV_CEE_NAME}@{dev_version}"
