@@ -91,7 +91,7 @@ from org.metadatacenter.release_support.state import (
 )
 from org.metadatacenter.release_support.toolchain import (
     java_remediation,
-    node_24_remediation,
+    node_remediation,
 )
 from org.metadatacenter.release_support.transport import (
     HttpClient,
@@ -410,7 +410,7 @@ class ReleasePreflight:
                 "toolchain", "fail",
                 f"Node {node or 'of unknown version'} is active, and release builds require "
                 f"{REQUIRED_NODE_VERSION}",
-                node_24_remediation(),
+                node_remediation(),
             ))
         return findings
 

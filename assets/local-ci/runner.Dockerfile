@@ -17,7 +17,7 @@
 ARG BASE=ubuntu:26.04
 
 FROM eclipse-temurin:21-jdk-noble@sha256:94b1944cddd1829ecf6adec6f7b0dd9eb8727320d91309cf053ee9429baf5630 AS java
-FROM node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS node
+FROM node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS node
 FROM maven:3.9.16-eclipse-temurin-21@sha256:99e61abcff91a9b1333463bd8451fb18495d6eba9250ac66a338b518f8278320 AS maven
 FROM ghcr.io/astral-sh/uv:0.11.15@sha256:e590846f4776907b254ac0f44b5b380347af5d90d668138ca7938d1b0c2f98d3 AS uv
 
@@ -52,12 +52,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=java /opt/java/openjdk /opt/hostedtoolcache/java/21
-COPY --from=node /usr/local/bin/node /opt/hostedtoolcache/node/24.24.0/bin/node
-COPY --from=node /usr/local/lib/node_modules /opt/hostedtoolcache/node/24.24.0/lib/node_modules
-COPY --from=node /usr/local/include/node /opt/hostedtoolcache/node/24.24.0/include/node
+COPY --from=node /usr/local/bin/node /opt/hostedtoolcache/node/26.15.1/bin/node
+COPY --from=node /usr/local/lib/node_modules /opt/hostedtoolcache/node/26.15.1/lib/node_modules
+COPY --from=node /usr/local/include/node /opt/hostedtoolcache/node/26.15.1/include/node
 COPY --from=python /opt/hostedtoolcache/python /opt/hostedtoolcache/python
 COPY --from=maven /usr/share/maven /usr/share/maven
-RUN cd /opt/hostedtoolcache/node/24.24.0/bin \
+RUN cd /opt/hostedtoolcache/node/26.15.1/bin \
  && ln -s ../lib/node_modules/npm/bin/npm-cli.js npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js npx \
  && ln -s ../lib/node_modules/corepack/dist/corepack.js corepack \

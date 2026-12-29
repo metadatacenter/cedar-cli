@@ -477,7 +477,7 @@ def test_a_step_local_ci_could_not_run_as_github_does_is_reported(home, step, re
 
 @pytest.mark.parametrize("step", [
     "uses: actions/cache@v4\n      with:\n        path: x\n        key: ${{ runner.os }}-${{ hashFiles('**/pom.xml') }}",
-    "uses: actions/setup-node@v7\n      with: {node-version: 24.24.0}",
+    "uses: actions/setup-node@v7\n      with: {node-version: 26.15.1}",
     "run: echo ${{ secrets['BMIR_NEXUS_USERNAME'] }}",
 ])
 def test_a_step_local_ci_runs_as_github_does_is_covered(home, step):

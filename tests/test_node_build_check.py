@@ -11,7 +11,7 @@ from org.metadatacenter import build
 from org.metadatacenter.taskexecutor.ShellTaskExecutor import ShellTaskExecutor
 from org.metadatacenter.util.BuildSafety import BuildSafetyError
 from org.metadatacenter.util.InvocationContext import InvocationContext, use_context
-from org.metadatacenter.release_support.toolchain import node_24_remediation
+from org.metadatacenter.release_support.toolchain import node_remediation
 from org.metadatacenter.util.NodeBuildCheck import require_build_node, require_plan_node
 
 
@@ -28,16 +28,16 @@ class NodeBuildCheckTest(unittest.TestCase):
     def test_staging_node_fails_with_required_actual_and_executable(self):
         with tempfile.TemporaryDirectory() as root:
             project, env = self.fixture(root, 'v16.20.2')
-            (project / '.nvmrc').write_text('24.24.0\n')
+            (project / '.nvmrc').write_text('26.15.1\n')
             with self.assertRaises(BuildSafetyError) as error:
                 require_build_node(project, env)
             message = str(error.exception)
-            for expected in ('24.24.0', 'v16.20.2', str(Path(root) / 'node'), '.nvmrc'):
+            for expected in ('26.15.1', 'v16.20.2', str(Path(root) / 'node'), '.nvmrc'):
                 self.assertIn(expected, message)
 
     def test_project_pin_and_shared_release_pin(self):
         with tempfile.TemporaryDirectory() as root:
-            project, env = self.fixture(root, 'v24.24.0')
+            project, env = self.fixture(root, 'v26.15.1')
             require_build_node(project, env)
             (project / '.nvmrc').write_text('v22.22.3\n')
             with self.assertRaisesRegex(BuildSafetyError, 'pins Node 22.22.3'):
@@ -61,7 +61,7 @@ class NodeBuildCheckTest(unittest.TestCase):
             with self.assertRaises(BuildSafetyError) as error:
                 require_build_node(project, env)
             message = str(error.exception)
-            self.assertIn(node_24_remediation(), message)
+            self.assertIn(node_remediation(), message)
             self.assertIn('Nothing has been installed or compiled', message)
 
     def test_a_pin_the_toolchain_does_not_set_gets_no_toolchain_advice(self):
@@ -72,7 +72,7 @@ class NodeBuildCheckTest(unittest.TestCase):
                 require_build_node(project, env)
             message = str(error.exception)
             self.assertIn('20.11.1', message)
-            self.assertNotIn('node@24', message)
+            self.assertNotIn('/opt/homebrew/opt/node/bin', message)
 
     def test_mixed_plan_fails_before_any_task_or_snapshot(self):
         frontend = SimpleNamespace(parameters={'isolated_frontend_build': True},

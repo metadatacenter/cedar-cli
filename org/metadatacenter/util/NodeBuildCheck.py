@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 from org.metadatacenter.release_support.policy import REQUIRED_NODE_VERSION
-from org.metadatacenter.release_support.toolchain import node_24_remediation
+from org.metadatacenter.release_support.toolchain import node_remediation
 from org.metadatacenter.util.BuildSafety import BuildSafetyError
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from org.metadatacenter.util.Util import Util
@@ -30,7 +30,7 @@ def _availability(executable, detected):
 def _how_to_select(required):
     """Name the host's own way to reach this version, not a general instruction to find it."""
     if required == REQUIRED_NODE_VERSION.removeprefix('v'):
-        return node_24_remediation()
+        return node_remediation()
     return (f'put a Node {required} bin directory first on PATH, '
             f'for example with nvm use {required}')
 

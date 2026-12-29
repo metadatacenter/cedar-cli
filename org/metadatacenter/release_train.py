@@ -123,7 +123,7 @@ from org.metadatacenter.release_support.state import (
 from org.metadatacenter.release_support.toolchain import (
     ToolchainResolver,
     java_remediation,
-    node_24_remediation,
+    node_remediation,
 )
 
 from org.metadatacenter.release_support.transport import (

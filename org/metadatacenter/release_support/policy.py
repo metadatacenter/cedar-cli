@@ -451,11 +451,12 @@ REQUIRED_TOOLS = ("git", "javac", "mvn", "node", "npm")
 REQUIRED_JAVA_MAJOR = TOOLCHAIN.java_major
 
 
-# Where Homebrew keeps the release's Node when the shell's default node is another version:
-# Apple silicon first, then Intel.
-NODE_24_CANDIDATE_DIRECTORIES = (
-    "/opt/homebrew/opt/node@24/bin",
-    "/usr/local/opt/node@24/bin",
+# Where Homebrew keeps its Node when the shell's default node is another version: Apple silicon
+# first, then Intel. Homebrew's unversioned formula is the release's Node line today; once it moves
+# past that line, its version no longer matches and the CLI provisions Node from nodejs.org.
+NODE_CANDIDATE_DIRECTORIES = (
+    "/opt/homebrew/opt/node/bin",
+    "/usr/local/opt/node/bin",
 )
 
 

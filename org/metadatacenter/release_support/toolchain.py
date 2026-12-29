@@ -9,7 +9,7 @@ import subprocess
 from org.metadatacenter.release_support.node_provision import NodeProvisionError, provision_node
 from org.metadatacenter.release_support.policy import (
     LINUX_JVM_ROOT,
-    NODE_24_CANDIDATE_DIRECTORIES,
+    NODE_CANDIDATE_DIRECTORIES,
     REQUIRED_JAVA_MAJOR,
     REQUIRED_NODE_VERSION,
 )
@@ -62,11 +62,11 @@ def java_remediation() -> str:
             f"{LINUX_JVM_ROOT}/java-{REQUIRED_JAVA_MAJOR}-*")
 
 
-def node_24_remediation() -> str:
+def node_remediation() -> str:
     """The one line that puts the release's Node first on PATH, phrased for the host giving it."""
     wanted = REQUIRED_NODE_VERSION.removeprefix("v")
     if platform.system() == "Darwin":
-        return f'export PATH="{NODE_24_CANDIDATE_DIRECTORIES[0]}:$PATH"'
+        return f'export PATH="{NODE_CANDIDATE_DIRECTORIES[0]}:$PATH"'
     return f"put a Node {wanted} bin directory first on PATH, for example with nvm use {wanted}"
 
 
@@ -74,7 +74,7 @@ class ToolchainResolver:
     """Put the release's Java and Node first on PATH when the shell offers other versions.
 
     A developer shell pins whatever the day's work needs, and a release needs Java 21 and Node
-    24.24.0 exactly. The runbook tells the operator to export both before starting; the CLI can
+    26.15.1 exactly. The runbook tells the operator to export both before starting; the CLI can
     follow those two instructions itself. When no installed Node is that version, it provisions
     the one nodejs.org publishes under ``$CEDAR_HOME/.cedar/toolchains``. It changes only the
     environment it is given, which for a command is its invocation and children, says what it
@@ -287,7 +287,7 @@ class ToolchainResolver:
         code, version, _ = self._capture(["node", "--version"])
         if code == 0 and version == REQUIRED_NODE_VERSION:
             return []
-        for directory in NODE_24_CANDIDATE_DIRECTORIES:
+        for directory in NODE_CANDIDATE_DIRECTORIES:
             binary = str(Path(directory) / "node")
             if not self.exists(binary):
                 continue
