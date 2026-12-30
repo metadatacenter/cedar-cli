@@ -134,6 +134,44 @@ def _prepare_frontend_volumes(reference):
         compose_project=_policy_component.STACKS['frontends'][0])
 
 
+def _prepare_infrastructure_volumes(reference):
+    if not _prepare_writable_volumes(
+            reference, _policy_component.INFRASTRUCTURE_NGINX_LOG_VOLUMES, '101:101',
+            compose_project=_policy_component.STACKS['infrastructure'][0]):
+        return False
+    # Ensure existing cedar_cert and cedar_ca volumes created before non-root infra-nginx
+    # have readable permissions for uid 101 (nginx) without making private keys world-readable.
+    for volume, script in (
+        (
+            'cedar_cert',
+            'chown -R 101:101 /volume && '
+            'find /volume -type d -exec chmod 0755 {} + && '
+            'find /volume -type f -name "*.key" -exec chmod 0600 {} + && '
+            'find /volume -type f ! -name "*.key" -exec chmod 0644 {} +',
+        ),
+        (
+            'cedar_ca',
+            'chmod 0755 /volume && '
+            'if [ -f /volume/ca.crt ]; then chmod 0644 /volume/ca.crt; fi',
+        ),
+    ):
+        inspect = _engine_component._docker_command(['volume', 'inspect', volume])
+        if inspect.returncode != 0:
+            continue
+        result = _engine_component._docker_command([
+            'run', '--rm', '--pull=never', '--user', '0:0', '--entrypoint', '/bin/sh',
+            '--volume', f'{volume}:/volume', reference,
+            '-c', script,
+        ])
+        if result.returncode != 0:
+            _output_component.console.print(
+                f'[red]❌ Could not prepare certificate volume {volume} for unprivileged nginx: '
+                f'{result.stderr.strip() or result.stdout.strip()}[/red]'
+            )
+            return False
+    return True
+
+
 def _prepare_writable_volumes(reference, volumes, owner, compose_project=None):
     sentinel = f".cedar-owner-{owner.split(':', 1)[0]}"
     for volume in volumes:

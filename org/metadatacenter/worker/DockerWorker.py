@@ -40,6 +40,10 @@ class DockerWorker(Worker):
         return _images_component._prepare_frontend_volumes(reference)
 
     @staticmethod
+    def _prepare_infrastructure_volumes(reference):
+        return _images_component._prepare_infrastructure_volumes(reference)
+
+    @staticmethod
     def _compose_containers(project_name):
         return _engine_component._compose_containers(project_name)
 

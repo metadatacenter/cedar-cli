@@ -153,6 +153,12 @@ def start_all(mode, pull='never', timeout=600, train=None):
         # Pulling is complete and the local tags have been matched to the completion record.
         # Do not give Compose a chance to resolve the tags again between verification and start.
         compose_pull = 'never'
+    if 'infrastructure' in requested_stacks:
+        infra_version = train or DockerImages.manifest(environment)[1]
+        nginx_reference = DockerImages.reference(
+            'cedar-infra-nginx', infra_version, environment)
+        if not _images_component._prepare_infrastructure_volumes(nginx_reference):
+            return 1
     if 'microservices' in requested_stacks:
         artifact_version = train or DockerImages.manifest(environment)[1]
         artifact_reference = DockerImages.reference(
@@ -260,6 +266,12 @@ def _individual_start(stack, detach=False, pull='never', train=None):
         if not _images_component._prepare_train_images(train, [stack], pull, environment):
             return 1
         pull = 'never'
+    if stack == 'infrastructure':
+        infra_version = train or DockerImages.manifest(environment)[1]
+        nginx_reference = DockerImages.reference(
+            'cedar-infra-nginx', infra_version, environment)
+        if not _images_component._prepare_infrastructure_volumes(nginx_reference):
+            return 1
     if stack == 'microservices':
         artifact_version = train or DockerImages.manifest(environment)[1]
         artifact_reference = DockerImages.reference(
@@ -283,6 +295,12 @@ def _individual_service_start(stack, service, detach=False, pull='never', train=
                 train, [stack], pull, environment, {stack: (service,)}):
             return 1
         pull = 'never'
+    if stack == 'infrastructure' and service == 'nginx':
+        infra_version = train or DockerImages.manifest(environment)[1]
+        nginx_reference = DockerImages.reference(
+            'cedar-infra-nginx', infra_version, environment)
+        if not _images_component._prepare_infrastructure_volumes(nginx_reference):
+            return 1
     if stack == 'microservices':
         artifact_version = train or DockerImages.manifest(environment)[1]
         artifact_reference = DockerImages.reference(

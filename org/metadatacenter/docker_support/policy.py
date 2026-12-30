@@ -106,6 +106,12 @@ FRONTEND_LOG_VOLUMES = (
 )
 
 
+# infra-nginx also runs as unprivileged nginx (uid 101) and writes per-vhost logs into log_nginx.
+INFRASTRUCTURE_NGINX_LOG_VOLUMES = (
+    'log_nginx',
+)
+
+
 STACKS = {
     'infrastructure': ('cedar-infrastructure', 'infrastructure services'),
     'microservices': ('cedar-microservices', 'microservices'),

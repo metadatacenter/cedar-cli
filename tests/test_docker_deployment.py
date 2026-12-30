@@ -251,6 +251,7 @@ class DockerDeploymentTest(unittest.TestCase):
 
     @patch("org.metadatacenter.docker_support.images._prepare_frontend_volumes", return_value=True)
     @patch("org.metadatacenter.docker_support.images._prepare_microservice_volumes", return_value=True)
+    @patch("org.metadatacenter.docker_support.images._prepare_infrastructure_volumes", return_value=True)
     @patch('org.metadatacenter.worker.DockerWorker.DockerImages.manifest',
            return_value=([], '2.9.3-SNAPSHOT', 'metadatacenter'))
     @patch("org.metadatacenter.docker_support.state._record_active_deployment")
@@ -261,7 +262,7 @@ class DockerDeploymentTest(unittest.TestCase):
     @patch("org.metadatacenter.docker_support.environment.mode_environment", return_value=({'MODE': 'full'}, []))
     def test_full_start_orders_all_selected_stacks(
             self, _environment, _preflight, compose, wait, _acceptance, record,
-            _manifest, prepare_microservice_volumes, prepare_frontend_volumes):
+            _manifest, prepare_infrastructure_volumes, prepare_microservice_volumes, prepare_frontend_volumes):
         self.assertEqual(0, DockerWorker.start_all(
             DockerDeploymentMode.FULL,
             pull='always',
@@ -279,6 +280,7 @@ class DockerDeploymentTest(unittest.TestCase):
             ['infrastructure', 'microservices', 'frontends'],
         ], [entry.args[0] for entry in wait.call_args_list])
         record.assert_called_once_with(DockerDeploymentMode.FULL)
+        prepare_infrastructure_volumes.assert_called_once()
         prepare_microservice_volumes.assert_called_once()
         prepare_frontend_volumes.assert_called_once()
 
@@ -470,7 +472,38 @@ class DockerDeploymentTest(unittest.TestCase):
             'chown 101:101 /volume/.cedar-owner-101; fi',
         ]), command.call_args_list)
 
+    @patch("org.metadatacenter.docker_support.engine._docker_command")
+    def test_infrastructure_nginx_and_cert_volumes_are_prepared_for_the_nginx_user(self, command):
+        command.return_value = type('Result', (), {
+            'returncode': 0, 'stdout': '', 'stderr': '',
+        })()
+        reference = 'registry.example/cedar-infra-nginx:train'
+
+        self.assertTrue(DockerWorker._prepare_infrastructure_volumes(reference))
+        self.assertIn(call([
+            'run', '--rm', '--pull=never', '--user', '0:0', '--entrypoint', '/bin/sh',
+            '--volume', 'log_nginx:/volume', reference,
+            '-c',
+            'owner=$(stat -c %u:%g /volume); '
+            'if [ "$owner" != "101:101" ] || '
+            '[ ! -e /volume/.cedar-owner-101 ]; then '
+            'chown -R 101:101 /volume && '
+            'touch /volume/.cedar-owner-101 && '
+            'chown 101:101 /volume/.cedar-owner-101; fi',
+        ]), command.call_args_list)
+        self.assertIn(call(['volume', 'inspect', 'cedar_cert']), command.call_args_list)
+        self.assertIn(call(['volume', 'inspect', 'cedar_ca']), command.call_args_list)
+        cert_runs = [
+            entry.args[0] for entry in command.call_args_list
+            if entry.args[0][:1] == ['run'] and 'cedar_cert:/volume' in entry.args[0]
+        ]
+        self.assertEqual(1, len(cert_runs))
+        self.assertIn('chown -R 101:101 /volume', cert_runs[0][-1])
+        self.assertIn('chmod 0600', cert_runs[0][-1])
+        self.assertIn('chmod 0644', cert_runs[0][-1])
+
     @patch("org.metadatacenter.docker_support.images._prepare_microservice_volumes", return_value=True)
+    @patch("org.metadatacenter.docker_support.images._prepare_infrastructure_volumes", return_value=True)
     @patch('org.metadatacenter.worker.DockerWorker.DockerImages.manifest',
            return_value=([], '2.9.3-SNAPSHOT', 'metadatacenter'))
     @patch("org.metadatacenter.docker_support.state._record_active_deployment")
@@ -481,7 +514,7 @@ class DockerDeploymentTest(unittest.TestCase):
     @patch("org.metadatacenter.docker_support.environment.mode_environment", return_value=({'MODE': 'hybrid'}, []))
     def test_hybrid_stops_docker_frontends_then_starts_only_the_backend(
             self, _environment, _preflight, compose, _wait, _acceptance, record,
-            _manifest, _prepare_volumes):
+            _manifest, _prepare_infra_volumes, _prepare_volumes):
         self.assertEqual(0, DockerWorker.start_all(DockerDeploymentMode.HYBRID))
 
         self.assertEqual([

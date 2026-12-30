@@ -120,11 +120,20 @@ echo "Copying locally generated certificates into the cedar_cert volume..."
 docker run -v cedar_cert:/data --name cedar-cert-helper busybox:1.36.0 true
 docker cp "${CEDAR_CA_HOME}/certs" cedar-cert-helper:/data
 docker rm cedar-cert-helper
+docker run --rm -v cedar_cert:/data busybox:1.36.0 sh -c '
+    chown -R 101:101 /data &&
+    find /data -type d -exec chmod 0755 {} + &&
+    find /data -type f -name "*.key" -exec chmod 0600 {} + &&
+    find /data -type f ! -name "*.key" -exec chmod 0644 {} +
+'
 
 echo "Copying CA certificate into the cedar_ca volume..."
 docker run -v cedar_ca:/data --name cedar-ca-helper busybox:1.36.0 true
 docker cp "${CEDAR_CA_HOME}/ca.crt" cedar-ca-helper:/data
 docker rm cedar-ca-helper
+docker run --rm -v cedar_ca:/data busybox:1.36.0 sh -c '
+    chmod 0755 /data && chmod 0644 /data/ca.crt
+'
 """
     ],
         title="Copy locally generated CEDAR certificates",

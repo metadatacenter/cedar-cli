@@ -148,3 +148,37 @@ def test_train_image_errors_fail_safely(monkeypatch, failure, capsys):
         assert 'failure [/red]' in ' '.join(capsys.readouterr().out.split())
     else:
         command.assert_not_called()
+
+
+def test_ordinary_stop_commands_never_delete_named_volumes(monkeypatch):
+    """Ordinary stop commands must never pass -v/--volumes or invoke volume removal."""
+    executed = []
+    monkeypatch.setattr(lifecycle._engine_component, '_docker_server_version', lambda: ('29.10.2', None))
+    monkeypatch.setattr(lifecycle._state_component, 'active_deployment', lambda: None)
+    monkeypatch.setattr(lifecycle._state_component, '_clear_active_deployment', lambda: None)
+    monkeypatch.setattr(lifecycle._environment_component, 'mode_environment', lambda mode: ({}, []))
+    monkeypatch.setattr(lifecycle, 'invocation_environment', lambda: {})
+    monkeypatch.setattr(lifecycle, 'process_environment', lambda env: env or {})
+    monkeypatch.setattr(lifecycle.Util, 'cedar_home', '/tmp/CEDAR')
+
+    def capture(commands, **kwargs):
+        executed.extend(commands)
+        return type('Out', (), {'returncode': 0})()
+
+    monkeypatch.setattr(lifecycle.Worker, 'execute_generic_shell_commands', capture)
+
+    assert lifecycle.stop_all() == 0
+    assert lifecycle.stop_infrastructure() == 0
+    assert lifecycle.stop_microservices() == 0
+    assert lifecycle.stop_frontends() == 0
+    assert lifecycle.stop_admin() == 0
+    assert lifecycle.stop_keycloak() == 0
+    assert lifecycle.stop_microservice('resource') == 0
+    assert lifecycle.stop_frontend('workspace') == 0
+
+    assert executed
+    for cmd in executed:
+        tokens = cmd.split()
+        assert '-v' not in tokens, cmd
+        assert '--volumes' not in tokens, cmd
+        assert 'volume' not in tokens, cmd

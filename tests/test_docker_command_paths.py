@@ -259,6 +259,9 @@ class DockerCommandPathsTest(unittest.TestCase):
         command = execute.call_args.args[0][0]
         self.assertIn('docker cp "${CEDAR_CA_HOME}/certs"', command)
         self.assertIn('docker cp "${CEDAR_CA_HOME}/ca.crt"', command)
+        self.assertIn('chown -R 101:101 /data', command)
+        self.assertIn('chmod 0600', command)
+        self.assertIn('chmod 0644', command)
         self.assertNotIn('cedar-docker-deploy/cedar-assets', command)
 
     @patch('org.metadatacenter.worker.DockerWorker.Worker.execute_generic_shell_commands')
