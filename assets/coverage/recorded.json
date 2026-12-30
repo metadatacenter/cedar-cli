@@ -7,7 +7,6 @@
     "cedar-artifact-server/cedar-artifact-server-application": {"lines": {"repository": 92.3, "any": 92.3}, "branches": {"repository": 83.6, "any": 83.6}},
     "cedar-bridge-server/cedar-bridge-server-application": {"lines": {"repository": 94.9, "any": 94.9}, "branches": {"repository": 84.1, "any": 84.1}},
     "cedar-bridge-server/cedar-bridge-server-core": {"lines": {"repository": 97.6, "any": 97.6}, "branches": {"repository": 85.9, "any": 85.9}},
-    "cedar-cadsr-tools": {"lines": {"repository": 91.3, "any": 91.3}, "branches": {"repository": 79.4, "any": 79.4}},
     "cedar-config-library": {"lines": {"repository": 82.9, "any": 96.6}, "branches": {"repository": 73.1, "any": 86.0}},
     "cedar-core-library": {"lines": {"repository": 79.9, "any": 93.4}, "branches": {"repository": 70.0, "any": 78.5}},
     "cedar-group-server/cedar-group-server-application": {"lines": {"repository": 93.4, "any": 93.4}, "branches": {"repository": 81.9, "any": 81.9}},

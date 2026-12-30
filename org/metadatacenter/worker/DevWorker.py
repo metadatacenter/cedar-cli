@@ -39,7 +39,7 @@ class DevWorker(Worker):
             'log/server-artifact', 'log/server-auth', 'log/server-bridge', 'log/server-group',
             'log/server-messaging', 'log/server-monitor', 'log/server-open',
             'log/server-repo', 'log/server-resource', 'log/server-terminology', 'log/server-user',
-            'log/server-worker', 'log/cadsr-tools', 'log/nginx',
+            'log/server-worker', 'log/nginx',
         ]
         for relative_path in relative_paths:
             (cedar_home / relative_path).mkdir(parents=True, exist_ok=True)

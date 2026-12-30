@@ -41,7 +41,6 @@ class ReposFactory:
         repos.add_repo(Repo("cedar-keycloak-event-listener", RepoType.JAVA, [V.POM_OWN, V.POM_PARENT]))
         repos.add_repo(Repo("cedar-microservice-libraries", RepoType.JAVA, [V.POM_OWN, V.POM_PARENT]))
         repos.add_repo(Repo("cedar-admin-tool", RepoType.JAVA, [V.POM_OWN, V.POM_PARENT]))
-        repos.add_repo(Repo("cedar-cadsr-tools", RepoType.JAVA, [V.POM_OWN, V.POM_PARENT]))
 
         # Keep a readable producer-first inventory. The scheduler derives dependency edges, and
         # every development build resolves current-source local packages. Narrow plans include
