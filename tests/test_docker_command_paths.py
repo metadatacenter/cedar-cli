@@ -120,9 +120,13 @@ class DockerCommandPathsTest(unittest.TestCase):
         with patch.object(DockerImages, '_manifest_path', return_value='/tmp/cedar-images-base.sh'):
             with patch('builtins.open', unittest.mock.mock_open(
                     read_data='export CEDAR_NPM_REGISTRY=https://nexus.example/npm-cedar\n'
+                              'export NGINX_DIGEST=sha256:' + 'a' * 64 + '\n'
                               'export CEDAR_IMAGE_PREFIX=metadatacenter\n')):
                 versions = DockerImages.server_versions({})
-        self.assertEqual({'CEDAR_NPM_REGISTRY': 'https://nexus.example/npm-cedar'}, versions)
+        self.assertEqual({
+            'CEDAR_NPM_REGISTRY': 'https://nexus.example/npm-cedar',
+            'NGINX_DIGEST': 'sha256:' + 'a' * 64,
+        }, versions)
 
     @patch("org.metadatacenter.docker_support.images._prepare_frontend_volumes", return_value=True)
     @patch('org.metadatacenter.worker.DockerWorker.DockerImages.manifest',
