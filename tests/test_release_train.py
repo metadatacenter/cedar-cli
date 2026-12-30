@@ -2065,16 +2065,13 @@ class ReleaseVersionPreparationTest(unittest.TestCase):
             self.assertEqual("2.9.3-SNAPSHOT", original_package["version"])
 
     @staticmethod
-    def prepare_with_model_library(directory, pom, *, fixtures=None):
+    def prepare_with_model_library(directory, pom):
         """Prepare one release repository beside the model library, which the release omits."""
         cedar_home = Path(directory) / "CEDAR"
-        library = "maven-repo" if fixtures is None else "cedar-artifact-library"
         sources = {
-            library: {"pom.xml": "<project><version>2.9.3-SNAPSHOT</version></project>\n"},
+            "maven-repo": {"pom.xml": "<project><version>2.9.3-SNAPSHOT</version></project>\n"},
             MODEL_LIBRARY: {CONFORMANCE_POM: pom, "package.json": '{"version": "1.0.24"}\n'},
         }
-        if fixtures is not None:
-            sources[MODEL_LIBRARY].update(fixtures)
         revisions = {}
         for repository, repository_files in sources.items():
             root = cedar_home / repository
@@ -2089,42 +2086,18 @@ class ReleaseVersionPreparationTest(unittest.TestCase):
         )
         release_workspace = Path(directory) / "attempt" / "workspace"
         workspace_preparer._clone(
-            library, revisions[library], release_workspace / library)
+            "maven-repo", revisions["maven-repo"], release_workspace / "maven-repo")
         manifest = manifest_fixture()
         manifest.update({
             "sourceRepositories": revisions,
-            "releaseRepositories": [library],
-            "mavenRepositories": [library],
+            "releaseRepositories": ["maven-repo"],
+            "mavenRepositories": ["maven-repo"],
             "frontendPreparation": {"workspace": str(release_workspace), "consumers": []},
         })
         result = ReleaseVersionPreparer(
             state, workspace_preparer=workspace_preparer,
         ).prepare(manifest)
         return result, release_workspace, Path(result["nextDevelopment"]["workspace"])
-
-    def test_both_builds_receive_only_the_train_model_library_fhir_inputs(self):
-        folder = "cedar-test-artifacts/contracts/fhir/exchange"
-        fixtures = {f"{folder}/{name}": f"{name}\n" for name in (
-            "cases.json", "manifest.json", "resolver-fixtures.json",
-        )}
-        with tempfile.TemporaryDirectory() as directory:
-            result, release, development = self.prepare_with_model_library(
-                directory, conformance_pom("2.9.3-SNAPSHOT"),
-                fixtures={**fixtures, f"{folder}/extra.json": "unused"})
-            for workspace in (release, development):
-                self.assertEqual(fixtures, {
-                    path.relative_to(workspace).as_posix(): path.read_text()
-                    for path in (workspace / folder).iterdir()
-                })
-            self.assertNotIn("cedar-test-artifacts", result["release"]["repositories"])
-
-    def test_missing_fhir_input_stops_preparation(self):
-        with tempfile.TemporaryDirectory() as directory:
-            folder = "cedar-test-artifacts/contracts/fhir/exchange"
-            fixtures = {f"{folder}/cases.json": "[]", f"{folder}/resolver-fixtures.json": "{}"}
-            with self.assertRaisesRegex(ReleaseError, r"manifest\.json"):
-                self.prepare_with_model_library(
-                    directory, conformance_pom("2.9.3-SNAPSHOT"), fixtures=fixtures)
 
     def test_next_development_advances_the_model_library_conformance_pom(self):
         """CED's conformance gate resolves the POM's two libraries from Nexus at develop's version."""

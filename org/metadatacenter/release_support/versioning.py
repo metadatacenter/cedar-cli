@@ -354,18 +354,6 @@ class ReleaseVersionPreparer:
                    for repository in release_repositories]
         checked_map(lambda clone: self._ensure_clone(*clone), clones)
 
-        if "cedar-artifact-library" in maven_repositories:
-            # Java reads these shared fixtures beside the library. The train pins their
-            # exact bytes in the TypeScript clone, which exists only in next-workspace.
-            model = next_workspace / "cedar-model-typescript-library"
-            folder = "cedar-test-artifacts/contracts/fhir/exchange"
-            for workspace in (release_workspace, next_workspace):
-                self.workspace_preparer._run([
-                    "git", "-C", str(model), "checkout-index",
-                    f"--prefix={workspace.resolve().as_posix()}/", "--",
-                    f"{folder}/manifest.json", f"{folder}/cases.json", f"{folder}/resolver-fixtures.json",
-                ])
-
         cee_allowed_by_repo: dict[str, set[str]] = {}
         for consumer in [*manifest["cee"]["consumers"], *manifest.get('componentWiring', [])]:
             cee_allowed_by_repo.setdefault(consumer["repository"], set()).update({
