@@ -58,16 +58,6 @@
     "keycloakSha256": "2668ac3b86df262d3ee1356ab90610606d2648ef7f0cce7b718d62be52e9f9cd"
   },
   "testDifferences": {
-    "large-store.mongodb": {
-      "native": "8.0.40",
-      "version": "5.0.31",
-      "reason": "Keep the existing benchmark volume readable until it is rebuilt for MongoDB 8."
-    },
-    "large-store.neo4j": {
-      "native": "5.26.35",
-      "version": "5.26.0",
-      "reason": "Keep the retained benchmark store with its original Neo4j and matching APOC until it is reloaded."
-    },
     "embedded.mongodb": {
       "native": "8.0.40",
       "packageVersion": "5.0.0",

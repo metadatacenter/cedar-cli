@@ -59,7 +59,8 @@ echo "${KEYCLOAK_SHA256}  archive" | sha256sum -c -"""
     for path in pins.OPENSEARCH_CONSUMERS:
         if path == pins.LARGE:
             files[path] = yaml.safe_dump({"services": {
-                "mongo": {"image": "mongo:5.0.31"}, "neo4j": {"image": "neo4j:5.26.0-community"},
+                "mongo": {"image": f"mongo:{lock.servers['mongodb']}"},
+                "neo4j": {"image": f"neo4j:{lock.servers['neo4j']}-community"},
                 "opensearch": {"image": image}}})
         elif path.endswith(".json"):
             files[path] = json.dumps({"profiles": {"opensearch": {"substitute": {
@@ -129,7 +130,7 @@ def test_every_docker_pin_is_exact_and_unique(tmp_path, sources, variable):
 @pytest.mark.parametrize("path,before,after", [
     *((path, "2.19.123", "2.19.122") for path in pins.OPENSEARCH_CONSUMERS),
     (pins.LARGE, "sha256:", "sha512:"),
-    (pins.LARGE, "5.0.31", "8.0.40"), (pins.LARGE, "5.26.0", "5.26.35"),
+    (pins.LARGE, "8.0.40", "5.0.31"), (pins.LARGE, "5.26.35", "5.26.0"),
     ("cedar-development/ops/runtime/cedar-opensearch.rb", "min-2.19.123", "min-2.19.0"),
     ("cedar-development/bin/util/services-osx/stopmysql.sh", "mysql@8.4", "mysql@9.0"),
     ("cedar-development/bin/util/services-osx/startmongo.sh", "@8.0", "@7.0"),
@@ -155,7 +156,7 @@ def test_one_consumer_cannot_borrow_an_exception(tmp_path, sources, path, before
     lambda d: d["dockerImages"]["differences"]["keycloak"].update(reason="  "),
     lambda d: d["dockerImages"]["differences"]["keycloak"].update(version="22"),
     lambda d: d["testDifferences"]["embedded.redis"].pop("reason"),
-    lambda d: d["testDifferences"]["large-store.mongodb"].update(native="5.0.31"),
+    lambda d: d["testDifferences"].update({"large-store.mongodb": {"native": "5.0.31", "version": "5.0.31", "reason": "Test"}}),
     lambda d: d["testDifferences"].update({"*": {}}),
     lambda d: d["testDifferences"].pop("embedded.mysql"),
     lambda d: d["dockerImages"].update(mysqlVersion="8.0.34"),
@@ -207,6 +208,13 @@ def test_cannot_hide_an_extra_pin_or_duplicate_service_in_a_known_workflow(tmp_p
 
 def test_a_large_store_can_converge_by_removing_its_exception(tmp_path, sources):
     data = json.loads(sources[pins.LOCK])
+    data["testDifferences"]["large-store.mongodb"] = {
+        "native": data["servers"]["mongodb"], "version": "5.0.31", "reason": "Temporary benchmark exception",
+    }
+    sources[pins.LOCK] = json.dumps(data)
+    sources[pins.LARGE] = sources[pins.LARGE].replace(data["servers"]["mongodb"], "5.0.31")
+    assert preflight(tmp_path, sources).check_source_contract() == []
+
     previous = data["testDifferences"].pop("large-store.mongodb")
     sources[pins.LOCK] = json.dumps(data)
     gate = preflight(tmp_path, sources)
