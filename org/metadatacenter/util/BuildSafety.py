@@ -458,7 +458,8 @@ def capture_estate_state(cedar_home: Path, roots) -> dict[Path, bytes]:
     Each checkout costs several Git commands, so only those the caller asks about are read.
     """
     result = {}
-    for candidate in sorted(cedar_home.iterdir()):
+    # The MCP servers are the only checkouts below the first level.
+    for candidate in sorted([*cedar_home.iterdir(), *cedar_home.glob('mcp/*')]):
         if candidate.resolve() not in roots or not (candidate / ".git").exists():
             continue
         result[candidate.resolve()] = tracked_state(candidate)

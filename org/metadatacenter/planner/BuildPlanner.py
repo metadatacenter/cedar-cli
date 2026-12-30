@@ -97,6 +97,20 @@ class BuildPlanner(Planner):
         )
 
     @staticmethod
+    def mcp_servers(plan: Plan):
+        """Build the Java MCP servers cloned on this host, and return those that are not.
+
+        They come after the platform, because a server whose pin names the library's development
+        version resolves the one this build has just installed. A host without a clone has no server
+        to keep fresh, so a missing one is reported rather than refused.
+        """
+        present, absent = [], []
+        for repo in GlobalContext.repos.get_java_companions():
+            (present if (Path(Util.get_wd(repo)) / 'pom.xml').is_file() else absent).append(repo)
+        plan.add_task("Build MCP servers", TaskType.BUILD, present)
+        return absent
+
+    @staticmethod
     def frontends(plan: Plan, *, verification: bool = True, reuse: bool = False):
         plan.add_task(
             "Build frontends",

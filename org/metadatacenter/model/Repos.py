@@ -25,11 +25,15 @@ class Repos:
             self.map[name] = repo
 
     def add_companion(self, repo: Repo):
-        """Register a checkout the git commands keep in step but nothing builds or releases."""
+        """Register a checkout the git commands keep in step and no train or release includes."""
         self.companions.append(repo)
 
     def get_companions(self) -> List[Repo]:
         return list(self.companions)
+
+    def get_java_companions(self) -> List[Repo]:
+        """The companions the full Java build builds after the platform."""
+        return [repo for repo in self.companions if repo.repo_type == RepoType.JAVA]
 
     def add_relation(self, relation: RepoRelation):
         self.relations.append(relation)

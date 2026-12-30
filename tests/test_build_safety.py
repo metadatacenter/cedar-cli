@@ -221,6 +221,17 @@ class BuildSafetyTest(unittest.TestCase):
                 self.assertEqual({repo.resolve(): b"state"}, capture_estate_state(root, {repo.resolve()}))
             read.assert_called_once_with(repo)
 
+    def test_a_checkout_under_mcp_is_read_like_any_other(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "mcp").mkdir()
+            server = self.repository(root / "mcp")
+            before = capture_estate_state(root, {server.resolve()})
+            self.assertEqual([server.resolve()], list(before))
+            (server / "source.txt").write_text("changed\n", encoding="utf-8")
+            self.assertEqual([server.resolve()],
+                             changed_repositories(before, capture_estate_state(root, {server.resolve()})))
+
     def test_in_place_build_refuses_a_live_runtime(self):
         with patch(
             "org.metadatacenter.util.BuildSafety.frontend_runtime_collisions",

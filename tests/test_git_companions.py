@@ -22,7 +22,11 @@ class CompanionRegistryTest(unittest.TestCase):
         self.assertEqual([f"mcp/{name}" for name in MCP_SERVERS],
                          [repo.get_fqn() for repo in self.repos.get_companions()])
 
-    def test_no_build_version_or_release_list_includes_a_companion(self):
+    def test_only_the_servers_written_in_java_join_the_java_build(self):
+        self.assertEqual(["cedar-artifact-mcp", "cedar-artifact-rest-mcp", "cedar-cee-mcp"],
+                         [repo.name for repo in self.repos.get_java_companions()])
+
+    def test_no_platform_version_or_release_list_includes_a_companion(self):
         companions = set(self.repos.get_companions())
         for listing in (self.repos.get_list_top(), self.repos.get_list_all(),
                         self.repos.get_release_all(), self.repos.get_frontends()):

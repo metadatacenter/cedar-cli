@@ -148,6 +148,69 @@ class BuildPolicyTest(unittest.TestCase):
             self.assertEqual(0, result.exit_code, result.output)
             self.assertNotIn("Check the shared corpus", [task.name for task in execute.call_args.args[0].tasks])
 
+    @staticmethod
+    def clone_mcp_servers(home, *names):
+        for name in names:
+            checkout = Path(home) / "mcp" / name
+            checkout.mkdir(parents=True)
+            (checkout / "pom.xml").write_text('<project xmlns="http://maven.apache.org/POM/4.0.0"/>')
+
+    @patch.object(build.plan_executor, "execute")
+    def test_full_java_builds_end_with_the_java_mcp_servers(self, execute):
+        servers = ["cedar-artifact-mcp", "cedar-artifact-rest-mcp", "cedar-cee-mcp"]
+        with tempfile.TemporaryDirectory() as home, patch.object(Util, "cedar_home", home):
+            self.clone_mcp_servers(home, *servers, "bioportal-term-mcp")
+            for args, skipped in ((["java"], False), (["java", "--skip-tests"], True), (["all"], False)):
+                with self.subTest(args=args):
+                    result = self.runner.invoke(build.app, args + ["--dry-run"])
+                    self.assertEqual(0, result.exit_code, result.output)
+                    self.assertNotIn("is not cloned here", result.output)
+                    plan = execute.call_args.args[0]
+                    built = [task.repo.name for task in plan.tasks if task.name == "Build MCP servers"]
+                    self.assertEqual(servers, built)
+                    names = [task.name for task in plan.tasks]
+                    self.assertLess(names.index("Build clients"), names.index("Build MCP servers"))
+                    if "Build frontends" in names:
+                        self.assertLess(names.index("Build MCP servers"), names.index("Build frontends"))
+                    for server in servers:
+                        commands = self.commands(plan, server)
+                        self.assertEqual(1, len(commands))
+                        self.assertTrue(commands[0].startswith("./mvnw clean install"), commands)
+                        self.assertNotIn("-Plibraries", commands[0])
+                        self.assertEqual(skipped, "-DskipTests" in commands[0])
+
+    @patch.object(build.plan_executor, "execute")
+    def test_an_mcp_server_not_cloned_here_is_named_and_left_out(self, execute):
+        with tempfile.TemporaryDirectory() as home, patch.object(Util, "cedar_home", home):
+            self.clone_mcp_servers(home, "cedar-artifact-rest-mcp")
+            result = self.runner.invoke(build.app, ["java", "--dry-run"])
+        self.assertEqual(0, result.exit_code, result.output)
+        self.assertEqual(["cedar-artifact-rest-mcp"], [task.repo.name for task in execute.call_args.args[0].tasks
+                                                       if task.name == "Build MCP servers"])
+        for name in ("cedar-artifact-mcp", "cedar-cee-mcp"):
+            self.assertIn(f"mcp/{name} is not cloned here", " ".join(result.output.split()))
+        self.assertNotIn("bioportal-term-mcp", result.output)
+
+    @patch.object(build.plan_executor, "execute")
+    def test_narrower_java_builds_leave_the_mcp_servers_alone(self, execute):
+        with tempfile.TemporaryDirectory() as home, patch.object(Util, "cedar_home", home):
+            self.clone_mcp_servers(home, "cedar-artifact-mcp", "cedar-artifact-rest-mcp", "cedar-cee-mcp")
+            for command in ("parent", "libraries", "project", "clients", "frontends"):
+                result = self.runner.invoke(build.app, [command, "--dry-run"])
+                self.assertEqual(0, result.exit_code, result.output)
+                self.assertNotIn("Build MCP servers", [task.name for task in execute.call_args.args[0].tasks], command)
+
+    def test_an_mcp_server_is_a_build_input_as_its_own_checkout(self):
+        from org.metadatacenter.planner.BuildPlanner import BuildPlanner
+        with tempfile.TemporaryDirectory() as directory, patch.object(Util, "cedar_home", directory):
+            home = Path(directory).resolve()
+            self.clone_mcp_servers(home, "cedar-artifact-rest-mcp")
+            plan = Plan("Build java")
+            BuildPlanner.mcp_servers(plan)
+            roots = build.build_input_roots(plan)
+            self.assertEqual({home / "cedar-cli", home / "cedar-development",
+                              home / "mcp" / "cedar-artifact-rest-mcp"}, roots)
+
     def test_the_corpus_check_fails_when_the_corpus_is_absent(self):
         import subprocess
         from org.metadatacenter.planner.BuildPlanner import BuildPlanner

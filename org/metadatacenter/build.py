@@ -94,6 +94,13 @@ def require_design_token_adoption(verify: bool, dry_run: bool, dump_plan: bool):
         raise typer.Exit(code)
 
 
+def plan_mcp_servers(plan: Plan):
+    """Add the Java MCP servers to a full Java build, and name any this host has not cloned."""
+    for repo in BuildPlanner.mcp_servers(plan):
+        console.print(f"{repo.get_fqn()} is not cloned here, so this build does not include it.",
+                      markup=False, soft_wrap=True)
+
+
 def _local_name(element):
     return element.tag.rsplit('}', 1)[-1]
 
@@ -152,14 +159,17 @@ def build_input_roots(plan):
     home = Path(Util.cedar_home).resolve()
     roots = {home / 'cedar-cli', home / 'cedar-development'}
     profiles = {}
+    companions = GlobalContext.repos.get_companions()
     def visit(task):
         repo = getattr(task, 'repo', None)
         if repo is not None:
-            while getattr(repo, 'parent_repo', None) is not None:
+            # A companion's parent is only the directory that holds it, so the companion is the checkout.
+            while getattr(repo, 'parent_repo', None) is not None and repo not in companions:
                 repo = repo.parent_repo
-            roots.add(home / repo.name)
+            checkout = home / (repo.get_fqn() if repo in companions else repo.name)
+            roots.add(checkout)
             active = (getattr(task, 'parameters', None) or {}).get('maven_profiles', ())
-            profiles.setdefault((home / repo.name).resolve(), set()).update(active)
+            profiles.setdefault(checkout.resolve(), set()).update(active)
         for child in task.tasks:
             visit(child)
     visit(plan)
@@ -359,6 +369,7 @@ def java(dry_run: bool = typer.Option(False, help="Dry run"),
          dump_plan: bool = typer.Option(False, help="Dump plan"),
          tests: bool = typer.Option(
              True, "--tests/--skip-tests", help=JAVA_TESTS_OPTION_HELP)):
+    """Build every Java repository in dependency order, then the Java MCP servers cloned here."""
     configure_java_tests(tests)
     require_integration_tags(tests, dry_run, dump_plan)
     GlobalContext.mark_global_task_type(TaskType.BUILD)
@@ -372,6 +383,7 @@ def java(dry_run: bool = typer.Option(False, help="Dry run"),
         console.print(str(error), markup=False, soft_wrap=True)
         raise typer.Exit(1) from error
     BuildPlanner.clients(plan)
+    plan_mcp_servers(plan)
     execute_java_build(plan, dry_run, dump_plan, coverage_gate=True)
 
 
@@ -534,6 +546,7 @@ def build_all(dry_run: bool = typer.Option(False, help="Dry run"),
         console.print(str(error), markup=False, soft_wrap=True)
         raise typer.Exit(1) from error
     BuildPlanner.clients(plan)
+    plan_mcp_servers(plan)
     BuildPlanner.frontends(plan, verification=tests)
     selection = execute_java_build(plan, dry_run, dump_plan, coverage_gate=True)
     if tests and not dry_run and not dump_plan:
