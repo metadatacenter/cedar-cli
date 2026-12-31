@@ -92,6 +92,10 @@ def definitions(repo):
 
 def includes(path, kind, repository):
     parts = Path(path).parts
+    # CEE's build-integration.mjs fingerprints both trees in full. Even a spec-only
+    # edit makes the old dist/integration manifest fail the prebuilt package check.
+    if repository == 'cedar-embeddable-editor' and kind in {'build', 'package'} and path.startswith(('src/', 'scripts/')):
+        return True
     if any(p in {'.github', 'docs'} for p in parts) or Path(path).name in {'AGENTS.md', 'CLAUDE.md', 'GEMINI.md'}:
         return False
     # READMEs can be shipped and executed as package examples, so packaging keeps them.
@@ -104,7 +108,7 @@ def includes(path, kind, repository):
     source_spec = path.startswith('src/') and bool(re.search(r'\.(spec|test)\.[cm]?[jt]sx?$', path))
     if kind == 'browser' and source_spec:
         return False
-    if kind == 'build' and repository in {'cedar-workspace', 'cedar-embeddable-editor'} and source_spec:
+    if kind == 'build' and repository == 'cedar-workspace' and source_spec:
         return False
     # CEE's domain harness and browser fixtures can be imported by unit tests. Keep them;
     # excluding an entire harness directory would incorrectly hide those dependencies.

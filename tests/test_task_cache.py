@@ -431,6 +431,12 @@ class InputBoundariesTest(unittest.TestCase):
                 self.assertFalse(reactor_tasks.includes('browser/tests/menu.spec.ts', kind, repository))
             self.assertTrue(reactor_tasks.includes('browser/tests/menu.spec.ts', 'browser', repository))
 
+    def test_editor_integration_manifest_fingerprints_all_source_and_scripts(self):
+        for kind in ['build', 'package']:
+            for path in ['src/menu.spec.ts', 'src/app/docs/examples.ts', 'scripts/README.md']:
+                self.assertTrue(reactor_tasks.includes(path, kind, 'cedar-embeddable-editor'), (path, kind))
+        self.assertFalse(reactor_tasks.includes('src/menu.spec.ts', 'browser', 'cedar-embeddable-editor'))
+
     def test_shipped_readme_and_ced_build_provenance_keep_their_inputs(self):
         self.assertTrue(reactor_tasks.includes('README.md', 'package', 'cedar-embeddable-designer'))
         self.assertTrue(reactor_tasks.includes('src/menu.spec.ts', 'package', 'cedar-embeddable-designer'))
