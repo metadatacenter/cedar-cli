@@ -15,8 +15,8 @@ from rich.console import Console
 
 from org.metadatacenter import github_rules
 from org.metadatacenter.github_rules import (
-    FORCE_PUSH, PULL_REQUEST, RESTRICTION, GithubRulesError, push_obstacles, read_main_rulesets,
-    ruleset_gaps,
+    FORCE_PUSH, PULL_REQUEST, RESTRICTION, GithubRulesError, protection_obstacles, push_obstacles,
+    read_main_protection, read_main_rulesets, ruleset_gaps,
 )
 from org.metadatacenter.release_support.lifecycle import RELEASE_STAGES
 from org.metadatacenter.release_support.planning import ReleasePlanner
@@ -43,9 +43,11 @@ SHARED_ACCOUNT = {"remote": "https://github.com/metadatacenter/cedar-a.git",
 
 
 class GitHub:
-    """Answers `gh api` for one repository whose main the given rulesets cover."""
+    """Answers `gh api` for one repository whose main the given rulesets and classic protection cover."""
 
-    def __init__(self, *rulesets, failures=None):
+    def __init__(self, *rulesets, failures=None, protection=None, admin=True):
+        self.protection = protection
+        self.admin = admin
         self.rulesets = {number: ruleset for number, ruleset in enumerate(rulesets, start=11)}
         self.failures = failures or {}
         self.routes = []
@@ -62,6 +64,16 @@ class GitHub:
                 return subprocess.CompletedProcess(command, 1, "", stderr)
         if match := re.search(r"/rulesets/(\d+)$", route):
             body = self.detail(int(match[1]))
+        elif route == "user":
+            body = {"login": "Operator"}
+        elif re.fullmatch(r"repos/metadatacenter/[\w-]+", route):
+            body = {"permissions": {"admin": self.admin}} if self.admin is not None else {}
+        elif route.endswith("/branches/main/protection"):
+            body = self.protection
+        elif re.fullmatch(r"repos/metadatacenter/[\w-]+/branches/main", route):
+            # GitHub reports a branch that only rulesets cover as protected, with this flag false.
+            body = {"name": "main", "protected": bool(self.protection or self.rulesets),
+                    "protection": {"enabled": self.protection is not None}}
         else:
             page = int(re.fullmatch(
                 r"repos/metadatacenter/[\w-]+/rules/branches/main\?per_page=100&page=(\d+)", route)[1])
@@ -154,7 +166,7 @@ def test_rules_past_the_first_page_are_read():
 
 
 def obstacles(*rulesets, app_id=None):
-    return [(each.refuses, each.ruleset.name) for each in push_obstacles(read(*rulesets), app_id)]
+    return [(each.refuses, each.name) for each in push_obstacles(read(*rulesets), app_id)]
 
 
 @pytest.mark.parametrize("rule", ["creation", "deletion", "non_fast_forward", "copilot_code_review"])
@@ -217,6 +229,130 @@ def test_every_ruleset_has_to_admit_the_push():
                      ruleset("pull_request", name="Second", caller="never")) == [(True, "Second")]
 
 
+# Classic branch protection
+
+
+ON, OFF = {"enabled": True}, {"enabled": False}
+CHECKS = {"strict": True, "contexts": ["build"], "checks": [{"context": "build", "app_id": None}]}
+NOBODY = {"users": [], "teams": [], "apps": []}
+
+
+def protection(enforced=True, **settings):
+    """GitHub's answer for a protected branch, which returns the settings that are off as disabled."""
+    return {"url": "https://api.github.com/", "enforce_admins": {"url": "", "enabled": enforced},
+            "required_signatures": {"url": "", "enabled": False}, "required_linear_history": OFF,
+            "allow_force_pushes": OFF, "allow_deletions": OFF, "block_creations": OFF,
+            "required_conversation_resolution": OFF, "lock_branch": OFF, "allow_fork_syncing": OFF, **settings}
+
+
+def read_protection(settings, **kwargs):
+    return read_main_protection("cedar-a", runner=GitHub(protection=settings, **kwargs), delays=())
+
+
+def classic(settings, app_id=None, caller_pushes=True, **kwargs):
+    return [(each.refuses, each.detail) for each in protection_obstacles(
+        read_protection(settings, **kwargs), app_id, caller_pushes=caller_pushes)]
+
+
+def verdicts(settings, **kwargs):
+    return [refuses for refuses, _detail in classic(settings, **kwargs)]
+
+
+def test_a_branch_that_only_rulesets_cover_has_no_classic_protection():
+    github = GitHub(ruleset("update"))
+
+    assert read_main_protection("cedar-a", runner=github, delays=()) is None
+    assert protection_obstacles(None) == []
+    assert github.routes == ["repos/metadatacenter/cedar-a/branches/main"]
+
+
+@pytest.mark.parametrize("part", ["branches/main", "branches/main/protection", "user"])
+def test_protection_github_does_not_show_is_never_an_absence_of_it(part):
+    with pytest.raises(GithubRulesError) as raised:
+        read_protection(protection(), failures={part: "gh: Not Found (HTTP 404)"})
+
+    assert str(raised.value).endswith("gh: Not Found (HTTP 404)")
+
+
+@pytest.mark.parametrize("body", ["[]", "{}", '{"protection": {}}', '{"protection": {"enabled": "yes"}}'])
+def test_a_branch_answer_in_another_shape_is_unknown(body):
+    with pytest.raises(GithubRulesError, match="does not say"):
+        read_main_protection("cedar-a", delays=(), runner=lambda command, **_kwargs:
+                             subprocess.CompletedProcess(command, 0, body, ""))
+
+
+@pytest.mark.parametrize("settings", [
+    {}, {"allow_force_pushes": ON, "allow_deletions": ON, "block_creations": ON, "allow_fork_syncing": ON},
+    # GitHub applies no status-check requirement that names no check.
+    {"required_status_checks": {"strict": True, "contexts": [], "checks": []}},
+    {"required_pull_request_reviews": None}])
+def test_a_setting_a_fast_forward_satisfies_is_no_obstacle(settings):
+    assert classic(protection(**settings)) == []
+
+
+REFUSED = {"required_signatures": ON, "required_linear_history": ON, "lock_branch": ON,
+           "required_status_checks": CHECKS, "required_pull_request_reviews": {"required_approving_review_count": 0}}
+
+
+@pytest.mark.parametrize("name", REFUSED)
+@pytest.mark.parametrize("app_id", [None, APP])
+def test_a_setting_the_release_cannot_satisfy_refuses_it(name, app_id):
+    [(refuses, detail)] = classic(protection(**{name: REFUSED[name]}), app_id=app_id)
+
+    assert refuses and detail.startswith(f"classic branch protection ({name}): ")
+
+
+@pytest.mark.parametrize("name", ["required_conversation_resolution", "a_setting_added_later"])
+def test_a_setting_whose_effect_on_a_push_is_undocumented_is_unknown(name):
+    assert verdicts(protection(**{name: ON})) == [False]
+
+
+@pytest.mark.parametrize("admin, expected", [(True, []), (False, [True]), (None, [False])])
+def test_an_administrator_is_exempt_unless_the_protection_includes_administrators(admin, expected):
+    settings = {"required_signatures": ON, "restrictions": NOBODY}
+
+    assert verdicts(protection(enforced=False, **settings), admin=admin) == expected
+    assert verdicts(protection(**settings), admin=admin) == [True]
+    # The app is no administrator, whoever asks.
+    assert verdicts(protection(enforced=False, **settings), admin=admin, app_id=APP) == [True]
+
+
+def test_whether_an_administrator_can_push_to_a_locked_branch_is_unknown():
+    assert verdicts(protection(enforced=False, lock_branch=ON)) == [False]
+
+
+@pytest.mark.parametrize("actors, operator, by_app", [
+    ({**NOBODY, "users": [{"login": "operator"}]}, [], [True]),
+    ({**NOBODY, "apps": [{"id": APP}]}, [True], []),
+    ({**NOBODY, "teams": [{"slug": "release"}]}, [False], [True]),
+    (NOBODY, [True], [True]),
+])
+def test_a_list_of_accounts_admits_only_those_it_names(actors, operator, by_app):
+    for settings in ({"restrictions": actors},
+                     {"required_pull_request_reviews": {"bypass_pull_request_allowances": actors}}):
+        assert verdicts(protection(**settings), admin=False) == operator
+        assert verdicts(protection(**settings), app_id=APP) == by_app
+
+
+def test_a_list_that_leaves_out_an_administrator_is_unknown():
+    assert verdicts(protection(restrictions=NOBODY)) == [False]
+
+
+def test_a_list_exempts_an_account_from_its_own_setting_alone():
+    [(refuses, detail)] = classic(
+        protection(restrictions={**NOBODY, "apps": [{"id": APP}]}, required_signatures=ON), app_id=APP)
+
+    assert refuses and "(required_signatures)" in detail
+
+
+def test_the_operators_exemption_decides_nothing_when_git_may_push_as_another_account():
+    settings = protection(enforced=False, required_signatures=ON)
+
+    [(refuses, detail)] = classic(settings, caller_pushes=False)
+    assert not refuses and "another account" in detail
+    assert verdicts(settings, app_id=APP, caller_pushes=False) == [True]
+
+
 # The preflight
 
 
@@ -246,6 +382,24 @@ def test_the_preflight_refuses_a_ruleset_without_the_release_app():
     assert finding.fatal
     assert "cedar-a would refuse the release's push to main" in finding.message
     assert '"Release only" (update)' in finding.message and str(APP) in finding.message
+
+
+def test_the_preflight_refuses_classic_branch_protection_beside_rulesets_that_admit_the_push():
+    github = GitHub(ruleset(*RESTRICTING, actors=[app()]), protection=protection(required_signatures=ON))
+
+    [finding] = preflight(github, "cedar-a", app_id=APP)
+
+    assert finding.fatal
+    assert "cedar-a would refuse the release's push to main: classic branch protection" in finding.message
+    assert "https://github.com/metadatacenter/cedar-a/settings/branches" in finding.remedy
+
+
+def test_the_preflight_stops_when_classic_branch_protection_is_hidden():
+    [finding] = preflight(
+        GitHub(protection=protection(), failures={"/protection": "gh: Not Found (HTTP 404)"}), "cedar-a")
+
+    assert finding.fatal
+    assert "could not be determined: main has classic branch protection" in finding.message
 
 
 def test_the_preflight_passes_the_rulesets_a_release_expects():

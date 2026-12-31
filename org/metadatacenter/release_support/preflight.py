@@ -17,7 +17,9 @@ from org.metadatacenter.github_ci import (
 from org.metadatacenter.github_rules import (
     RELEASE_APP_ID,
     GithubRulesError,
+    protection_obstacles,
     push_obstacles,
+    read_main_protection,
     read_main_rulesets,
 )
 from org.metadatacenter.npm_policy import (
@@ -722,10 +724,11 @@ class ReleasePreflight:
                 return []
             if self._main_already_pushed(repository):
                 return []
+            reading = {"runner": self.command_runner, "environment": self.environment,
+                       "sleeper": self.ci_sleeper, "delays": self.ci_delays}
             try:
-                rulesets = read_main_rulesets(
-                    repository, runner=self.command_runner, environment=self.environment,
-                    sleeper=self.ci_sleeper, delays=self.ci_delays)
+                rulesets = read_main_rulesets(repository, **reading)
+                protection = read_main_protection(repository, **reading)
             except GithubRulesError as error:
                 return [PreflightFinding(
                     "main-rules", "fail",
@@ -733,16 +736,17 @@ class ReleasePreflight:
                     f"determined: {error}",
                     "check gh auth status and gh api rate_limit, then retry",
                 )]
-            obstacles = push_obstacles(
-                rulesets, RELEASE_APP_ID,
-                caller_pushes=bool(rulesets) and self._git_pushes_as_gh(repository))
+            caller_pushes = bool(rulesets or protection) and self._git_pushes_as_gh(repository)
+            obstacles = [
+                *push_obstacles(rulesets, RELEASE_APP_ID, caller_pushes=caller_pushes),
+                *protection_obstacles(protection, RELEASE_APP_ID, caller_pushes=caller_pushes)]
             return [PreflightFinding(
                 "main-rules", "fail",
                 f"{repository} would refuse the release's push to main: {obstacle.detail}"
                 if obstacle.refuses else
                 f"{repository}: whether GitHub's rules allow the push to main could not be "
                 f"determined: {obstacle.detail}",
-                f"read https://github.com/metadatacenter/{repository}/rules/{obstacle.ruleset.identifier} "
+                f"read https://github.com/metadatacenter/{repository}/{obstacle.page} "
                 "and RELEASE-RUNBOOK.md, GitHub's Rules for main",
             ) for obstacle in obstacles]
         return self._repository_findings(probe)

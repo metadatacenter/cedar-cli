@@ -1,9 +1,10 @@
 """GitHub's rules for `main`: whether they refuse a release's push, and which rulesets are missing.
 
 `git push --dry-run` sends no ref update, so GitHub never evaluates its rules against one. The rules
-in force on a branch have to be read from the REST API instead. GitHub returns a ruleset's bypass
-actors only to an account that can edit the ruleset, so an answer can be hidden. A hidden answer and
-a failed request are reported as unknown, never as an absence of rules.
+in force on a branch have to be read from the REST API instead. They come from rulesets and from classic
+branch protection, which GitHub answers separately. GitHub returns a ruleset's bypass actors only to an
+account that can edit the ruleset, so an answer can be hidden. A hidden answer and a failed request are
+reported as unknown, never as an absence of rules.
 """
 
 from __future__ import annotations
@@ -34,6 +35,18 @@ PERMITTING_RULES = frozenset({"creation", "deletion", "non_fast_forward", "copil
 REFUSING_RULES = frozenset({
     "update", "pull_request", "merge_queue", "required_deployments", "required_linear_history",
     "required_signatures", "required_status_checks", "workflows",
+})
+
+# The same division for classic branch protection, by the keys of GitHub's answer. The permitting ones
+# include the keys that only describe the answer. `required_conversation_resolution` is in neither set,
+# because GitHub documents its effect on a merge and not on a push.
+PERMITTING_SETTINGS = frozenset({
+    "allow_deletions", "allow_force_pushes", "allow_fork_syncing", "block_creations", "enforce_admins",
+    "enabled", "name", "protection_url", "url",
+})
+REFUSING_SETTINGS = frozenset({
+    "lock_branch", "required_linear_history", "required_pull_request_reviews", "required_signatures",
+    "required_status_checks", "restrictions",
 })
 
 # A `pull_request` bypass admits a merged pull request and refuses a direct push.
@@ -71,10 +84,22 @@ class Ruleset:
 
 
 @dataclass(frozen=True)
-class PushObstacle:
-    """A ruleset that refuses the release's push to main, or may refuse it."""
+class BranchProtection:
+    """The classic branch protection in force on main."""
 
-    ruleset: Ruleset
+    settings: dict
+    # The account that asked, and whether it administers the repository. None when GitHub did not say.
+    caller: str | None
+    caller_administers: bool | None
+
+
+@dataclass(frozen=True)
+class PushObstacle:
+    """A ruleset or a classic branch protection that refuses the release's push to main, or may refuse it."""
+
+    name: str
+    # Where GitHub shows it, below the repository's own address.
+    page: str
     refuses: bool
     detail: str
 
@@ -88,6 +113,21 @@ class RulesetGap:
     detail: str
 
 
+def _fetcher(runner, environment, sleeper, delays):
+    """A reader of GitHub API routes that raises GithubRulesError when GitHub does not answer."""
+    def fetch(route):
+        try:
+            return _gh_api_json(
+                route, runner=runner, environment=environment, sleeper=sleeper, delays=delays)
+        except GithubCIProbeError as error:
+            detail = str(error).removeprefix(f"{route}: ")
+            if "rate limit" in detail.lower():
+                # GitHub's own sentence carries the caller's address and account.
+                detail = "GitHub's API rate limit is reached; a signed-in account has a higher one"
+            raise GithubRulesError(detail) from error
+    return fetch
+
+
 def read_main_rulesets(
     repository: str,
     *,
@@ -98,21 +138,11 @@ def read_main_rulesets(
 ) -> list[Ruleset]:
     """The rulesets in force on a repository's main, or GithubRulesError when GitHub does not say."""
     base = f"repos/{ORGANIZATION}/{repository}"
-
-    def fetch(route):
-        try:
-            return _gh_api_json(
-                f"{base}/{route}", runner=runner, environment=environment, sleeper=sleeper, delays=delays)
-        except GithubCIProbeError as error:
-            detail = str(error).removeprefix(f"{base}/{route}: ")
-            if "rate limit" in detail.lower():
-                # GitHub's own sentence carries the caller's address and account.
-                detail = "GitHub's API rate limit is reached; a signed-in account has a higher one"
-            raise GithubRulesError(detail) from error
+    fetch = _fetcher(runner, environment, sleeper, delays)
 
     in_force: dict[int, list[dict]] = {}
     for page in range(1, 101):
-        batch = fetch(f"rules/branches/main?per_page=100&page={page}")
+        batch = fetch(f"{base}/rules/branches/main?per_page=100&page={page}")
         if not isinstance(batch, list):
             raise GithubRulesError("GitHub's rules for main are not a list")
         for rule in batch:
@@ -127,7 +157,7 @@ def read_main_rulesets(
 
     rulesets = []
     for identifier, rules in in_force.items():
-        detail = fetch(f"rulesets/{identifier}")
+        detail = fetch(f"{base}/rulesets/{identifier}")
         if not isinstance(detail, dict) or detail.get("id") != identifier:
             raise GithubRulesError(f"GitHub did not return ruleset {identifier}")
         actors = detail.get("bypass_actors")
@@ -140,6 +170,46 @@ def read_main_rulesets(
             None if actors is None else tuple(actors),
             bypass if bypass in CALLER_BYPASS_ANSWERS else None))
     return rulesets
+
+
+def read_main_protection(
+    repository: str,
+    *,
+    runner=None,
+    environment=None,
+    sleeper: Callable[[float], None] = time.sleep,
+    delays: tuple[float, ...] = (1, 2, 4),
+) -> BranchProtection | None:
+    """Main's classic branch protection, None when it has none, or GithubRulesError when GitHub does not say.
+
+    The branch says whether it has classic protection to any account that can read the repository, and
+    `protection.enabled` stays false for a branch that only rulesets cover. The settings need more access.
+    """
+    base = f"repos/{ORGANIZATION}/{repository}"
+    fetch = _fetcher(runner, environment, sleeper, delays)
+
+    branch = fetch(f"{base}/branches/main")
+    protection = branch.get("protection") if isinstance(branch, dict) else None
+    enabled = protection.get("enabled") if isinstance(protection, dict) else None
+    if type(enabled) is not bool:
+        raise GithubRulesError("GitHub does not say whether main has classic branch protection")
+    if not enabled:
+        return None
+    try:
+        settings = fetch(f"{base}/branches/main/protection")
+    except GithubRulesError as error:
+        raise GithubRulesError(
+            f"main has classic branch protection, and GitHub did not return its settings: {error}") from error
+    if not isinstance(settings, dict):
+        raise GithubRulesError("the settings of main's classic branch protection are unreadable")
+    account = fetch("user")
+    details = fetch(base)
+    permissions = details.get("permissions") if isinstance(details, dict) else None
+    administers = permissions.get("admin") if isinstance(permissions, dict) else None
+    login = account.get("login") if isinstance(account, dict) else None
+    return BranchProtection(
+        settings, login if isinstance(login, str) else None,
+        administers if type(administers) is bool else None)
 
 
 def push_obstacles(
@@ -163,8 +233,90 @@ def push_obstacles(
         refuses = bypasses is False and bool(binding & REFUSING_RULES)
         if bypasses is False and not refuses:
             why = f"{why}, and whether these rules refuse the release's commit is unknown until it is pushed"
-        obstacles.append(PushObstacle(ruleset, refuses, f'ruleset "{ruleset.name}" ({rules}): {why}'))
+        obstacles.append(PushObstacle(
+            ruleset.name, f"rules/{ruleset.identifier}", refuses, f'ruleset "{ruleset.name}" ({rules}): {why}'))
     return obstacles
+
+
+def protection_obstacles(
+    protection: BranchProtection | None, app_id: int | None = None, *, caller_pushes: bool = True,
+) -> list[PushObstacle]:
+    """The classic branch protection that refuses a release's push to main, or may refuse it.
+
+    Each setting exempts its own list of accounts, so each is judged alone, and one that admits the
+    release's identity is no obstacle. GitHub's answer has no key for required deployments.
+    """
+    if protection is None:
+        return []
+    refused: dict[str, str] = {}
+    unknown: dict[str, str] = {}
+    for name, value in sorted(protection.settings.items()):
+        if name in PERMITTING_SETTINGS or not _in_force(name, value):
+            continue
+        admits, why = _setting_admits(protection, name, app_id, caller_pushes)
+        if not admits:
+            (refused if admits is False else unknown)[name] = why
+    judged = refused or unknown
+    if not judged:
+        return []
+    return [PushObstacle(
+        "classic branch protection", "settings/branches", bool(refused),
+        f"classic branch protection ({', '.join(judged)}): {'; '.join(dict.fromkeys(judged.values()))}")]
+
+
+def _in_force(name: str, value) -> bool:
+    """Whether a setting is on. GitHub leaves some out when they are off and returns others disabled."""
+    if not isinstance(value, dict):
+        return bool(value)
+    if name == "required_status_checks":
+        return bool(value.get("contexts") or value.get("checks"))
+    return value.get("enabled") is not False
+
+
+def _setting_admits(
+    protection: BranchProtection, name: str, app_id: int | None, caller_pushes: bool,
+) -> tuple[bool | None, str]:
+    """Whether one setting lets the release's identity push its commit, or None when that is unknown."""
+    if app_id is None and not caller_pushes:
+        return None, "git may push as another account than the one signed in to gh"
+    administers = protection.caller_administers if app_id is None else False
+    enforced = protection.settings.get("enforce_admins")
+    if not (isinstance(enforced, dict) and enforced.get("enabled") is False):
+        exempt = False
+    elif administers is None:
+        return None, "GitHub does not say whether the signed-in account administers the repository"
+    else:
+        exempt = administers
+    if exempt:
+        if name == "lock_branch":
+            return None, "GitHub does not document whether an administrator can push to a locked branch"
+        return True, ""
+    actor = "the signed-in account" if app_id is None else f"the release app {app_id}"
+    setting = protection.settings[name]
+    if name in ("restrictions", "required_pull_request_reviews"):
+        actors = setting if name == "restrictions" else setting.get("bypass_pull_request_allowances")
+        listed = _lists_release(actors, protection.caller, app_id)
+        if listed:
+            return True, ""
+        if listed is None:
+            return None, f"a team it lists may include {actor}"
+        if name == "restrictions" and administers is not False:
+            return None, "GitHub's documentation is unclear on whether its list of accounts binds an administrator"
+    if name in REFUSING_SETTINGS:
+        return False, f"{actor} is not exempt from it"
+    return None, "whether it refuses the release's commit is unknown until it is pushed"
+
+
+def _lists_release(actors, caller: str | None, app_id: int | None) -> bool | None:
+    """Whether a setting's users, teams and apps include the release's identity. None when a team may."""
+    if not isinstance(actors, dict):
+        return False
+    if app_id is not None:
+        return any(app.get("id") == app_id for app in actors.get("apps") or [])
+    if caller is not None and any(
+            str(user.get("login")).lower() == caller.lower() for user in actors.get("users") or []):
+        return True
+    return None if actors.get("teams") else False
 
 
 def _release_bypasses(
