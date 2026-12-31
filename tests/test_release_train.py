@@ -4839,7 +4839,7 @@ class ReleasePreflightTest(unittest.TestCase):
 
         self.assertEqual(1, len(findings))
         self.assertIn("Protected branch", findings[0].message)
-        self.assertIn("branch protection", findings[0].remedy)
+        self.assertIn("write access", findings[0].remedy)
 
     def test_push_permission_asks_about_main_and_the_release_tag(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -5669,7 +5669,7 @@ class ReleasePreflightTest(unittest.TestCase):
             "check_profile", "check_disk_space",
             "check_npm_configuration",
             "check_nexus_authorization", "check_npm_authorization",
-            "check_push_permission", "check_target_version_unused",
+            "check_push_permission", "check_main_rules", "check_target_version_unused",
             "check_target_artifacts_unused", "check_remote_survey",
         }
         with patch.multiple(preflight, **{name: check(name) for name in names}):

@@ -3,6 +3,7 @@ from __future__ import annotations
 from rich.markup import escape
 from rich.table import Column, Table
 from rich.text import Text
+from org.metadatacenter.github_rules import NO_RULESET
 from org.metadatacenter.train_support import contracts as _contracts_component
 from org.metadatacenter.train_support import output as _output_component
 from org.metadatacenter.train_support import policy as _policy_component
@@ -143,6 +144,46 @@ def report_main_ahead(show_all=False):
         _output_component.console.print(
             '[red]A release would replace this content. Port it to develop, then build a '
             'train from that source.[/red]')
-        return 1
-    _output_component.console.print('[green]No repository carries content on main alone.[/green]')
-    return 0
+    else:
+        _output_component.console.print('[green]No repository carries content on main alone.[/green]')
+    report_main_rulesets([verdict.repository for verdict in verdicts], show_all=show_all)
+    return 1 if unmerged else 0
+
+
+def report_main_rulesets(repositories, show_all=False):
+    """Say which repositories lack a ruleset that should protect main.
+
+        This informs and never fails, because the rulesets are still being introduced. Repositories
+        with neither ruleset are named together, and the table explains each of the others.
+        """
+    answers = _survey_component.main_ruleset_survey(repositories)
+    if not answers:
+        return
+    neither = [a for a in answers
+               if len(a.gaps) == 2 and all(gap.detail == NO_RULESET for gap in a.gaps)]
+    unknown = [a for a in answers if a.error or any(not gap.missing for gap in a.gaps)]
+    both = [a for a in answers if not a.error and not a.gaps]
+    judged = [a for a in answers if not a.error and (show_all or a not in neither and a not in both)]
+    if judged:
+        table = Table(
+            Column('Repository', no_wrap=True),
+            Column('Finding', overflow='fold'),
+            title='Rulesets protecting main',
+        )
+        for answer in judged:
+            lines = [f'{gap.ruleset}: {"missing" if gap.missing else "could not be determined"} ({gap.detail})'
+                     for gap in answer.gaps] or ['both in force']
+            table.add_row(answer.repository, Text(
+                '\n'.join(lines), style='green' if answer in both else 'yellow'))
+        _output_component.console.print(table)
+    named = {} if show_all or not neither else {'Neither ruleset for main exists in': neither}
+    for answer in answers:
+        if answer.error:
+            named.setdefault(f'Could not be determined ({answer.error})', []).append(answer)
+    for heading, group in named.items():
+        _output_component.console.print(Text(
+            f'{heading}: ' + ', '.join(answer.repository for answer in group), style='yellow'))
+    _output_component.console.print(
+        f'Rulesets protecting main: {len(both)} of {len(answers)} repositories have both, '
+        f'{len(answers) - len(both) - len(unknown)} lack one or both, '
+        f'{len(unknown)} could not be determined')

@@ -2,6 +2,7 @@
 from __future__ import annotations
 from org.metadatacenter.util.InvocationContext import invocation_environment
 from dataclasses import dataclass
+from org.metadatacenter import github_rules
 from org.metadatacenter.github_ci import (
     GREEN_CONCLUSIONS,
     GithubCIProbeError,
@@ -392,5 +393,31 @@ def main_ahead_survey(repositories=None):
     # Each repository costs one fetch, and forty in series take most of a minute.
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(copy_context().run, divergence, repository)
+                   for repository in repositories]
+        return [future.result() for future in futures]
+
+
+@dataclass(frozen=True)
+class MainRulesets:
+    """One repository's answer to which of its rulesets for main are missing."""
+
+    repository: str
+    gaps: tuple
+    error: str = ''
+
+
+def main_ruleset_survey(repositories):
+    """One answer per repository on the rulesets that should protect its main."""
+    def answer(repository):
+        try:
+            rulesets = github_rules.read_main_rulesets(
+                repository, environment=invocation_environment())
+        except github_rules.GithubRulesError as error:
+            return MainRulesets(repository, (), str(error))
+        return MainRulesets(repository, tuple(
+            github_rules.ruleset_gaps(repository, rulesets, github_rules.RELEASE_APP_ID)))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(copy_context().run, answer, repository)
                    for repository in repositories]
         return [future.result() for future in futures]

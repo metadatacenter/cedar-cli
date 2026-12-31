@@ -126,7 +126,11 @@ def main(
         show_all: bool = typer.Option(
             False, "--all",
             help="List every repository, not only those whose main is ahead of develop.")):
-    """Check whether any repository's main carries commits develop does not."""
+    """Check whether any repository's main carries commits develop does not.
+
+    Also reports the repositories whose main lacks a GitHub ruleset that should protect it. A missing
+    ruleset, or one GitHub does not let this account read, does not fail the check.
+    """
     exit_on_failure(BuildTrainWorker.report_main_ahead(show_all=show_all))
 
 

@@ -44,6 +44,17 @@ def no_cross_repository_contract_reads(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_main_ruleset_reads(monkeypatch):
+    """Answer the ruleset survey with no repositories unless a test supplies its own.
+
+    `check main` reads GitHub's rules for every repository it covers, so its tests would otherwise
+    depend on the network.
+    """
+    monkeypatch.setattr("org.metadatacenter.train_support.survey.main_ruleset_survey",
+                        lambda _repositories: [])
+
+
+@pytest.fixture(autouse=True)
 def no_github_job_reads(monkeypatch):
     """Answer GitHub's job listing as unreadable unless a test supplies its own runner.
 

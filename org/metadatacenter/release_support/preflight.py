@@ -14,6 +14,12 @@ from org.metadatacenter.github_ci import (
     run_url,
     unanswered_workflows,
 )
+from org.metadatacenter.github_rules import (
+    RELEASE_APP_ID,
+    GithubRulesError,
+    push_obstacles,
+    read_main_rulesets,
+)
 from org.metadatacenter.npm_policy import (
     npm_user_config_findings,
     unreviewed_install_scripts,
@@ -215,6 +221,7 @@ class ReleasePreflight:
         "check_npm_authorization",
         "check_npm_configuration",
         "check_push_permission",
+        "check_main_rules",
         "check_target_version_unused",
         "check_target_artifacts_unused",
         "check_develop_is_green",
@@ -330,7 +337,7 @@ class ReleasePreflight:
             checks.extend([
                 "check_working_trees", "check_git_identity",
                 "check_nexus_authorization", "check_npm_authorization",
-                "check_push_permission", "check_target_version_unused",
+                "check_push_permission", "check_main_rules", "check_target_version_unused",
                 "check_target_artifacts_unused", "check_source_contract",
                 "check_develop_is_green", "check_smoke_gate", "check_components",
                 "check_generated_version_files", "check_license_files",
@@ -339,20 +346,20 @@ class ReleasePreflight:
         elif stage == "local-refs":
             checks.extend([
                 "check_git_identity", "check_nexus_authorization",
-                "check_npm_authorization", "check_push_permission",
+                "check_npm_authorization", "check_push_permission", "check_main_rules",
                 "check_target_version_unused", "check_target_artifacts_unused",
                 "check_remote_survey",
             ])
         elif stage == "snapshots":
             checks.extend([
                 "check_nexus_authorization", "check_npm_authorization",
-                "check_push_permission", "check_target_version_unused",
+                "check_push_permission", "check_main_rules", "check_target_version_unused",
                 "check_target_artifacts_unused", "check_remote_survey",
             ])
         elif stage == "remotes":
             checks.extend([
                 "check_nexus_authorization", "check_npm_authorization",
-                "check_push_permission", "check_target_artifacts_unused",
+                "check_push_permission", "check_main_rules", "check_target_artifacts_unused",
             ])
         elif stage == "artifacts":
             checks.extend(["check_nexus_authorization", "check_npm_authorization"])
@@ -648,12 +655,13 @@ class ReleasePreflight:
         ]
 
     def check_push_permission(self) -> list[PreflightFinding]:
-        """Ask each remote whether the release's own writes would be accepted.
+        """Ask each remote whether this account may write the refs a release writes.
 
         A release writes main and a tag in every repository it releases, and develop in each
-        repository it only advances. A branch protection rule or a lapsed token refuses those
-        at remote integration, after the build phase has already run, so the question is
-        asked here with a push that transmits nothing.
+        repository it only advances. A lapsed token or missing write access refuses those at
+        remote integration, after the build phase has already run, so the question is asked here
+        with a push that transmits nothing. GitHub evaluates no rule against such a push.
+        `check_main_rules` reads the rules for main.
         """
         version = self.manifest.get("releaseVersion")
         next_version = self.manifest.get("nextDevelopmentVersion")
@@ -693,11 +701,88 @@ class ReleasePreflight:
                 findings.append(PreflightFinding(
                     "push", "fail",
                     f"{repository} refuses one or more release ref writes: {detail}",
-                    "grant push access or adjust branch protection for main, develop, release/*, "
-                    "and tags",
+                    "sign in to GitHub again, or grant this account write access to the repository",
                 ))
             return findings
         return self._repository_findings(probe, [*self.repositories, *development_only])
+
+    def check_main_rules(self) -> list[PreflightFinding]:
+        """Refuse a repository whose rules for main would refuse the release's push.
+
+        GitHub applies its rules only to a real push, which a release makes after its builds. An
+        answer that GitHub hides or fails to give also stops the release. Such a repository could
+        still refuse the push. A main that an interrupted integration already pushed needs no answer.
+        """
+        completed = self.manifest.get("remoteIntegration", {}).get("completedTasks", {})
+
+        def probe(repository):
+            if isinstance(completed, dict) and repository in completed:
+                return []
+            if not self.manifest.get("sourceRepositories", {}).get(repository):
+                return []
+            if self._main_already_pushed(repository):
+                return []
+            try:
+                rulesets = read_main_rulesets(
+                    repository, runner=self.command_runner, environment=self.environment,
+                    sleeper=self.ci_sleeper, delays=self.ci_delays)
+            except GithubRulesError as error:
+                return [PreflightFinding(
+                    "main-rules", "fail",
+                    f"{repository}: whether GitHub's rules allow the push to main could not be "
+                    f"determined: {error}",
+                    "check gh auth status and gh api rate_limit, then retry",
+                )]
+            obstacles = push_obstacles(
+                rulesets, RELEASE_APP_ID,
+                caller_pushes=bool(rulesets) and self._git_pushes_as_gh(repository))
+            return [PreflightFinding(
+                "main-rules", "fail",
+                f"{repository} would refuse the release's push to main: {obstacle.detail}"
+                if obstacle.refuses else
+                f"{repository}: whether GitHub's rules allow the push to main could not be "
+                f"determined: {obstacle.detail}",
+                f"read https://github.com/metadatacenter/{repository}/rules/{obstacle.ruleset.identifier} "
+                "and RELEASE-RUNBOOK.md, GitHub's Rules for main",
+            ) for obstacle in obstacles]
+        return self._repository_findings(probe)
+
+    def _git_pushes_as_gh(self, repository: str) -> bool:
+        """Whether git takes its GitHub credentials from the account signed in to gh.
+
+        Git asks each configured helper in turn and an empty value drops the ones before it, so gh has
+        to be the only helper left. The remote is the one the integration pushes to.
+        """
+        root = str(self._root(repository))
+        code, url, _ = self._capture(["git", "-C", root, "remote", "get-url", "origin"])
+        if code != 0 or not url.startswith("https://github.com/"):
+            return False
+        code, configured, _ = self._capture([
+            "git", "-C", root, "config", "--get-regexp", r"^credential\.(.*\.)?helper$"])
+        helpers = []
+        for line in configured.splitlines() if code == 0 else []:
+            key, _, helper = line.partition(" ")
+            if not re.fullmatch(r"credential\.(https://github\.com(/.*)?\.)?helper", key):
+                continue
+            helpers = [*helpers, helper] if helper else []
+        return len(helpers) == 1 and helpers[0].endswith("gh auth git-credential")
+
+    def _main_already_pushed(self, repository: str) -> bool:
+        """Whether an interrupted integration already moved main to this release's commit."""
+        workspace = next((
+            record.get("workspace")
+            for record in self.manifest.get("localRefs", {}).get("completedTasks", {}).values()
+            if record.get("repository") == repository and record.get("variant") == "release"), None)
+        if not workspace:
+            return False
+        code, prepared, _ = self._capture([
+            "git", "-C", str(Path(workspace) / repository), "rev-parse", "--verify", "--quiet",
+            f"refs/heads/cedar-release/integrate-main-{self.manifest.get('releaseVersion')}"])
+        if code != 0 or not prepared:
+            return False
+        code, remote, _ = self._capture([
+            "git", "-C", str(self._root(repository)), "ls-remote", "origin", "refs/heads/main"], timeout=60)
+        return code == 0 and remote.split("\t")[0] == prepared
 
     def check_target_version_unused(self) -> list[PreflightFinding]:
         version = self.manifest.get("releaseVersion")
