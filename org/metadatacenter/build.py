@@ -387,6 +387,35 @@ def java(dry_run: bool = typer.Option(False, help="Dry run"),
     execute_java_build(plan, dry_run, dump_plan, coverage_gate=True)
 
 
+@app.command("java-clients")
+def java_clients(repo: list[str] = typer.Option(None, "--repo", help="Client path under CEDAR_HOME. Repeat to select several."),
+                 dry_run: bool = typer.Option(False, "--dry-run", help="Show the Maven commands.")):
+    """Verify standalone Java clients with the local platform version without editing their POMs."""
+    from org.metadatacenter.java_clients import clients, platform_version
+    from org.metadatacenter.model.PlanTask import PlanTask
+    from org.metadatacenter.model.Repo import Repo
+    from org.metadatacenter.model.RepoType import RepoType
+    from org.metadatacenter.taskfactory.BuildShellTaskFactory import BuildShellTaskFactory
+
+    home = Path(Util.cedar_home)
+    try:
+        version = platform_version(home)
+        selected = clients(home, repo)
+        if not selected:
+            raise ValueError("No Java client checkouts found.")
+    except (OSError, ValueError, ElementTree.ParseError) as error:
+        console.print(str(error), markup=False)
+        raise typer.Exit(1) from error
+    plan = Plan("Verify Java clients")
+    for client in selected:
+        task = PlanTask("Verify Java client", TaskType.SHELL, Repo(client.name, RepoType.JAVA, []))
+        mvn = './mvnw' if (client.pom.parent / 'mvnw').is_file() else 'mvn'
+        command = BuildShellTaskFactory.maven_command(goal='verify', executable=mvn)
+        task.command_list = [f'{command} -Dcedar.version={version}']
+        plan.add_task_as_task_no_expand(task)
+    execute_build(plan, dry_run, False)
+
+
 @app.command("frontends")
 def frontends(dry_run: bool = typer.Option(False, help="Dry run"),
               dump_plan: bool = typer.Option(False, help="Dump plan"),

@@ -1,7 +1,9 @@
 from pathlib import Path
 import shlex
 
+from org.metadatacenter.java_clients import CLIENTS, platform_version
 from org.metadatacenter.util.InvocationContext import current_context
+from org.metadatacenter.util.Util import Util
 from org.metadatacenter.model.PlanTask import PlanTask
 from org.metadatacenter.model.Repo import Repo
 from org.metadatacenter.model.TaskType import TaskType
@@ -13,10 +15,10 @@ class BuildShellTaskFactory:
         super().__init__()
 
     @staticmethod
-    def maven_command():
+    def maven_command(repo: Repo | None = None, *, goal='install', executable='./mvnw'):
         context = current_context()
         threads = context.settings.maven_threads
-        command = './mvnw clean install' + (f' -T {threads}' if threads > 1 else '')
+        command = f'{executable} clean {goal}' + (f' -T {threads}' if threads > 1 else '')
         # Scope the override to local installs. CI, train and publication commands
         # supply their own settings and must not inherit a workstation's choice.
         settings = context.environment.get('CEDAR_MAVEN_BUILD_SETTINGS')
@@ -24,18 +26,22 @@ class BuildShellTaskFactory:
             if not Path(settings).is_absolute() or not Path(settings).is_file():
                 raise ValueError('CEDAR_MAVEN_BUILD_SETTINGS must name an existing absolute settings file')
             command += ' --settings ' + shlex.quote(settings)
+        if repo is not None and repo.get_fqn() in CLIENTS:
+            home = Path(Util.cedar_home)
+            if (home / 'cedar-parent/pom.xml').is_file():
+                command += f' -Dcedar.version={platform_version(home)}'
         return command
 
     @classmethod
     def maven_clean_install(cls, repo: Repo) -> PlanTask:
         task = PlanTask("Maven clean install", TaskType.SHELL, repo)
-        task.command_list = [cls.maven_command()]
+        task.command_list = [cls.maven_command(repo)]
         return task
 
     @classmethod
     def maven_clean_install_skip_tests(cls, repo: Repo) -> PlanTask:
         task = PlanTask("Maven clean install skip tests", TaskType.SHELL, repo)
-        task.command_list = [cls.maven_command() + ' -DskipTests']
+        task.command_list = [cls.maven_command(repo) + ' -DskipTests']
         return task
 
     @classmethod

@@ -21,6 +21,7 @@ from org.metadatacenter.taskexecutor.ShellTaskExecutor import ShellTaskExecutor
 from org.metadatacenter.taskfactory.BuildShellTaskFactory import BuildShellTaskFactory
 from org.metadatacenter.util.GlobalContext import GlobalContext
 from org.metadatacenter.util.Util import Util
+from org.metadatacenter.java_clients import platform_version
 
 
 class BuildPolicyTest(unittest.TestCase):
@@ -103,13 +104,17 @@ class BuildPolicyTest(unittest.TestCase):
             self.assertEqual(0, result.exit_code, result.output)
             self.assertEqual(jobs, current_context().settings.build_jobs)
             self.assertEqual(threads, current_context().settings.maven_threads)
-            maven_commands = [command for command in self.commands(execute.call_args.args[0])
-                              if command.startswith("./mvnw clean install")]
-            self.assertTrue(maven_commands)
-            expected = f"./mvnw clean install -T {threads}" if threads > 1 else "./mvnw clean install"
-            # The full build takes the libraries into cedar-project's reactor through a profile.
-            self.assertTrue(all(command.replace(" -Plibraries", "") == expected for command in maven_commands),
-                            (cpus, args, maven_commands))
+            plan = execute.call_args.args[0]
+            commands = [(task.repo.name, command) for task in plan.tasks for command in self.commands(task)
+                        if command.startswith("./mvnw clean install")]
+            self.assertTrue(commands)
+            home = Path(Util.cedar_home)
+            base = f"./mvnw clean install -T {threads}" if threads > 1 else "./mvnw clean install"
+            for name, command in commands:
+                expected = base
+                if name in ("cedar-artifact-mcp", "cedar-cee-mcp") and (home / "cedar-parent/pom.xml").is_file():
+                    expected += f" -Dcedar.version={platform_version(home)}"
+                self.assertEqual(expected, command.replace(" -Plibraries", ""), (cpus, args, name))
 
     @patch.object(build.plan_executor, "execute")
     def test_java_build_can_explicitly_skip_tests(self, execute):

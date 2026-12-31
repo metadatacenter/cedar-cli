@@ -1,12 +1,14 @@
 import json
 import os
 from pathlib import Path
+from xml.etree import ElementTree
 
 from jsonpath_ng import parse
 from lxml import etree
 from rich.console import Console
 from rich.table import Table, Column
 
+from org.metadatacenter.java_clients import differences
 from org.metadatacenter.model.RepoRelation import RepoRelation
 from org.metadatacenter.model.RepoRelationType import RepoRelationType
 from org.metadatacenter.model.RepoType import RepoType
@@ -54,8 +56,20 @@ class VersionWorker(Worker):
         for line in stale_mcp_pins:
             console.print(f'[red]{line}[/red]')
         if stale_mcp_pins:
-            console.print("Move each pin to the platform's release, which the deployed server validates with.")
+            console.print("Use cedarcli check java-clients --apply with a current cedar-parent checkout.")
             return 1
+        home = Path(Util.cedar_home)
+        if (home / 'cedar-parent/pom.xml').is_file():
+            try:
+                drift = differences(home)
+            except (OSError, ValueError, ElementTree.ParseError) as error:
+                console.print(str(error), markup=False)
+                return 1
+            if drift:
+                for line in drift:
+                    console.print(line, markup=False)
+                console.print("Run cedarcli check java-clients --apply to align the client dependencies.")
+                return 1
         # An interactive run judges the estate, so a clone nobody pulled is not its verdict. A gate
         # judges this workspace, where an unpulled clone means the answer was read from the wrong
         # source, so --strict makes that fatal too.

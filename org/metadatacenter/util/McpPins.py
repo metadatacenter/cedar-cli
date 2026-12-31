@@ -1,7 +1,7 @@
 """Whether the MCP servers validate with an artifact library at least as new as the platform's release.
 
-The MCP servers under `$CEDAR_HOME/mcp` build after the platform, outside its Maven reactor, and pin
-cedar-artifact-library by a version of their own choosing. A pin older than the platform's
+The MCP servers under `$CEDAR_HOME/mcp` build after the platform, outside its Maven reactor.
+The shared client check enforces exact alignment. A pin older than the platform's
 last release validates against rules the deployed server no longer applies: with 2.9.31,
 `validate_schema_artifact` calls valid a field that 2.9.35 and later refuse. The platform's last
 release is the newest `release-<version>` tag in cedar-parent.

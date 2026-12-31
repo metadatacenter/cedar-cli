@@ -28,6 +28,27 @@ def versions(
     exit_on_failure(version_worker.check_versions(by_file=by_file, strict=strict))
 
 
+@app.command("java-clients")
+def java_clients(apply: bool = typer.Option(False, "--apply", help="Update only the client cedar.version properties.")):
+    """Compare the standalone adapters and Java MCP library pins with the checked-out cedar-parent."""
+    from pathlib import Path
+    from xml.etree import ElementTree
+    from org.metadatacenter.java_clients import clients, differences, platform_version
+    from org.metadatacenter.util.Util import Util
+    home = Path(Util.cedar_home)
+    try:
+        rows = differences(home, apply=apply)
+        typer.echo(f"{len(clients(home))} Java clients, platform {platform_version(home)}")
+    except (OSError, ValueError, ElementTree.ParseError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from error
+    for row in rows:
+        typer.echo(row)
+    if rows and not apply:
+        typer.echo("Run cedarcli check java-clients --apply to update these POMs.")
+        raise typer.Exit(1)
+
+
 @app.command("ci-env")
 def ci_env(
         apply: bool = typer.Option(
