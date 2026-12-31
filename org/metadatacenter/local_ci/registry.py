@@ -106,7 +106,7 @@ class Registry:
     def branch(self, repository: str) -> str:
         """The branch whose pushes local CI answers for: develop, unless the entry names another.
 
-        The MCP servers under mcp/ develop on main.
+        The MCP servers under mcp/ develop on main, except cedar-cee-mcp.
         """
         return str((self.entry(repository) or {}).get("branch") or "develop")
 
