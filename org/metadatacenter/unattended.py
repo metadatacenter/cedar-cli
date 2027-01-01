@@ -4,13 +4,15 @@ Nobody is at hand to repair a red head, push a stray commit or sign in again in 
 the night, and each of those stopped or nearly stopped the overnight 3.0.5 release. These checks
 ask beforehand. They refuse only what the run cannot get past by itself: a red head, a
 cross-repository contract that has not checked the current heads, local work the run would not
-see or would trip over, and missing credentials. CI still running and a smoke
+see or would trip over, a train configuration the train would refuse, such as a stale npm lock
+baseline, and missing credentials. CI still running and a smoke
 record that does not cover the current heads are reported but tolerated, because the run waits
 for CI and runs its own smoke.
 """
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,7 +155,27 @@ def smoke_findings(cedar_home) -> list[Finding]:
     return [Finding("note", "no passing whole-stack smoke run covers the current heads; the run must make one")]
 
 
-def unattended_findings(cedar_home, *, npm: bool, survey=None, contracts=None,
+def configuration_findings(validate=None) -> list[Finding]:
+    """What the train's own validator refuses in its committed configuration.
+
+    The train binds reviewed advisory counts to each npm lock, so a lock that moved since its
+    review stops the train until someone reviews it again. The validator reads the checkouts.
+    """
+    if validate is None:
+        from org.metadatacenter.train_support.preflight import _local_configuration_preflight as validate
+    try:
+        validate()
+    except ValueError as error:
+        # Which locks moved is the finding; their digests are in the configuration and the locks.
+        message = re.sub(r"; expected audit baseline [0-9a-f]{64}, found [0-9a-f]{64}", "", str(error))
+        if "npm dependency graph changed" in message:
+            message += ("\nReview and refresh stale baselines with cedarcli publish baselines --refresh, then "
+                        "commit ops/build/frontend-train.json in cedar-development.")
+        return [Finding("fail", message)]
+    return []
+
+
+def unattended_findings(cedar_home, *, npm: bool, survey=None, contracts=None, configuration=None,
                         runner=subprocess.run, environment=None) -> list[Finding]:
     if survey is None:
         from org.metadatacenter.train_support.survey import source_ci_survey as survey
@@ -162,6 +184,7 @@ def unattended_findings(cedar_home, *, npm: bool, survey=None, contracts=None,
     environment = dict(invocation_environment() if environment is None else environment)
     findings = git_findings(cedar_home, repositories(cedar_home), runner=runner, environment=environment)
     findings += credential_findings(npm=npm, runner=runner, environment=environment)
+    findings += configuration_findings(configuration)
     findings += ci_findings(survey())
     findings += contract_findings(contracts())
     findings += smoke_findings(cedar_home)

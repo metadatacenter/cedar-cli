@@ -86,6 +86,33 @@ def test_contracts_that_have_not_checked_the_heads_refuse_and_running_ones_are_w
     assert findings[2].message.endswith("(https://example/2)")
 
 
+def test_a_configuration_the_train_refuses_is_settled_beforehand():
+    def refuse(message):
+        def validate():
+            raise ValueError(message)
+        return validate
+    assert unattended.configuration_findings(lambda: None) == []
+    stale, = unattended.configuration_findings(refuse(
+        "local train configuration preflight failed: npm dependency graph changed for cedar-x:package-lock.json; "
+        f"expected audit baseline {'a' * 64}, found {'b' * 64}. Review npm audit"))
+    assert stale.severity == "fail"
+    assert "cedar-x:package-lock.json. Review npm audit" in stale.message
+    assert "cedarcli publish baselines --refresh" in stale.message
+    other, = unattended.configuration_findings(refuse("local train configuration preflight failed: no frontends"))
+    assert (other.severity, other.message) == ("fail", "local train configuration preflight failed: no frontends")
+
+
+def test_the_configuration_check_is_part_of_the_survey(home, monkeypatch):
+    monkeypatch.setattr(unattended, "repositories", lambda _home: ["cedar-a"])
+    monkeypatch.setattr(unattended, "credential_findings", lambda **_: [])
+    monkeypatch.setattr(unattended, "smoke_findings", lambda _home: [])
+    def validate():
+        raise ValueError("stale")
+    findings = unattended.unattended_findings(
+        home, npm=False, survey=lambda: [], contracts=lambda: [], configuration=validate)
+    assert [(f.severity, f.message) for f in findings] == [("fail", "stale")]
+
+
 def test_missing_credentials_refuse(tmp_path):
     def runner(command, **kwargs):
         if command[0] == "gh":

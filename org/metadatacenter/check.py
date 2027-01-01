@@ -181,10 +181,10 @@ def unattended(
     """Check what an unattended run, such as an overnight train and release, needs before it starts.
 
     Refuses a red head, a cross-repository contract (such as the estate-wide Error Prone run) that
-    has not checked the current heads, uncommitted or unpushed work, a checkout off develop, and
-    missing GitHub,
-    Nexus or (with --npm) npmjs credentials. CI still running and a missing smoke record are
-    reported but tolerated, because the run waits for CI and runs its own smoke.
+    has not checked the current heads, uncommitted or unpushed work, a checkout off develop, a
+    stale npm lock baseline or other train configuration the train would refuse, and missing
+    GitHub, Nexus or (with --npm) npmjs credentials. CI still running and a missing smoke record
+    are reported but tolerated, because the run waits for CI and runs its own smoke.
     """
     from rich.console import Console
     from org.metadatacenter.unattended import unattended_findings
