@@ -10,7 +10,7 @@ import re
 import subprocess
 import tarfile
 
-from org.metadatacenter.component_pins import CONFIG, PICKER_PRODUCER, STANDALONE_PICKER, workspace_consumers
+from org.metadatacenter.component_pins import CONFIG, workspace_consumers
 from org.metadatacenter.reactor_evidence import source_identity
 
 TOKEN_PACKAGE = '@org.metadatacenter/cedar-design-tokens'
@@ -112,14 +112,7 @@ def inspect_runtime(home, repos=None):
                     result['errors'].append(f'{manifest.relative_to(home)}: cannot be read: {error}')
                     continue
                 if any(TOKEN_PACKAGE in section for section in sections):
-                    name = str(manifest.parent.relative_to(home))
-                    # The picker now ships in the value-constraint designer. An old standalone
-                    # checkout still declares tokens. Require evidence for the actual producer
-                    # while leaving explicitly selected checks and older builds intact.
-                    if (name == STANDALONE_PICKER and package.get('name') == name
-                            and name not in records):
-                        name = PICKER_PRODUCER
-                    selected_repos.add(name)
+                    selected_repos.add(str(manifest.parent.relative_to(home)))
         seen = set()
         for name, entry in sorted(records.items()):
             path = Path(name)

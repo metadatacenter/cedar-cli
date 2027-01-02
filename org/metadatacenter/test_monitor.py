@@ -64,7 +64,7 @@ def stamp(path):
 def category(repo):
     if any(s in repo for s in ('cli', 'development', 'design-tokens')):
         return 'CLI & tooling'
-    if any(s in repo for s in ('editor', 'designer', 'workspace', 'openview', 'term-picker', 'typescript', 'frontend', 'monitoring', 'bridging', 'component-demo')):
+    if any(s in repo for s in ('editor', 'designer', 'workspace', 'openview', 'typescript', 'frontend', 'monitoring', 'bridging', 'component-demo')):
         return 'Frontend'
     return 'Backend'
 

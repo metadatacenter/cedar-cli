@@ -95,25 +95,6 @@ class TokenRuntimeTest(unittest.TestCase):
         self.assertEqual('invalid', report['state'])
         self.assertIn('cedar-workspace', report['errors'][0])
 
-    def test_retired_standalone_picker_requires_current_evidence_for_its_successor(self):
-        retired = 'cedar-embeddable-term-picker'
-        owner = 'cedar-embeddable-value-constraint-designer'
-        (self.home / retired).mkdir()
-        manifest = self.home / retired / 'package.json'
-        manifest.write_text(json.dumps({'name': retired, 'dependencies': {TOKEN_PACKAGE: '1.0.0'}}))
-        self.assertIn(owner, inspect_runtime(self.home)['errors'][0])
-        subprocess.run(['git', 'clone', '-q', str(self.repo), str(self.home / owner)], check=True)
-        self.record['repositories'][owner] = {
-            'source': source_identity(self.home / owner),
-            'dependencies': [{'dependency': TOKEN_PACKAGE, 'sha256': self.digest}]}
-        self.select()
-        self.assertEqual('current', inspect_runtime(self.home)['state'])
-        self.assertIn(retired, inspect_runtime(self.home, [retired])['errors'][0])
-        (self.home / owner / 'recipe.scss').write_text('a { color: green; }')
-        self.assertEqual('stale', inspect_runtime(self.home)['state'])
-        manifest.write_text(json.dumps({'name': 'another-host', 'dependencies': {TOKEN_PACKAGE: '1.0.0'}}))
-        self.assertIn(retired, inspect_runtime(self.home)['errors'][0])
-
     def test_a_manifest_nobody_can_read_is_named_and_hides_no_other_finding(self):
         for name, content in (('cedar-broken', '{'), ('cedar-list', '[]'), ('cedar-null', '{"dependencies": null}'),
                               ('cedar-workspace', json.dumps({'dependencies': {TOKEN_PACKAGE: '1.0.0'}}))):
