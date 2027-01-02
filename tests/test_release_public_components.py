@@ -163,6 +163,35 @@ class ComponentPromotionTest(unittest.TestCase):
         self.assertIn("integration-manifest.json:derived bundle bytes and sha256",
                       proof["allowedMetadataChanges"])
 
+    def test_design_tokens_copyright_year_rollover_in_component_licenses_is_provenance(self):
+        models = {DEV_MODEL: model_tarball(DEV_MODEL), PUBLIC_MODEL: model_tarball(PUBLIC_MODEL)}
+        dev_licenses = (
+            b'Package: @org.metadatacenter/cedar-design-tokens\n'
+            b'License: "BSD-2-Clause"\n\n'
+            b'Copyright (c) 2027, The Board of Trustees of Leland Stanford Junior University\n'
+            b'All rights reserved.\n'
+        )
+        public_licenses = dev_licenses.replace(b"2027", b"2026")
+        dev, public = self.pair(
+            CEVCD,
+            dev_kwargs={"integration": (b"export const x = 1;", runtimes(DEV_MODEL)),
+                        "extra_files": {"integration-licenses.txt": dev_licenses}},
+            public_kwargs={"integration": (b"export const x = 1;", runtimes(PUBLIC_MODEL)),
+                           "extra_files": {"integration-licenses.txt": public_licenses}},
+        )
+        proof = self.compare(CEVCD, dev, public, models)
+        self.assertIn("integration-licenses.txt:cedar-design-tokens copyright year",
+                      proof["allowedMetadataChanges"])
+        bad_dev, bad_public = self.pair(
+            CEVCD,
+            dev_kwargs={"integration": (b"export const x = 1;", runtimes(DEV_MODEL)),
+                        "extra_files": {"integration-licenses.txt": dev_licenses}},
+            public_kwargs={"integration": (b"export const x = 1;", runtimes(PUBLIC_MODEL)),
+                           "extra_files": {"integration-licenses.txt": public_licenses.replace(b"All rights reserved.", b"Changed.")}},
+        )
+        with self.assertRaisesRegex(ReleaseError, "integration-licenses.txt"):
+            self.compare(CEVCD, bad_dev, bad_public, models)
+
     def test_a_public_changelog_without_its_release_entry_is_refused(self):
         dev, public = self.pair(CEVCD, public_kwargs={"changelog": COMPONENT_CHANGELOG})
         with self.assertRaisesRegex(ReleaseError, "exactly one dated CHANGELOG.md entry for 0.1.0"):

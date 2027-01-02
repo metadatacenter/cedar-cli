@@ -115,6 +115,31 @@ class IntegrationPromotionTest(unittest.TestCase):
             with self.subTest(before=before, after=after), self.assertRaisesRegex(ReleaseError, 'integration-licenses.txt'):
                 self.compare(dev_licenses=before, public_licenses=after)
 
+    def test_design_tokens_copyright_year_rollover_is_provenance(self):
+        stanza = (
+            b'Package: @org.metadatacenter/cedar-design-tokens\n'
+            b'License: "BSD-2-Clause"\n\n'
+            b'Copyright (c) 2027, The Board of Trustees of Leland Stanford Junior University\n'
+            b'All rights reserved.\n'
+        )
+        dev = stanza + b'---\nPackage: @org.metadatacenter/cedar-model-typescript-library\nLicense: "BSD-2-Clause"\n'
+        public = (
+            stanza.replace(b'2027', b'2026')
+            + b'---\nPackage: cedar-model-typescript-library\nLicense: "BSD-2-Clause"\n'
+        )
+        proof = self.compare(dev_licenses=dev, public_licenses=public)
+        self.assertIn('integration-licenses.txt:verified model package identity', proof['allowedMetadataChanges'])
+        self.assertIn('integration-licenses.txt:cedar-design-tokens copyright year', proof['allowedMetadataChanges'])
+        for bad_dev, bad_public in (
+            (stanza, stanza.replace(b'2027', b'2026').replace(b'All rights reserved.', b'Modified terms.')),
+            (stanza.replace(b'cedar-design-tokens', b'other-pkg'),
+             stanza.replace(b'cedar-design-tokens', b'other-pkg').replace(b'2027', b'2026')),
+            (stanza + stanza, stanza.replace(b'2027', b'2026') + stanza.replace(b'2027', b'2026')),
+            (stanza, stanza.replace(b'2027', b'2026-2027')),
+        ):
+            with self.subTest(bad_dev=bad_dev[:40]), self.assertRaisesRegex(ReleaseError, 'integration-licenses.txt'):
+                self.compare(dev_licenses=bad_dev, public_licenses=bad_public)
+
     def test_identity_normalization_keeps_code(self):
         dev = _model_runtime_fingerprints(model_tarball(DEV_MODEL), DEV_MODEL)
         public = _model_runtime_fingerprints(model_tarball(PUBLIC_MODEL), PUBLIC_MODEL)

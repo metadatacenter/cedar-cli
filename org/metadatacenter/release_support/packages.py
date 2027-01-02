@@ -187,6 +187,43 @@ def _normalize_license_identity(normalized_dev: dict, normalized_public: dict) -
     return False
 
 
+_DESIGN_TOKENS_COPYRIGHT_RE = re.compile(
+    rb'(^Package: @org\.metadatacenter/cedar-design-tokens\n'
+    rb'License: "BSD-2-Clause"\n\n'
+    rb'Copyright \(c\) )(\d{4})(, The Board of Trustees of Leland Stanford Junior University\n)',
+    re.MULTILINE,
+)
+
+
+def _normalize_design_tokens_copyright(normalized_dev: dict, normalized_public: dict) -> bool:
+    """Normalize only a copyright-year rollover in @org.metadatacenter/cedar-design-tokens.
+
+    The build train wires the captured cedar-design-tokens head, while a public component
+    package keeps its locked pin. When cedar-design-tokens rolls its copyright year without
+    changing any compiled CSS/JS output, only that four-digit year differs inside
+    integration-licenses.txt. Every compiled bundle byte and every other license line remain
+    compared unchanged.
+    """
+    notice = "integration-licenses.txt"
+    dev_content = normalized_dev.get(notice, b"")
+    public_content = normalized_public.get(notice, b"")
+    if dev_content == public_content:
+        return False
+    dev_matches = list(_DESIGN_TOKENS_COPYRIGHT_RE.finditer(dev_content))
+    public_matches = list(_DESIGN_TOKENS_COPYRIGHT_RE.finditer(public_content))
+    if len(dev_matches) != 1 or len(public_matches) != 1:
+        return False
+    dev_match, public_match = dev_matches[0], public_matches[0]
+    if dev_match.group(2) == public_match.group(2):
+        return False
+    normalized_dev[notice] = (
+        dev_content[:dev_match.start(2)]
+        + public_match.group(2)
+        + dev_content[dev_match.end(2):]
+    )
+    return True
+
+
 def _read_package_json(identity: str, files: dict[str, bytes], name: str) -> dict:
     try:
         value = json.loads(files[name])
@@ -565,6 +602,8 @@ def compare_cee_packages(
     )
     license_identity_changed = bool(integration_manifests) and _normalize_license_identity(
         normalized_dev, normalized_public)
+    design_tokens_copyright_changed = bool(integration_manifests) and _normalize_design_tokens_copyright(
+        normalized_dev, normalized_public)
     minified_renames = 0
     # The normalizations each bundle needed, by bundle name; a bundle identical in both packages
     # needed none.
@@ -659,6 +698,8 @@ def compare_cee_packages(
     bundle_changes = []
     if license_identity_changed:
         bundle_changes.append("integration-licenses.txt:verified model package identity")
+    if design_tokens_copyright_changed:
+        bundle_changes.append("integration-licenses.txt:cedar-design-tokens copyright year")
     for bundle_name, manifest_name in pairs:
         applied = applied_by_bundle.get(bundle_name, [])
         bundle_changes.extend(
@@ -789,6 +830,8 @@ def compare_component_packages(
         dev_files, public_files, public_version, model_runtime_loader, label=label)
     if integration and _normalize_license_identity(normalized_dev, normalized_public):
         changes.append("integration-licenses.txt:verified model package identity")
+    if integration and _normalize_design_tokens_copyright(normalized_dev, normalized_public):
+        changes.append("integration-licenses.txt:cedar-design-tokens copyright year")
 
     renames = 0
     proven = {}
