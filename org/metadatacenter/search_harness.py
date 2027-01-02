@@ -44,5 +44,10 @@ def run_search(*, plan=False, check=False, validate=False, live=False,
         command.append(f"--report={report.resolve()}")
     # A live run writes artifacts to the stack and a maintenance run stops its worker, so neither can
     # share the stack with a build, a smoke or a restart.
-    with local_stack(home) if live else contextlib.nullcontext():
+    with local_stack(home) if live else contextlib.nullcontext() as lock_fd:
+        # The maintenance runner calls back into cedarcli to stop and restore the worker.
+        # Give just that runner the existing lock, without opening a gap for other callers.
+        if live and maintenance:
+            environment["CEDAR_SEARCH_LOCK_FD"] = str(lock_fd)
+            return subprocess.run(command, cwd=root, env=environment, pass_fds=(lock_fd,)).returncode
         return subprocess.run(command, cwd=root, env=environment).returncode

@@ -40,17 +40,30 @@ class LocalStackBusy(RuntimeError):
 
 
 @contextmanager
-def local_stack(cedar_home, report=print, *, wait=True):
-    """Hold the local stack, waiting for another process that holds it."""
+def local_stack(cedar_home, report=print, *, wait=True, inherited_fd=None):
+    """Hold the local stack and lend the caller its descriptor for the duration of the hold."""
     path = Path(cedar_home).resolve() / LOCK
-    hold = _enter(path, report, wait)
+    hold = _enter(path, report, wait, inherited_fd)
     try:
-        yield
+        yield hold.descriptor
     finally:
         _leave(hold)
 
 
-def _enter(path, report, wait):
+def _inherit(path, fd):
+    # Only a duplicate of the same open file description can take LOCK_EX again while
+    # the parent holds it. A fresh open of the same file must fail rather than deadlock.
+    if fd < 3 or not os.path.samestat(os.fstat(fd), path.lstat()):
+        raise LocalStackBusy('Inherited descriptor is not the local stack lock.')
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise LocalStackBusy('Inherited descriptor does not own the local stack lock.') from error
+    os.set_inheritable(fd, False)
+    return os.dup(fd)
+
+
+def _enter(path, report, wait, inherited_fd):
     """Join this process's hold on `path`, taking the lock itself when nothing here holds it."""
     with _changed:
         hold = _holds.setdefault(path, _Hold())
@@ -65,7 +78,7 @@ def _enter(path, report, wait):
         hold.acquiring = True
     descriptor = None
     try:
-        descriptor = _lock(path, report, wait)
+        descriptor = _lock(path, report, wait) if inherited_fd is None else _inherit(path, inherited_fd)
     finally:
         with _changed:
             hold.acquiring = False

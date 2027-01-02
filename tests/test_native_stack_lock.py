@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from org.metadatacenter.util.local_stack_lock import LocalStackBusy, local_stack
+from org.metadatacenter.util.local_stack_lock import LOCK, LocalStackBusy, local_stack
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +60,7 @@ with patch('org.metadatacenter.worker.NativeWorker.console.print', side_effect=r
                     getattr(module, target + '_all')()
                 result = type('Result', (), {'returncode': 0})()
             else:
-                result = NativeWorker.execute(action, ('resource',))
+                result = NativeWorker.execute(action, ('worker',) if mode == 'maintenance' else ('resource',))
             print(f'result={result.returncode}', flush=True)
             if mode == 'hold':
                 sys.stdin.readline()
@@ -76,10 +76,13 @@ class NativeStackLockTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.home = self.directory.name
 
-    def caller(self, action, mode='hold'):
+    def caller(self, action, mode='hold', lock_fd=None):
+        env = {**os.environ, 'CEDAR_HOME': self.home}
+        if lock_fd is not None:
+            env['CEDAR_SEARCH_LOCK_FD'] = str(lock_fd)
         child = subprocess.Popen(
             [sys.executable, '-u', '-c', CALLER, self.home, action, mode], cwd=ROOT,
-            env={**os.environ, 'CEDAR_HOME': self.home},
+            env=env, pass_fds=() if lock_fd is None else (lock_fd,),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.close_child, child)
         return child
@@ -117,6 +120,26 @@ class NativeStackLockTest(unittest.TestCase):
                     pass
                 _, errors = child.communicate('\n', timeout=15)
                 self.assertEqual(0, child.returncode, errors)
+
+    def test_search_can_stop_and_restore_its_worker_without_unlocking_the_stack(self):
+        with local_stack(self.home) as fd:
+            for action in ('stop', 'start'):
+                child = self.caller(action, 'maintenance', fd)
+                output, errors = child.communicate(timeout=15)
+                self.assertEqual(0, child.returncode, errors)
+                self.assertEqual('entered\nresult=23\n', output)
+            # Both child commands have exited, but unrelated callers must still wait.
+            other = self.caller('start', 'read')
+            self.assertIn(f'Waiting for PID {os.getpid()}', self.line(other))
+        self.assertEqual('entered', self.line(other))
+        other.communicate(timeout=15)
+
+    def test_worker_rejects_an_unrelated_file_and_a_fresh_open_of_the_same_lock(self):
+        with local_stack(self.home), tempfile.TemporaryFile() as wrong, (Path(self.home) / LOCK).open() as fresh:
+            for file in (wrong, fresh):
+                child = self.caller('stop', 'maintenance', file.fileno())
+                self.assertIn('Inherited descriptor', self.line(child))
+                child.communicate('\n', timeout=15)
 
     def test_read_only_actions_do_not_wait_for_smoke(self):
         with local_stack(self.home):

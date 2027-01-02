@@ -50,7 +50,7 @@ class SearchHarnessTest(unittest.TestCase):
                 @contextlib.contextmanager
                 def lock(root):
                     events.append(("locked", root))
-                    yield
+                    yield 42
                     events.append("released")
 
                 with self.subTest(kwargs=kwargs), patch.object(search_harness, "local_stack", lock), \
@@ -65,8 +65,14 @@ class SearchHarnessTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, patch.object(search_harness.Util, "cedar_home", home):
             search_harness.run_search(live=True)
             self.assertNotIn("--maintenance", run.call_args.args[0])
+            self.assertNotIn("pass_fds", run.call_args.kwargs)
+            search_harness.run_search(maintenance=True)
+            self.assertNotIn("pass_fds", run.call_args.kwargs)
             search_harness.run_search(live=True, maintenance=True)
             self.assertIn("--maintenance", run.call_args.args[0])
+            fd, = run.call_args.kwargs["pass_fds"]
+            self.assertIsInstance(fd, int)
+            self.assertEqual(str(fd), run.call_args.kwargs["env"]["CEDAR_SEARCH_LOCK_FD"])
 
     @patch.object(search_harness.subprocess, "run", return_value=Mock(returncode=7))
     @patch.object(search_harness, "invocation_environment", return_value={"CEDAR_CLI_CALLER_DIR": "/tmp/caller"})
