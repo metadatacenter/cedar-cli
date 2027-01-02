@@ -27,7 +27,9 @@ def sources():
         deploy[service] = {"image": "${CEDAR_IMAGE_PREFIX}/" + name + ":${CEDAR_DOCKER_VERSION}"}
         text = f"ARG {key}\n"
         if server in pins.BASE_IMAGES:
-            text += "FROM " + pins.BASE_IMAGES[server]
+            digest_var = pins.BASE_IMAGE_DIGESTS[server]
+            docker += f"export {digest_var}={digest if server == 'opensearch' else 'sha256:' + 'a' * 64}\n"
+            text += f"ARG {digest_var}\nFROM " + pins.BASE_IMAGES[server]
         elif server == "mongodb":
             text += "ENV MONGO_VERSION=${MONGO_VERSION}\napt install ${MONGO_PACKAGE}-server=$MONGO_VERSION"
         else:
@@ -36,10 +38,11 @@ ARG KEYCLOAK_SHA256
 ARG KEYCLOAK_DIST=https://github.com/keycloak/keycloak/releases/download/$KEYCLOAK_VERSION/keycloak-$KEYCLOAK_VERSION.tar.gz
 echo "${KEYCLOAK_SHA256}  archive" | sha256sum -c -"""
         files[f"cedar-docker-build/{name}/Dockerfile"] = text
+    docker += f"export {pins.BASE_IMAGE_DIGESTS['dashboards']}=sha256:{'b' * 64}\n"
     files[lock.docker_pins] = docker + "export KEYCLOAK_SHA256=" + lock.keycloak_sha256
     files[pins.DEPLOY] = yaml.safe_dump({"services": deploy})
     files["cedar-docker-build/cedar-admin-kibana/Dockerfile"] = (
-        "ARG OPENSEARCH_VERSION\nFROM " + pins.BASE_IMAGES["dashboards"])
+        f"ARG OPENSEARCH_VERSION\nARG {pins.BASE_IMAGE_DIGESTS['dashboards']}\nFROM " + pins.BASE_IMAGES["dashboards"])
     files["cedar-development/bin/templates/cedar-profile-native.sh"] = (
         "export CEDAR_NEO4J_HOME=${CEDAR_HOME}/neo4j/\nexport CEDAR_KEYCLOAK_HOME=${CEDAR_HOME}/keycloak/")
     for action in ("start", "stop"):

@@ -21,12 +21,18 @@ REDIS_FORMULA = "cedar-development/ops/runtime/cedar-redis.rb"
 MONGO_HELPER = ("cedar-microservice-libraries/cedar-test-support-library/src/main/java/"
                 "org/metadatacenter/util/test/EmbeddedCedarMongo.java")
 SERVICES = {"mongodb": "mongo", "redis": "redis-persistent"}
-BASE_IMAGES = {
-    "mysql": "mysql:${MYSQL_VERSION}", "redis": "redis:${REDIS_VERSION}",
-    "neo4j": "neo4j:${NEO4J_VERSION}-community",
-    "opensearch": "opensearchproject/opensearch:${OPENSEARCH_VERSION}",
-    "dashboards": "opensearchproject/opensearch-dashboards:${OPENSEARCH_VERSION}",
+BASE_IMAGE_DIGESTS = {
+    "mysql": "MYSQL_DIGEST", "redis": "REDIS_DIGEST", "neo4j": "NEO4J_DIGEST",
+    "opensearch": "OPENSEARCH_DIGEST", "dashboards": "OPENSEARCH_DASHBOARDS_DIGEST",
 }
+BASE_IMAGES = {
+    "mysql": "mysql:${MYSQL_VERSION}@${MYSQL_DIGEST}",
+    "redis": "redis:${REDIS_VERSION}@${REDIS_DIGEST}",
+    "neo4j": "neo4j:${NEO4J_VERSION}-community@${NEO4J_DIGEST}",
+    "opensearch": "opensearchproject/opensearch:${OPENSEARCH_VERSION}@${OPENSEARCH_DIGEST}",
+    "dashboards": "opensearchproject/opensearch-dashboards:${OPENSEARCH_VERSION}@${OPENSEARCH_DASHBOARDS_DIGEST}",
+}
+DIGEST_EXPORT = re.compile(r"^export [A-Z0-9_]+_DIGEST=sha256:[0-9a-f]{64}$")
 MANAGED = {
     "keycloak.version": ("keycloak-server-spi", "keycloak-server-spi-private", "keycloak-services", "keycloak-parent"),
     "org.neo4j.test.neo4j-harness.version": ("neo4j-harness", "neo4j-configuration", "neo4j-graphdb-api"),
@@ -101,9 +107,17 @@ class Audit:
         pins = lock.docker_pins
         exports = {key: lock.image_version(server) for key, server in DOCKER_PIN_NAMES.items()}
         exports["KEYCLOAK_SHA256"] = lock.keycloak_sha256
+        exports["OPENSEARCH_DIGEST"] = lock.opensearch_digest
         for key, expected in exports.items():
             values = re.findall(rf"(?m)^[ \t]*((?:export\s+)?{key}=.*)$", self.source(pins))
             self.check(pins, key, values, [f"export {key}={expected}"])
+        for digest_key in BASE_IMAGE_DIGESTS.values():
+            if digest_key in exports:
+                continue
+            values = re.findall(rf"(?m)^[ \t]*((?:export\s+)?{digest_key}=.*)$", self.source(pins))
+            if len(values) != 1 or not DIGEST_EXPORT.fullmatch(values[0]):
+                self.errors.append(
+                    f"{pins} requires {digest_key} 'export {digest_key}=sha256:<64 hex chars>', found {values!r}")
 
         deploy = self.document(DEPLOY)
         for key, server in [*DOCKER_PIN_NAMES.items(), ("OPENSEARCH_VERSION", "dashboards")]:
@@ -114,7 +128,12 @@ class Audit:
                       "${CEDAR_IMAGE_PREFIX}/" + directory + ":${CEDAR_DOCKER_VERSION}")
             path = f"cedar-docker-build/{directory}/Dockerfile"
             lines = [line.strip() for line in self.source(path).splitlines() if not line.lstrip().startswith("#")]
-            args = [key, "KEYCLOAK_SHA256"] if server == "keycloak" else [key]
+            if server == "keycloak":
+                args = [key, "KEYCLOAK_SHA256"]
+            elif server in BASE_IMAGE_DIGESTS:
+                args = [key, BASE_IMAGE_DIGESTS[server]]
+            else:
+                args = [key]
             for arg in args:
                 self.check(path, arg, [s for s in lines if re.match(rf"ARG\s+{arg}\b", s)], ["ARG " + arg])
             if server in BASE_IMAGES:
